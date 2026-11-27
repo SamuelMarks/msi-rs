@@ -9,11 +9,11 @@ use std::fmt;
 ///
 /// # Arguments
 ///
-/// * `s` - Appropriate argument value.
+/// * `s` - Input GUID string with or without surrounding curly braces.
 ///
 /// # Returns
 ///
-/// An instance of this struct, or an appropriate return type.
+/// Brace-enclosed GUID string when `s` is a bare 36-character UUID, or `s` unchanged.
 fn normalize_guid(s: &str) -> String {
     if s.len() == 36 && !s.starts_with('{') && !s.ends_with('}') {
         format!("{{{s}}}")
@@ -26,12 +26,12 @@ fn normalize_guid(s: &str) -> String {
 ///
 /// # Arguments
 ///
-/// * `s` - Appropriate argument value.
-/// * `field_name` - Appropriate argument value.
+/// * `s` - Candidate GUID string to validate.
+/// * `field_name` - Schema element or type name used in validation errors.
 ///
 /// # Returns
 ///
-/// An instance of this struct, or an appropriate return type.
+/// `Ok(())` if `s` is a valid 38-character braced hexadecimal GUID.
 fn validate_guid(s: &str, field_name: &'static str) -> Result<()> {
     if s.len() != 38 {
         return Err(MsiError::Validation {
@@ -43,7 +43,9 @@ fn validate_guid(s: &str, field_name: &'static str) -> Result<()> {
         });
     }
     let bytes = s.as_bytes();
-    if bytes[0] != b'{' || bytes[37] != b'}' {
+    if bytes.first().copied().unwrap_or_default() != b'{'
+        || bytes.get(37).copied().unwrap_or_default() != b'}'
+    {
         return Err(MsiError::Validation {
             element: field_name.to_string(),
             reason: "GUID must start with '{' and end with '}'".to_string(),
@@ -83,7 +85,10 @@ fn validate_guid(s: &str, field_name: &'static str) -> Result<()> {
 ///
 /// A 20-byte SHA-1 digest array.
 #[must_use]
-#[allow(clippy::many_single_char_names)]
+#[allow(
+    clippy::many_single_char_names,
+    reason = "Cryptographic, geometric, or codec state variables follow standard specification notation"
+)]
 pub(crate) fn compute_sha1(data: &[u8]) -> [u8; 20] {
     let mut h0: u32 = 0x6745_2301;
     let mut h1: u32 = 0xEFCD_AB89;
@@ -102,16 +107,33 @@ pub(crate) fn compute_sha1(data: &[u8]) -> [u8; 20] {
     for chunk in padded.chunks_exact(64) {
         let mut w = [0u32; 80];
         for (i, slot) in w.iter_mut().take(16).enumerate() {
-            let offset = i * 4;
+            let offset = i.saturating_mul(4);
             *slot = u32::from_be_bytes([
-                chunk[offset],
-                chunk[offset + 1],
-                chunk[offset + 2],
-                chunk[offset + 3],
+                chunk.get(offset).copied().unwrap_or_default(),
+                chunk
+                    .get(offset.saturating_add(1))
+                    .copied()
+                    .unwrap_or_default(),
+                chunk
+                    .get(offset.saturating_add(2))
+                    .copied()
+                    .unwrap_or_default(),
+                chunk
+                    .get(offset.saturating_add(3))
+                    .copied()
+                    .unwrap_or_default(),
             ]);
         }
-        for i in 16..80 {
-            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        for i in 16_usize..80 {
+            {
+                let idx_v = i;
+                let val_v = (w.get(i.saturating_sub(3)).copied().unwrap_or_default()
+                    ^ w.get(i.saturating_sub(8)).copied().unwrap_or_default()
+                    ^ w.get(i.saturating_sub(14)).copied().unwrap_or_default()
+                    ^ w.get(i.saturating_sub(16)).copied().unwrap_or_default())
+                .rotate_left(1);
+                crate::error::slice_set(w.as_mut(), idx_v, val_v);
+            }
         }
 
         let mut a = h0;
@@ -180,7 +202,7 @@ impl ComponentGuid {
     ///
     /// # Returns
     ///
-    /// An instance of this struct, or an appropriate return type.
+    /// Validated [`ComponentGuid`] normalized to braced uppercase/hex format.
     pub fn parse(guid: impl Into<String>) -> Result<Self> {
         let s = normalize_guid(&guid.into());
         validate_guid(&s, "ComponentGuid")?;
@@ -205,7 +227,7 @@ impl ComponentGuid {
     /// This function does not panic.
     #[must_use]
     pub fn generate_rfc4122_v5(namespace_bytes: &[u8; 16], name: &str) -> Self {
-        let mut input = Vec::with_capacity(16 + name.len());
+        let mut input = Vec::with_capacity(name.len().saturating_add(16));
         input.extend_from_slice(namespace_bytes);
         input.extend_from_slice(name.as_bytes());
 
@@ -238,7 +260,12 @@ impl ComponentGuid {
     /// A deterministic [`ComponentGuid`].
     #[must_use]
     pub fn generate(namespace_seed: &str, name: &str) -> Self {
-        let mut input = Vec::with_capacity(namespace_seed.len() + name.len() + 1);
+        let mut input = Vec::with_capacity(
+            namespace_seed
+                .len()
+                .saturating_add(name.len())
+                .saturating_add(1),
+        );
         input.extend_from_slice(namespace_seed.as_bytes());
         input.push(b':');
         input.extend_from_slice(name.as_bytes());
@@ -311,7 +338,7 @@ impl ProductCode {
     ///
     /// # Returns
     ///
-    /// An instance of this struct, or an appropriate return type.
+    /// Validated [`ProductCode`] normalized to braced uppercase GUID format.
     pub fn parse(code: impl Into<String>) -> Result<Self> {
         let s = normalize_guid(&code.into());
         validate_guid(&s, "ProductCode")?;
@@ -354,7 +381,7 @@ impl UpgradeCode {
     ///
     /// # Returns
     ///
-    /// An instance of this struct, or an appropriate return type.
+    /// Validated [`UpgradeCode`] normalized to braced uppercase GUID format.
     pub fn parse(code: impl Into<String>) -> Result<Self> {
         let s = normalize_guid(&code.into());
         validate_guid(&s, "UpgradeCode")?;
@@ -395,7 +422,7 @@ impl TableId {
     ///
     /// # Returns
     ///
-    /// An instance of this struct, or an appropriate return type.
+    /// Validated [`TableId`] wrapping `name`.
     pub fn new(name: impl Into<String>) -> Result<Self> {
         Self::new_inner(name.into())
     }
@@ -404,11 +431,11 @@ impl TableId {
     ///
     /// # Arguments
     ///
-    /// * `s` - Appropriate argument value.
+    /// * `s` - Candidate MSI table identifier (`1..=64` characters).
     ///
     /// # Returns
     ///
-    /// An instance of this struct, or an appropriate return type.
+    /// Validated [`TableId`] wrapping `s`.
     fn new_inner(s: String) -> Result<Self> {
         if s.is_empty() || s.len() > 64 {
             return Err(MsiError::Validation {
@@ -456,7 +483,7 @@ impl ColumnIndex {
     ///
     /// # Returns
     ///
-    /// An instance of this struct, or an appropriate return type.
+    /// Validated 1-based [`ColumnIndex`].
     pub fn new(index: u16) -> Result<Self> {
         if index == 0 {
             return Err(MsiError::Validation {
@@ -635,7 +662,7 @@ pub fn sanitize_identifier_length(s: String) -> String {
     );
     let mut boundary = 55;
     while !s.is_char_boundary(boundary) {
-        boundary -= 1;
+        boundary = boundary.saturating_sub(1);
     }
     format!("{}_{hex_hash}", &s[..boundary])
 }
@@ -679,7 +706,7 @@ impl FileKey {
     ///
     /// # Returns
     ///
-    /// An instance of this struct, or an appropriate return type.
+    /// Validated [`FileKey`], truncated with a deterministic hash if exceeding 72 characters.
     pub fn new(key: impl Into<String>) -> Result<Self> {
         Self::new_inner(key.into())
     }
@@ -688,11 +715,11 @@ impl FileKey {
     ///
     /// # Arguments
     ///
-    /// * `s` - Appropriate argument value.
+    /// * `s` - Candidate `File` table primary key string (non-empty, truncated/hashed to <= 72 characters).
     ///
     /// # Returns
     ///
-    /// An instance of this struct, or an appropriate return type.
+    /// Validated [`FileKey`] constructed from `s`.
     fn new_inner(s: String) -> Result<Self> {
         if s.is_empty() {
             return Err(MsiError::Validation {
@@ -766,7 +793,7 @@ impl FeatureName {
     ///
     /// # Returns
     ///
-    /// An instance of this struct, or an appropriate return type.
+    /// Validated [`FeatureName`] between 1 and 38 characters.
     pub fn new(name: impl Into<String>) -> Result<Self> {
         Self::new_inner(name.into())
     }
@@ -775,11 +802,11 @@ impl FeatureName {
     ///
     /// # Arguments
     ///
-    /// * `s` - Appropriate argument value.
+    /// * `s` - Candidate `Feature` primary key string (`1..=38` characters).
     ///
     /// # Returns
     ///
-    /// An instance of this struct, or an appropriate return type.
+    /// Validated [`FeatureName`] wrapping `s`.
     fn new_inner(s: String) -> Result<Self> {
         if s.is_empty() || s.len() > 38 {
             return Err(MsiError::Validation {
@@ -858,7 +885,7 @@ impl ComponentName {
     ///
     /// # Returns
     ///
-    /// An instance of this struct, or an appropriate return type.
+    /// Validated [`ComponentName`], truncated with a deterministic hash if exceeding 72 characters.
     pub fn new(name: impl Into<String>) -> Result<Self> {
         Self::new_inner(name.into())
     }
@@ -867,11 +894,11 @@ impl ComponentName {
     ///
     /// # Arguments
     ///
-    /// * `s` - Appropriate argument value.
+    /// * `s` - Candidate `Component` primary key string (non-empty, truncated/hashed to <= 72 characters).
     ///
     /// # Returns
     ///
-    /// An instance of this struct, or an appropriate return type.
+    /// Validated [`ComponentName`] constructed from `s`.
     fn new_inner(s: String) -> Result<Self> {
         if s.is_empty() {
             return Err(MsiError::Validation {
@@ -948,7 +975,7 @@ impl DirectoryId {
     ///
     /// # Returns
     ///
-    /// An instance of this struct, or an appropriate return type.
+    /// Validated [`DirectoryId`], truncated with a deterministic hash if exceeding 72 characters.
     pub fn new(id: impl Into<String>) -> Result<Self> {
         Self::new_inner(id.into())
     }
@@ -957,11 +984,11 @@ impl DirectoryId {
     ///
     /// # Arguments
     ///
-    /// * `s` - Appropriate argument value.
+    /// * `s` - Candidate `Directory` primary key string (non-empty, truncated/hashed to <= 72 characters).
     ///
     /// # Returns
     ///
-    /// An instance of this struct, or an appropriate return type.
+    /// Validated [`DirectoryId`] constructed from `s`.
     fn new_inner(s: String) -> Result<Self> {
         if s.is_empty() {
             return Err(MsiError::Validation {
@@ -1035,7 +1062,7 @@ impl PropertyName {
     ///
     /// # Returns
     ///
-    /// An instance of this struct, or an appropriate return type.
+    /// Validated [`PropertyName`] between 1 and 72 characters.
     pub fn new(name: impl Into<String>) -> Result<Self> {
         Self::new_inner(name.into())
     }
@@ -1044,11 +1071,11 @@ impl PropertyName {
     ///
     /// # Arguments
     ///
-    /// * `s` - Appropriate argument value.
+    /// * `s` - Candidate `Property` identifier string (`1..=72` characters).
     ///
     /// # Returns
     ///
-    /// An instance of this struct, or an appropriate return type.
+    /// Validated [`PropertyName`] wrapping `s`.
     fn new_inner(s: String) -> Result<Self> {
         if s.is_empty() || s.len() > 72 {
             return Err(MsiError::Validation {
@@ -1085,6 +1112,33 @@ impl PropertyName {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// Returns `true` when this property is a **public** Windows Installer property
+    /// (containing exclusively uppercase ASCII letters, digits, underscores, or periods).
+    ///
+    /// # Returns
+    ///
+    /// `true` for public uppercase properties, or `false` for private mixed-case properties.
+    #[must_use]
+    pub fn is_public(&self) -> bool {
+        self.0
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_' || b == b'.')
+    }
+}
+
+impl AsRef<str> for PropertyName {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::str::FromStr for PropertyName {
+    type Err = MsiError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        Self::new(s)
+    }
 }
 
 impl fmt::Display for PropertyName {
@@ -1101,7 +1155,7 @@ mod tests {
     fn into_vec<T>(res: Result<T>) -> Vec<T> {
         res.ok().into_iter().collect()
     }
-    #[allow(clippy::cognitive_complexity)]
+
     #[test]
     fn test_guid_validation() {
         let valid = "{12345678-1234-1234-1234-1234567890AB}";
@@ -1326,13 +1380,18 @@ mod tests {
     }
 
     #[test]
-    fn test_property_name() {
-        assert!(PropertyName::new("").is_err());
-        assert!(PropertyName::new("a".repeat(73)).is_err());
-        for p in into_vec(PropertyName::new("ProductVersion")) {
-            assert_eq!(p.as_str(), "ProductVersion");
-            assert_eq!(format!("{p}"), "ProductVersion");
-        }
+    fn test_property_name() -> Result<()> {
+        crate::check!(PropertyName::new("").is_err());
+        crate::check!(PropertyName::new("a".repeat(73)).is_err());
+        let priv_prop: PropertyName = "ProductVersion".parse()?;
+        crate::check_eq!(priv_prop.as_str(), "ProductVersion");
+        crate::check_eq!(priv_prop.as_ref(), "ProductVersion");
+        crate::check_eq!(format!("{priv_prop}"), "ProductVersion");
+        crate::check!(!priv_prop.is_public());
+
+        let pub_prop: PropertyName = "INSTALL_DIR.1".parse()?;
+        crate::check!(pub_prop.is_public());
+        Ok(())
     }
 
     #[test]

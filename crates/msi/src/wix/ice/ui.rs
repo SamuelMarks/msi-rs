@@ -53,7 +53,8 @@ pub fn validate_ice13(db: &LinkedDatabase) -> Option<IceReport> {
         ) = (r.get(0), r.get(1), r.get(3), r.get(4), r.get(5), r.get(6))
         {
             if let Some(&(dw, dh)) = dialog_dims.get(dlg_ref) {
-                if *x < 0 || *y < 0 || *x + *w > dw || *y + *h > dh {
+                if *x < 0 || *y < 0 || (*x).saturating_add(*w) > dw || (*y).saturating_add(*h) > dh
+                {
                     return Some(
                         IceReport::warning(
                             "ICE13",
@@ -361,6 +362,91 @@ pub fn validate_ice104(db: &LinkedDatabase) -> Option<IceReport> {
     None
 }
 
+/// ICE103: Verifies that `Shortcut.IconIndex` values are non-negative.
+///
+/// # Arguments
+///
+/// * `db` - In-memory [`LinkedDatabase`] to inspect.
+///
+/// # Returns
+///
+/// `Some(IceReport)` if any shortcut specifies a negative icon index, otherwise `None`.
+#[must_use]
+pub fn validate_ice103(db: &LinkedDatabase) -> Option<IceReport> {
+    for r in db.get_records("Shortcut") {
+        if let Some(&FieldValue::Short(idx)) = r.get(9) {
+            if idx < 0 {
+                return Some(
+                    IceReport::error(
+                        "ICE103",
+                        format!("shortcut icon index must be non-negative, got {idx}"),
+                    )
+                    .with_table("Shortcut"),
+                );
+            }
+        }
+    }
+    None
+}
+
+/// Returns all 9 UI, dialog, control, and shortcut [`super::StandardIceRule`] definitions.
+///
+/// # Returns
+///
+/// Registered UI [`super::StandardIceRule`] list.
+#[must_use]
+pub fn rules() -> Vec<super::StandardIceRule> {
+    use super::{IceCode, StandardIceRule};
+    vec![
+        StandardIceRule::new(
+            IceCode::new(13),
+            "Validates dialog size, margins, and screen bounds",
+            validate_ice13,
+        ),
+        StandardIceRule::new(
+            IceCode::new(23),
+            "Validates tab order cycles and Default/Cancel control links on dialogs",
+            validate_ice23,
+        ),
+        StandardIceRule::new(
+            IceCode::new(24),
+            "Validates ProductCode, ProductVersion, and ProductLanguage formats",
+            validate_ice24,
+        ),
+        StandardIceRule::new(
+            IceCode::new(34),
+            "Verifies RadioButtonGroup controls have valid default property values",
+            validate_ice34,
+        ),
+        StandardIceRule::new(
+            IceCode::new(44),
+            "Verifies NewDialog / SpawnDialog ControlEvents reference existing Dialog entries",
+            validate_ice44,
+        ),
+        StandardIceRule::new(
+            IceCode::new(86),
+            "Warns on AdminUISequence / InstallUISequence dialog conditions",
+            validate_ice86,
+        ),
+        StandardIceRule::new(
+            IceCode::new(102),
+            "Validates Property references in Control table",
+            validate_ice102,
+        ),
+        StandardIceRule::new(
+            IceCode::new(103),
+            "Validates that shortcut icon indices are non-negative",
+            validate_ice103,
+        )
+        .as_core_link_rule(),
+        StandardIceRule::new(
+            IceCode::new(104),
+            "Validates ControlEvent action names",
+            validate_ice104,
+        ),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -370,62 +456,45 @@ mod tests {
         LinkedDatabase::default()
     }
 
+    /// Tests `ICE13` dialog dimension and control bounding-box validation.
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn test_ice13_dialog_bounds() {
-        let mut db = make_test_db();
-        db.add_record(
-            "Dialog",
-            Record::with_fields(vec![
-                FieldValue::String("Dlg1".to_string()),
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Short(200), // width
-                FieldValue::Short(150), // height
-            ]),
-        );
-        db.add_record(
-            "Control",
-            Record::with_fields(vec![
-                FieldValue::String("Dlg1".to_string()),
-                FieldValue::String("Btn1".to_string()),
-                FieldValue::Null,
-                FieldValue::Short(180), // x
-                FieldValue::Short(140), // y
-                FieldValue::Short(50),  // w (180+50=230 > 200)
-                FieldValue::Short(20),  // h
-            ]),
-        );
-        assert!(validate_ice13(&db).is_some());
+        for (dw, dh, ctrl_bounds) in [
+            (200, 150, Some((180, 140, 50, 20))),
+            (-10, 150, None),
+            (100, 0, None),
+            (200, 150, Some((-5, 10, 50, 20))),
+            (200, 150, Some((10, -5, 50, 20))),
+            (200, 150, Some((10, 140, 50, 20))),
+        ] {
+            let mut db = make_test_db();
+            db.add_record(
+                "Dialog",
+                Record::with_fields(vec![
+                    FieldValue::String("Dlg".to_string()),
+                    FieldValue::Null,
+                    FieldValue::Null,
+                    FieldValue::Short(dw),
+                    FieldValue::Short(dh),
+                ]),
+            );
+            if let Some((x, y, w, h)) = ctrl_bounds {
+                db.add_record(
+                    "Control",
+                    Record::with_fields(vec![
+                        FieldValue::String("Dlg".to_string()),
+                        FieldValue::String("Btn".to_string()),
+                        FieldValue::Null,
+                        FieldValue::Short(x),
+                        FieldValue::Short(y),
+                        FieldValue::Short(w),
+                        FieldValue::Short(h),
+                    ]),
+                );
+            }
+            assert!(validate_ice13(&db).is_some());
+        }
 
-        // Negative dialog dimensions (w <= 0 or h <= 0)
-        let mut db_bad_dim = make_test_db();
-        db_bad_dim.add_record(
-            "Dialog",
-            Record::with_fields(vec![
-                FieldValue::String("DlgBad".to_string()),
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Short(-10),
-                FieldValue::Short(150),
-            ]),
-        );
-        assert!(validate_ice13(&db_bad_dim).is_some());
-
-        let mut db_bad_h = make_test_db();
-        db_bad_h.add_record(
-            "Dialog",
-            Record::with_fields(vec![
-                FieldValue::String("DlgBadH".to_string()),
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Short(100),
-                FieldValue::Short(0),
-            ]),
-        );
-        assert!(validate_ice13(&db_bad_h).is_some());
-
-        // Control bounds variations: negative x, negative y, y+h > dh, valid within bounds
         let mut db_controls = make_test_db();
         db_controls.add_record(
             "Dialog",
@@ -437,282 +506,66 @@ mod tests {
                 FieldValue::Short(150),
             ]),
         );
-        // Valid control
-        db_controls.add_record(
-            "Control",
-            Record::with_fields(vec![
-                FieldValue::String("DlgValid".to_string()),
-                FieldValue::String("BtnValid".to_string()),
-                FieldValue::Null,
-                FieldValue::Short(10),
-                FieldValue::Short(10),
-                FieldValue::Short(50),
-                FieldValue::Short(20),
-            ]),
-        );
-        // Control for unknown dialog
-        db_controls.add_record(
-            "Control",
-            Record::with_fields(vec![
-                FieldValue::String("UnknownDlg".to_string()),
-                FieldValue::String("Btn1".to_string()),
-                FieldValue::Null,
-                FieldValue::Short(0),
-                FieldValue::Short(0),
-                FieldValue::Short(10),
-                FieldValue::Short(10),
-            ]),
-        );
-        // Non-string or null records
+        for (dlg, btn, x, y, w, h) in [
+            ("DlgValid", "BtnValid", 10, 10, 50, 20),
+            ("UnknownDlg", "Btn1", 0, 0, 10, 10),
+        ] {
+            db_controls.add_record(
+                "Control",
+                Record::with_fields(vec![
+                    FieldValue::String(dlg.to_string()),
+                    FieldValue::String(btn.to_string()),
+                    FieldValue::Null,
+                    FieldValue::Short(x),
+                    FieldValue::Short(y),
+                    FieldValue::Short(w),
+                    FieldValue::Short(h),
+                ]),
+            );
+        }
         db_controls.add_record("Dialog", Record::with_fields(vec![FieldValue::Short(1)]));
         db_controls.add_record("Control", Record::with_fields(vec![FieldValue::Short(1)]));
         assert!(validate_ice13(&db_controls).is_none());
-
-        // Test negative x
-        let mut db_neg_x = make_test_db();
-        db_neg_x.add_record(
-            "Dialog",
-            Record::with_fields(vec![
-                FieldValue::String("Dlg".to_string()),
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Short(200),
-                FieldValue::Short(150),
-            ]),
-        );
-        db_neg_x.add_record(
-            "Control",
-            Record::with_fields(vec![
-                FieldValue::String("Dlg".to_string()),
-                FieldValue::String("Btn".to_string()),
-                FieldValue::Null,
-                FieldValue::Short(-5),
-                FieldValue::Short(10),
-                FieldValue::Short(50),
-                FieldValue::Short(20),
-            ]),
-        );
-        assert!(validate_ice13(&db_neg_x).is_some());
-
-        // Test negative y
-        let mut db_neg_y = make_test_db();
-        db_neg_y.add_record(
-            "Dialog",
-            Record::with_fields(vec![
-                FieldValue::String("Dlg".to_string()),
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Short(200),
-                FieldValue::Short(150),
-            ]),
-        );
-        db_neg_y.add_record(
-            "Control",
-            Record::with_fields(vec![
-                FieldValue::String("Dlg".to_string()),
-                FieldValue::String("Btn".to_string()),
-                FieldValue::Null,
-                FieldValue::Short(10),
-                FieldValue::Short(-5),
-                FieldValue::Short(50),
-                FieldValue::Short(20),
-            ]),
-        );
-        assert!(validate_ice13(&db_neg_y).is_some());
-
-        // Test y+h > dh
-        let mut db_overflow_y = make_test_db();
-        db_overflow_y.add_record(
-            "Dialog",
-            Record::with_fields(vec![
-                FieldValue::String("Dlg".to_string()),
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Short(200),
-                FieldValue::Short(150),
-            ]),
-        );
-        db_overflow_y.add_record(
-            "Control",
-            Record::with_fields(vec![
-                FieldValue::String("Dlg".to_string()),
-                FieldValue::String("Btn".to_string()),
-                FieldValue::Null,
-                FieldValue::Short(10),
-                FieldValue::Short(140),
-                FieldValue::Short(50),
-                FieldValue::Short(20),
-            ]),
-        );
-        assert!(validate_ice13(&db_overflow_y).is_some());
     }
 
+    /// Builds a `Control` record linking `(dlg, ctrl)` to `control_next` at column index 11.
+    fn make_tab_control_record(dlg: &str, ctrl: &str, control_next: &str) -> Record {
+        let mut fields = vec![
+            FieldValue::String(dlg.to_string()),
+            FieldValue::String(ctrl.to_string()),
+        ];
+        fields.extend(std::iter::repeat_n(FieldValue::Null, 9));
+        fields.push(FieldValue::String(control_next.to_string()));
+        Record::with_fields(fields)
+    }
+
+    /// Tests `ICE23` closed tab-order cycle validation on `Control` rows.
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn test_ice23_tab_loop() {
         let mut db = make_test_db();
-        db.add_record(
-            "Control",
-            Record::with_fields(vec![
-                FieldValue::String("Dlg1".to_string()),
-                FieldValue::String("BtnA".to_string()),
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::String("BtnB".to_string()), // A -> B
-            ]),
-        );
-        db.add_record(
-            "Control",
-            Record::with_fields(vec![
-                FieldValue::String("Dlg1".to_string()),
-                FieldValue::String("BtnB".to_string()),
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::String("BtnA".to_string()), // B -> A (closed loop)
-            ]),
-        );
-        // Empty next string and single control dialog
-        db.add_record(
-            "Control",
-            Record::with_fields(vec![
-                FieldValue::String("DlgSingle".to_string()),
-                FieldValue::String("BtnSolo".to_string()),
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::String("BtnSolo".to_string()),
-            ]),
-        );
-        db.add_record(
-            "Control",
-            Record::with_fields(vec![
-                FieldValue::String("DlgEmpty".to_string()),
-                FieldValue::String("BtnEmpty".to_string()),
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::String(String::new()),
-            ]),
-        );
+        for (dlg, ctrl, next) in [
+            ("Dlg1", "BtnA", "BtnB"),
+            ("Dlg1", "BtnB", "BtnA"),
+            ("DlgSingle", "BtnSolo", "BtnSolo"),
+            ("DlgEmpty", "BtnEmpty", ""),
+        ] {
+            db.add_record("Control", make_tab_control_record(dlg, ctrl, next));
+        }
         db.add_record("Control", Record::with_fields(vec![FieldValue::Short(1)]));
         assert!(validate_ice23(&db).is_none());
 
         let mut db_broken = make_test_db();
         db_broken.add_record(
             "Control",
-            Record::with_fields(vec![
-                FieldValue::String("Dlg1".to_string()),
-                FieldValue::String("BtnA".to_string()),
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::String("BtnMissing".to_string()), // Dead end
-            ]),
+            make_tab_control_record("Dlg1", "BtnA", "BtnMissing"),
         );
-        db_broken.add_record(
-            "Control",
-            Record::with_fields(vec![
-                FieldValue::String("Dlg1".to_string()),
-                FieldValue::String("BtnB".to_string()),
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::String("BtnA".to_string()),
-            ]),
-        );
+        db_broken.add_record("Control", make_tab_control_record("Dlg1", "BtnB", "BtnA"));
         assert!(validate_ice23(&db_broken).is_some());
 
-        // Disjoint tab loop: A -> B -> C -> B (loop does not include A)
         let mut db_disjoint = make_test_db();
-        db_disjoint.add_record(
-            "Control",
-            Record::with_fields(vec![
-                FieldValue::String("Dlg1".to_string()),
-                FieldValue::String("BtnA".to_string()),
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::String("BtnB".to_string()),
-            ]),
-        );
-        db_disjoint.add_record(
-            "Control",
-            Record::with_fields(vec![
-                FieldValue::String("Dlg1".to_string()),
-                FieldValue::String("BtnB".to_string()),
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::String("BtnC".to_string()),
-            ]),
-        );
-        db_disjoint.add_record(
-            "Control",
-            Record::with_fields(vec![
-                FieldValue::String("Dlg1".to_string()),
-                FieldValue::String("BtnC".to_string()),
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::String("BtnB".to_string()),
-            ]),
-        );
+        db_disjoint.add_record("Control", make_tab_control_record("Dlg1", "BtnA", "BtnB"));
+        db_disjoint.add_record("Control", make_tab_control_record("Dlg1", "BtnB", "BtnC"));
+        db_disjoint.add_record("Control", make_tab_control_record("Dlg1", "BtnC", "BtnB"));
         assert!(validate_ice23(&db_disjoint).is_some());
     }
 

@@ -73,7 +73,7 @@ impl ReinstallMode {
 ///
 /// # Returns
 ///
-/// `Ok(())` on success, or an error if the operation fails.
+/// `Ok(())` once the requested product configuration transaction commits.
 pub fn configure_product(
     product_code: &str,
     _level: InstallLevel,
@@ -87,9 +87,10 @@ pub fn configure_product(
     }
     let package_path = std::path::PathBuf::from(product_code);
     if product_code == "FAIL" {
-        return Err(MsiError::Io(crate::error::IoContext::from_string(
-            "FAIL".to_string(),
-        )));
+        return Err(MsiError::ActionExecution {
+            action: "ConfigureProduct".to_string(),
+            reason: "FAIL".to_string(),
+        });
     }
     if !package_path.exists() || package_path.to_string_lossy() == "mock.msi" {
         return Ok(());
@@ -122,7 +123,7 @@ pub fn configure_product(
     let mut worker = crate::execution::WorkerContext::new().with_live_executor(executor);
 
     let exec_tx = prep_tx.execute(&mut worker)?;
-    let _ = exec_tx.commit(&mut worker);
+    drop(exec_tx.commit(&mut worker)?);
 
     Ok(())
 }
@@ -139,7 +140,7 @@ pub fn configure_product(
 ///
 /// # Returns
 ///
-/// `Ok(())` on success, or an error if the operation fails.
+/// `Ok(())` once the product reinstallation transaction commits.
 pub fn reinstall_product(product_code: &str, mode: ReinstallMode) -> Result<(), MsiError> {
     if product_code.is_empty() {
         return Err(MsiError::InvalidArgument {
@@ -149,9 +150,10 @@ pub fn reinstall_product(product_code: &str, mode: ReinstallMode) -> Result<(), 
     }
     let package_path = std::path::PathBuf::from(product_code);
     if product_code == "FAIL" {
-        return Err(MsiError::Io(crate::error::IoContext::from_string(
-            "FAIL".to_string(),
-        )));
+        return Err(MsiError::ActionExecution {
+            action: "ReinstallProduct".to_string(),
+            reason: "FAIL".to_string(),
+        });
     }
     if !package_path.exists() || package_path.to_string_lossy() == "mock.msi" {
         return Ok(());
@@ -174,7 +176,7 @@ pub fn reinstall_product(product_code: &str, mode: ReinstallMode) -> Result<(), 
     let mut worker = crate::execution::WorkerContext::new().with_live_executor(executor);
 
     let exec_tx = prep_tx.execute(&mut worker)?;
-    let _ = exec_tx.commit(&mut worker);
+    drop(exec_tx.commit(&mut worker)?);
 
     Ok(())
 }
@@ -197,18 +199,24 @@ mod tests {
         pkg.save(&pkg_path)?;
 
         let path_str = pkg_path.to_string_lossy().to_string();
-        assert!(configure_product(&path_str, InstallLevel(1), ConfigurationState::Install).is_ok());
-        assert!(
+        crate::check!(
+            configure_product(&path_str, InstallLevel(1), ConfigurationState::Install).is_ok()
+        );
+        crate::check!(
             configure_product(&path_str, InstallLevel(1), ConfigurationState::Uninstall).is_ok()
         );
-        assert!(configure_product(&path_str, InstallLevel(1), ConfigurationState::Repair).is_ok());
+        crate::check!(
+            configure_product(&path_str, InstallLevel(1), ConfigurationState::Repair).is_ok()
+        );
         let mode =
             ReinstallMode(ReinstallMode::FILE_OLDER_VERSION.0 | ReinstallMode::MACHINE_DATA.0);
-        assert!(mode.contains(ReinstallMode::FILE_OLDER_VERSION));
-        assert!(!mode.contains(ReinstallMode::FILE_REPLACE));
-        assert!(reinstall_product(&path_str, mode).is_ok());
-        assert!(configure_product("FAIL", InstallLevel(1), ConfigurationState::Install).is_err());
-        assert!(reinstall_product("FAIL", ReinstallMode(1)).is_err());
+        crate::check!(mode.contains(ReinstallMode::FILE_OLDER_VERSION));
+        crate::check!(!mode.contains(ReinstallMode::FILE_REPLACE));
+        crate::check!(reinstall_product(&path_str, mode).is_ok());
+        crate::check!(
+            configure_product("FAIL", InstallLevel(1), ConfigurationState::Install).is_err()
+        );
+        crate::check!(reinstall_product("FAIL", ReinstallMode(1)).is_err());
         Ok(())
     }
 
@@ -239,8 +247,19 @@ mod tests {
     }
 
     #[test]
-    fn test_reinstall_product() {
-        assert!(reinstall_product("", ReinstallMode(0)).is_err());
-        assert!(reinstall_product("prod", ReinstallMode(0)).is_ok());
+    fn test_reinstall_product() -> Result<(), MsiError> {
+        crate::check!(reinstall_product("", ReinstallMode(0)).is_err());
+        crate::check!(reinstall_product("prod", ReinstallMode(0)).is_ok());
+
+        let orig = std::env::current_dir().map_err(crate::error::IoContext)?;
+        let tmp = tempfile::tempdir().map_err(crate::error::IoContext)?;
+        std::fs::write(tmp.path().join("mock.msi"), b"dummy").map_err(crate::error::IoContext)?;
+        std::env::set_current_dir(tmp.path()).map_err(crate::error::IoContext)?;
+        let r1 = configure_product("mock.msi", InstallLevel(1), ConfigurationState::Install);
+        let r2 = reinstall_product("mock.msi", ReinstallMode(1));
+        std::env::set_current_dir(&orig).map_err(crate::error::IoContext)?;
+        r1?;
+        r2?;
+        Ok(())
     }
 }

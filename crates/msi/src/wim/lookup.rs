@@ -19,11 +19,19 @@ pub struct LookupEntry {
 }
 
 impl LookupEntry {
-    /// Reads a 50-byte `LookupEntry` from the provided stream.
+    /// Reads a 50-byte [`LookupEntry`] from `reader`.
+    ///
+    /// # Arguments
+    ///
+    /// * `reader` - Byte stream positioned at the start of a 50-byte `LOOKUP_ENTRY`.
+    ///
+    /// # Returns
+    ///
+    /// Parsed [`LookupEntry`].
     ///
     /// # Errors
     ///
-    /// Returns [`MsiError::Io`] if the stream cannot be read or is truncated.
+    /// Returns [`MsiError::Io`] if fewer than 50 bytes remain in `reader`.
     pub fn read<R: Read>(mut reader: R) -> Result<Self> {
         let resource = ResourceHeader::read(&mut reader)?;
 
@@ -47,15 +55,15 @@ impl LookupEntry {
         })
     }
 
-    /// Safely calculates the absolute end bound of the physical resource data.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the offset and size calculations cause an integer overflow.
+    /// Computes the checked end byte offset (`offset + size`) of this physical resource.
     ///
     /// # Returns
     ///
-    /// `Ok(u64)` on success, or an error if the operation fails.
+    /// Exclusive end byte offset within the WIM archive.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MsiError::InvalidArgument`] if `offset + size` overflows `u64`.
     pub fn end_offset(&self) -> Result<u64> {
         self.resource
             .offset
@@ -75,19 +83,20 @@ pub struct LookupTable {
 }
 
 impl LookupTable {
-    /// Parses the complete Offset Table from the given resource buffer.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`MsiError::Io`] if an entry is truncated.
+    /// Parses all 50-byte [`LookupEntry`] records from a WIM offset-table resource buffer,
+    /// stopping at a zero-filled sentinel entry (`size == 0 && offset == 0 && original_size == 0`).
     ///
     /// # Arguments
     ///
-    /// * `bytes` - Raw binary payload byte slice.
+    /// * `bytes` - Raw uncompressed WIM offset-table resource bytes.
     ///
     /// # Returns
     ///
-    /// `Ok(Self)` on success, or an error if the operation fails.
+    /// Parsed [`LookupTable`] containing all active resource lookup records.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MsiError::Io`] if reading an entry header fails.
     pub fn parse(bytes: &[u8]) -> Result<Self> {
         let mut entries = Vec::new();
         let mut cursor = bytes;
@@ -111,46 +120,51 @@ impl LookupTable {
 }
 
 #[cfg(test)]
-#[allow(clippy::assert_is_empty)]
 mod tests {
     use super::*;
     use crate::wim::header::ResourceFlags;
 
+    /// Verifies 50-byte `LookupEntry::read` binary decoding and `end_offset` calculation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MsiError`] if entry parsing or offset addition fails.
     #[test]
     fn test_lookup_entry_read() -> Result<()> {
         let mut data = vec![];
-        // 24 byte ResourceHeader
         let flags_size: u64 = (u64::from(ResourceFlags::COMPRESSED.bits()) << 56) | 0x03E8;
-        data.extend_from_slice(&flags_size.to_le_bytes()); // 8
-        data.extend_from_slice(&2000u64.to_le_bytes()); // offset: 8
-        data.extend_from_slice(&4000u64.to_le_bytes()); // orig: 8
-                                                        // PartNumber
-        data.extend_from_slice(&1u16.to_le_bytes()); // 2
-                                                     // RefCount
-        data.extend_from_slice(&2u32.to_le_bytes()); // 4
-                                                     // Hash
+        data.extend_from_slice(&flags_size.to_le_bytes());
+        data.extend_from_slice(&2000u64.to_le_bytes());
+        data.extend_from_slice(&4000u64.to_le_bytes());
+        data.extend_from_slice(&1u16.to_le_bytes());
+        data.extend_from_slice(&2u32.to_le_bytes());
         let hash = [0x55; 20];
-        data.extend_from_slice(&hash); // 20
+        data.extend_from_slice(&hash);
 
-        assert_eq!(data.len(), 50);
+        crate::check_eq!(data.len(), 50);
 
         let entry = LookupEntry::read(&*data)?;
-
-        assert_eq!(entry.resource.flags, ResourceFlags::COMPRESSED);
-        assert_eq!(entry.resource.size, 1000);
-        assert_eq!(entry.resource.offset, 2000);
-        assert_eq!(entry.resource.original_size, 4000);
-        assert_eq!(entry.part_number, 1);
-        assert_eq!(entry.ref_count, 2);
-        assert_eq!(entry.hash, FileHash(hash));
-        assert_eq!(entry.end_offset()?, 3000);
+        crate::check_eq!(entry.resource.flags, ResourceFlags::COMPRESSED);
+        crate::check_eq!(entry.resource.size, 1000);
+        crate::check_eq!(entry.resource.offset, 2000);
+        crate::check_eq!(entry.resource.original_size, 4000);
+        crate::check_eq!(entry.part_number, 1);
+        crate::check_eq!(entry.ref_count, 2);
+        crate::check_eq!(entry.hash, FileHash(hash));
+        crate::check_eq!(entry.end_offset()?, 3000);
+        crate::check!(LookupEntry::read(&[0u8; 10][..]).is_err());
         Ok(())
     }
 
+    /// Verifies `LookupTable::parse` across non-zero entries, zero-size entries with non-zero offsets/original sizes, and zero terminators.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MsiError`] if table parsing fails.
     #[test]
     fn test_lookup_table_parse() -> Result<()> {
         let mut data = vec![];
-        // Entry 1
+        // Entry 1: compressed non-zero size
         let flags_size: u64 = (u64::from(ResourceFlags::COMPRESSED.bits()) << 56) | 0x03E8;
         data.extend_from_slice(&flags_size.to_le_bytes());
         data.extend_from_slice(&2000u64.to_le_bytes());
@@ -159,10 +173,26 @@ mod tests {
         data.extend_from_slice(&1u32.to_le_bytes());
         data.extend_from_slice(&[0x11; 20]);
 
-        // Entry 2 (Terminator)
+        // Entry 2: size == 0, offset != 0 (not a terminator)
+        data.extend_from_slice(&0u64.to_le_bytes());
+        data.extend_from_slice(&2500u64.to_le_bytes());
+        data.extend_from_slice(&0u64.to_le_bytes());
+        data.extend_from_slice(&1u16.to_le_bytes());
+        data.extend_from_slice(&1u32.to_le_bytes());
+        data.extend_from_slice(&[0x12; 20]);
+
+        // Entry 3: size == 0, offset == 0, original_size != 0 (not a terminator)
+        data.extend_from_slice(&0u64.to_le_bytes());
+        data.extend_from_slice(&0u64.to_le_bytes());
+        data.extend_from_slice(&128u64.to_le_bytes());
+        data.extend_from_slice(&1u16.to_le_bytes());
+        data.extend_from_slice(&1u32.to_le_bytes());
+        data.extend_from_slice(&[0x13; 20]);
+
+        // Entry 4: all-zero terminator
         data.extend_from_slice(&[0u8; 50]);
 
-        // Entry 3 (Ignored due to terminator)
+        // Entry 5: ignored after terminator
         data.extend_from_slice(&flags_size.to_le_bytes());
         data.extend_from_slice(&3000u64.to_le_bytes());
         data.extend_from_slice(&4000u64.to_le_bytes());
@@ -171,11 +201,25 @@ mod tests {
         data.extend_from_slice(&[0x22; 20]);
 
         let table = LookupTable::parse(&data)?;
-        assert_eq!(table.entries.len(), 1);
-        assert_eq!(table.entries[0].resource.offset, 2000);
+        crate::check_eq!(table.entries.len(), 3);
+        crate::check_eq!(
+            crate::error::slice_get(&table.entries, 0)?.resource.offset,
+            2000
+        );
+        crate::check_eq!(
+            crate::error::slice_get(&table.entries, 1)?.resource.offset,
+            2500
+        );
+        crate::check_eq!(
+            crate::error::slice_get(&table.entries, 2)?
+                .resource
+                .original_size,
+            128
+        );
         Ok(())
     }
 
+    /// Verifies `LookupEntry::end_offset` rejects `u64` addition overflow with `MsiError::InvalidArgument`.
     #[test]
     fn test_end_offset_overflow() {
         let mut entry = LookupEntry::default();
@@ -185,11 +229,13 @@ mod tests {
         assert!(matches!(err, MsiError::InvalidArgument { .. }));
     }
 
+    /// Verifies `Default`, `Clone`, `Debug`, and `PartialEq` traits on `LookupTable` and `LookupEntry`.
     #[test]
     fn test_lookup_traits() {
         let mut t1 = LookupTable::default();
         t1.entries.push(LookupEntry::default());
         let t2 = t1.clone();
         assert_eq!(t1, t2);
+        assert_ne!(format!("{t1:?}").len(), 0);
     }
 }

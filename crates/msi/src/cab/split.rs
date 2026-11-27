@@ -138,10 +138,13 @@ impl SplitSetValidator {
             parsed_headers.push((name.as_str(), header));
         }
 
-        let expected_set_id = parsed_headers[0].1.set_id;
+        let expected_set_id = crate::error::slice_get(&parsed_headers, 0)?.1.set_id;
 
         for (idx, (name, header)) in parsed_headers.iter().enumerate() {
-            #[allow(clippy::cast_possible_truncation)]
+            #[allow(
+                clippy::cast_possible_truncation,
+                reason = "Bounded binary format or domain value fits within target integer width"
+            )]
             let expected_idx = idx as u16;
             if header.cabinet_index != expected_idx {
                 return Err(MsiError::InvalidCabData {
@@ -163,7 +166,7 @@ impl SplitSetValidator {
 
             // Verify previous cabinet link
             if idx > 0 {
-                let prev_name = parsed_headers[idx - 1].0;
+                let prev_name = crate::error::slice_get(&parsed_headers, idx.saturating_sub(1))?.0;
                 if !header.flags.has_prev_cabinet() {
                     return Err(MsiError::InvalidCabData {
                         reason: format!("Cabinet '{name}' missing CFHDR_PREV_CABINET flag"),
@@ -186,8 +189,8 @@ impl SplitSetValidator {
             }
 
             // Verify next cabinet link
-            if idx + 1 < parsed_headers.len() {
-                let next_name = parsed_headers[idx + 1].0;
+            if idx.saturating_add(1) < parsed_headers.len() {
+                let next_name = crate::error::slice_get(&parsed_headers, idx.saturating_add(1))?.0;
                 if !header.flags.has_next_cabinet() {
                     return Err(MsiError::InvalidCabData {
                         reason: format!("Cabinet '{name}' missing CFHDR_NEXT_CABINET flag"),
@@ -443,21 +446,21 @@ impl MultiCabinetWriter {
                     chunks.push(std::mem::take(&mut current_chunk));
                 }
                 let part1_len = self.threshold_bytes;
-                let part1_data = data[..part1_len].to_vec();
-                let part2_data = data[part1_len..].to_vec();
+                let part1_data = data.get(..part1_len).unwrap_or_default().to_vec();
+                let part2_data = data.get(part1_len..).unwrap_or_default().to_vec();
 
                 current_chunk.push((name.clone(), part1_data, FolderIndex::ContinuedToNext));
                 chunks.push(std::mem::take(&mut current_chunk));
 
                 current_chunk.push((name.clone(), part2_data, FolderIndex::ContinuedFromPrev));
-                current_size = data.len() - part1_len;
-            } else if current_size + file_len > self.threshold_bytes {
+                current_size = data.len().saturating_sub(part1_len);
+            } else if current_size.saturating_add(file_len) > self.threshold_bytes {
                 chunks.push(std::mem::take(&mut current_chunk));
                 current_chunk.push((name.clone(), data.clone(), FolderIndex::Index(0)));
                 current_size = file_len;
             } else {
                 current_chunk.push((name.clone(), data.clone(), FolderIndex::Index(0)));
-                current_size += file_len;
+                current_size = current_size.saturating_add(file_len);
             }
         }
 
@@ -467,10 +470,13 @@ impl MultiCabinetWriter {
         let mut artifacts = Vec::with_capacity(total_cabs);
 
         for (idx, chunk) in chunks.into_iter().enumerate() {
-            #[allow(clippy::cast_possible_truncation)]
+            #[allow(
+                clippy::cast_possible_truncation,
+                reason = "Bounded binary format or domain value fits within target integer width"
+            )]
             let cab_idx = idx as u16;
-            let cab_filename = format!("{}{}.cab", self.cab_name_prefix, idx + 1);
-            let disk_label = format!("{} {}", self.disk_label_prefix, idx + 1);
+            let cab_filename = format!("{}{}.cab", self.cab_name_prefix, idx.saturating_add(1));
+            let disk_label = format!("{} {}", self.disk_label_prefix, idx.saturating_add(1));
 
             let mut writer = CabinetWriter::new(self.compression_type);
             writer.set_set_id(self.set_id);
@@ -483,10 +489,10 @@ impl MultiCabinetWriter {
                 );
             }
 
-            if idx + 1 < total_cabs {
+            if idx.saturating_add(1) < total_cabs {
                 writer.set_next_cabinet(
-                    format!("{}{}.cab", self.cab_name_prefix, idx + 2),
-                    format!("{} {}", self.disk_label_prefix, idx + 2),
+                    format!("{}{}.cab", self.cab_name_prefix, idx.saturating_add(2)),
+                    format!("{} {}", self.disk_label_prefix, idx.saturating_add(2)),
                 );
             }
 
@@ -509,9 +515,10 @@ impl MultiCabinetWriter {
 }
 
 #[cfg(test)]
-#[allow(clippy::manual_flatten)]
 mod tests {
+    use super::*;
 
+    /// Verifies `InMemoryMediaProvider::request_cabinet` returns `MsiError::InvalidCabData` when a volume is absent.
     #[test]
     fn test_in_memory_media_provider_missing_cabinet() {
         let mut provider = InMemoryMediaProvider::new();
@@ -521,23 +528,24 @@ mod tests {
             .unwrap_or_default();
         assert!(matches!(err, MsiError::InvalidCabData { .. }));
     }
-    use super::*;
 
+    /// Verifies `SplitSetValidator::validate_split_set` across valid chains and every linkage error condition.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MsiError`] if building test cabinet fixtures fails.
     #[test]
-    fn test_multi_cabinet_set_validator_all_checks() {
-        // 1. Empty set error
-        assert!(SplitSetValidator::validate_split_set(&[]).is_err());
+    fn test_multi_cabinet_set_validator_all_checks() -> Result<()> {
+        crate::check!(SplitSetValidator::validate_split_set(&[]).is_err());
 
-        // 2. Corrupted cabinet bytes error
         let corrupt_set = vec![("disk1.cab".to_string(), vec![0u8; 8])];
-        assert!(SplitSetValidator::validate_split_set(&corrupt_set).is_err());
+        crate::check!(SplitSetValidator::validate_split_set(&corrupt_set).is_err());
 
-        // Helper to build a basic valid cabinet
         let make_cab = |set_id: u16,
                         idx: u16,
                         prev: Option<(&str, &str)>,
                         next: Option<(&str, &str)>|
-         -> Vec<u8> {
+         -> Result<Vec<u8>> {
             let mut writer = CabinetWriter::new(CompressionType::None);
             writer.set_set_id(set_id);
             writer.set_cabinet_index(idx);
@@ -547,47 +555,47 @@ mod tests {
             if let Some((n_name, n_disk)) = next {
                 writer.set_next_cabinet(n_name, n_disk);
             }
-            let _ = writer.add_file("dummy.txt", b"content");
-            writer.build().unwrap_or_default()
+            writer.add_file("dummy.txt", b"content")?;
+            writer.build()
         };
 
-        let c1_valid = make_cab(100, 0, None, Some(("disk2.cab", "Disk 2")));
-        let c2_valid = make_cab(100, 1, Some(("disk1.cab", "Disk 1")), None);
+        let c1_valid = make_cab(100, 0, None, Some(("disk2.cab", "Disk 2")))?;
+        let c2_valid = make_cab(100, 1, Some(("disk1.cab", "Disk 1")), None)?;
 
         // 3. Valid 2-cabinet set
         let valid_set = vec![
             ("disk1.cab".to_string(), c1_valid.clone()),
             ("disk2.cab".to_string(), c2_valid.clone()),
         ];
-        assert!(SplitSetValidator::validate_split_set(&valid_set).is_ok());
+        crate::check!(SplitSetValidator::validate_split_set(&valid_set).is_ok());
 
         // 4. Cabinet index mismatch (expected 0, got 1)
         let bad_idx_set = vec![("disk1.cab".to_string(), c2_valid.clone())];
-        assert!(SplitSetValidator::validate_split_set(&bad_idx_set).is_err());
+        crate::check!(SplitSetValidator::validate_split_set(&bad_idx_set).is_err());
 
         // 5. Set ID mismatch
-        let c2_bad_set_id = make_cab(200, 1, Some(("disk1.cab", "Disk 1")), None);
+        let c2_bad_set_id = make_cab(200, 1, Some(("disk1.cab", "Disk 1")), None)?;
         let bad_set_id_set = vec![
             ("disk1.cab".to_string(), c1_valid.clone()),
             ("disk2.cab".to_string(), c2_bad_set_id),
         ];
-        assert!(SplitSetValidator::validate_split_set(&bad_set_id_set).is_err());
+        crate::check!(SplitSetValidator::validate_split_set(&bad_set_id_set).is_err());
 
         // 6. idx > 0 missing CFHDR_PREV_CABINET flag
-        let c2_no_prev = make_cab(100, 1, None, None);
+        let c2_no_prev = make_cab(100, 1, None, None)?;
         let bad_prev_flag = vec![
             ("disk1.cab".to_string(), c1_valid.clone()),
             ("disk2.cab".to_string(), c2_no_prev),
         ];
-        assert!(SplitSetValidator::validate_split_set(&bad_prev_flag).is_err());
+        crate::check!(SplitSetValidator::validate_split_set(&bad_prev_flag).is_err());
 
         // 7. idx > 0 with wrong prev_cabinet name
-        let c2_wrong_prev = make_cab(100, 1, Some(("other.cab", "Disk 1")), None);
+        let c2_wrong_prev = make_cab(100, 1, Some(("other.cab", "Disk 1")), None)?;
         let bad_prev_name = vec![
             ("disk1.cab".to_string(), c1_valid.clone()),
             ("disk2.cab".to_string(), c2_wrong_prev),
         ];
-        assert!(SplitSetValidator::validate_split_set(&bad_prev_name).is_err());
+        crate::check!(SplitSetValidator::validate_split_set(&bad_prev_name).is_err());
 
         // 8. idx == 0 has CFHDR_PREV_CABINET flag
         let c1_has_prev = make_cab(
@@ -595,28 +603,28 @@ mod tests {
             0,
             Some(("pre.cab", "Disk 0")),
             Some(("disk2.cab", "Disk 2")),
-        );
+        )?;
         let bad_c1_prev = vec![
             ("disk1.cab".to_string(), c1_has_prev),
             ("disk2.cab".to_string(), c2_valid.clone()),
         ];
-        assert!(SplitSetValidator::validate_split_set(&bad_c1_prev).is_err());
+        crate::check!(SplitSetValidator::validate_split_set(&bad_c1_prev).is_err());
 
         // 9. idx + 1 < len missing CFHDR_NEXT_CABINET flag
-        let c1_no_next = make_cab(100, 0, None, None);
+        let c1_no_next = make_cab(100, 0, None, None)?;
         let bad_c1_no_next = vec![
             ("disk1.cab".to_string(), c1_no_next),
             ("disk2.cab".to_string(), c2_valid.clone()),
         ];
-        assert!(SplitSetValidator::validate_split_set(&bad_c1_no_next).is_err());
+        crate::check!(SplitSetValidator::validate_split_set(&bad_c1_no_next).is_err());
 
         // 10. idx + 1 < len with wrong next_cabinet name
-        let c1_wrong_next = make_cab(100, 0, None, Some(("other.cab", "Disk 2")));
+        let c1_wrong_next = make_cab(100, 0, None, Some(("other.cab", "Disk 2")))?;
         let bad_c1_name = vec![
             ("disk1.cab".to_string(), c1_wrong_next),
             ("disk2.cab".to_string(), c2_valid),
         ];
-        assert!(SplitSetValidator::validate_split_set(&bad_c1_name).is_err());
+        crate::check!(SplitSetValidator::validate_split_set(&bad_c1_name).is_err());
 
         // 11. idx + 1 == len has CFHDR_NEXT_CABINET flag
         let c2_has_next = make_cab(
@@ -624,247 +632,172 @@ mod tests {
             1,
             Some(("disk1.cab", "Disk 1")),
             Some(("disk3.cab", "Disk 3")),
-        );
+        )?;
         let bad_last_next = vec![
             ("disk1.cab".to_string(), c1_valid),
             ("disk2.cab".to_string(), c2_has_next),
         ];
-        assert!(SplitSetValidator::validate_split_set(&bad_last_next).is_err());
+        crate::check!(SplitSetValidator::validate_split_set(&bad_last_next).is_err());
+        Ok(())
     }
-    #[allow(clippy::cognitive_complexity)]
+    /// Verifies `MultiCabinetReader` extracts contained files, reassembles split files across volumes, and formats `Debug`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MsiError`] if building or reading valid multi-cabinet fixtures fails.
     #[test]
-    #[allow(clippy::too_many_lines)]
-    fn test_multi_cabinet_reader_all_paths() {
+    fn test_multi_cabinet_reader_contained_and_split_roundtrip() -> Result<()> {
+        crate::check!(MultiCabinetReader::new(&[0u8; 4], None).is_err());
+
         let mut w_contained = CabinetWriter::new(CompressionType::None);
         w_contained.set_set_id(1);
         w_contained.set_cabinet_index(0);
-        let _ = w_contained.add_file("contained.txt", b"fully contained file content");
-        let contained_bytes = w_contained.build().unwrap_or_default();
+        w_contained.add_file("contained.txt", b"fully contained file content")?;
+        let contained_bytes = w_contained.build()?;
 
-        // MultiCabinetReader debug formatting
-        let reader_res = MultiCabinetReader::new(&contained_bytes, None);
-        assert!(reader_res.is_ok());
-        for res in [reader_res, MultiCabinetReader::new(&[0u8; 4], None)] {
-            if let Ok(mut r) = res {
-                assert_ne!(format!("{r:?}"), "");
-                // Extract fully contained file (FolderIndex::Index(_))
-                let extracted = r.extract_file("contained.txt");
-                assert_eq!(
-                    extracted.as_deref(),
-                    Ok(&b"fully contained file content"[..])
-                );
-                // Extract non-existent file
-                assert!(r.extract_file("nonexistent.txt").is_err());
-            }
-        }
+        let mut r_contained = MultiCabinetReader::new(&contained_bytes, None)?;
+        crate::check_ne!(format!("{r_contained:?}").len(), 0);
+        crate::check_eq!(
+            r_contained.extract_file("contained.txt")?,
+            b"fully contained file content"
+        );
+        crate::check!(r_contained.extract_file("nonexistent.txt").is_err());
 
-        // Test with provider debug formatting
         let prov = InMemoryMediaProvider::new();
-        for res in [
-            MultiCabinetReader::new(&contained_bytes, Some(Box::new(prov))),
-            MultiCabinetReader::new(&[0u8; 4], None),
-        ] {
-            if let Ok(r) = res {
-                assert_ne!(format!("{r:?}"), "");
-            }
-        }
+        let r_with_prov = MultiCabinetReader::new(&contained_bytes, Some(Box::new(prov)))?;
+        crate::check_ne!(format!("{r_with_prov:?}").len(), 0);
 
-        // Create a 2-volume split set where large.bin is split across volumes
         let mut split_writer =
             MultiCabinetWriter::new(50, 42, "Disk", "disk", CompressionType::None);
         let large_payload = vec![0xABu8; 120];
-        let _ = split_writer.add_file("large.bin", &large_payload);
-        let artifacts_res = split_writer.pack();
-        assert!(artifacts_res.is_ok());
-        for res in [
-            artifacts_res,
-            Err(MsiError::InvalidCabData {
-                reason: String::new(),
-            }),
-        ] {
-            if let Ok(artifacts) = res {
-                assert_eq!(artifacts.len(), 2);
+        split_writer.add_file("large.bin", &large_payload)?;
+        let artifacts = split_writer.pack()?;
+        crate::check_eq!(artifacts.len(), 2);
 
-                // 1. Success path: extraction across both volumes with provider
-                let mut provider = InMemoryMediaProvider::new();
-                provider.add_cabinet(artifacts[1].filename.clone(), artifacts[1].data.clone());
-                for r_res in [
-                    MultiCabinetReader::new(&artifacts[0].data, Some(Box::new(provider))),
-                    MultiCabinetReader::new(&[0u8; 4], None),
-                ] {
-                    if let Ok(mut reader) = r_res {
-                        let extracted = reader.extract_file("large.bin");
-                        assert_eq!(extracted.as_deref(), Ok(&*large_payload));
-                    }
-                }
+        let mut provider = InMemoryMediaProvider::new();
+        provider.add_cabinet(
+            crate::error::slice_get(&artifacts, 1)?.filename.clone(),
+            crate::error::slice_get(&artifacts, 1)?.data.clone(),
+        );
+        let first_vol = &crate::error::slice_get(&artifacts, 0)?.data;
+        let mut reader = MultiCabinetReader::new(first_vol, Some(Box::new(provider)))?;
+        crate::check_eq!(reader.extract_file("large.bin")?, large_payload);
+        Ok(())
+    }
 
-                // 2. Extraction starting from volume 2 (FolderIndex::ContinuedFromPrev)
-                for r_res in [
-                    MultiCabinetReader::new(&artifacts[1].data, None),
-                    MultiCabinetReader::new(&[0u8; 4], None),
-                ] {
-                    if let Ok(mut r2) = r_res {
-                        assert!(r2.extract_file("large.bin").is_err());
-                    }
-                }
+    /// Verifies `MultiCabinetReader::extract_file` error paths for missing providers, corrupt volumes, and broken links.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MsiError`] if building test fixtures fails.
+    #[test]
+    fn test_multi_cabinet_reader_error_branches() -> Result<()> {
+        let mut split_writer =
+            MultiCabinetWriter::new(50, 42, "Disk", "disk", CompressionType::None);
+        split_writer.add_file("large.bin", &[0xABu8; 120])?;
+        let artifacts = split_writer.pack()?;
+        let first_vol = &crate::error::slice_get(&artifacts, 0)?.data;
 
-                // 3. Extraction without provider (None)
-                for r_res in [
-                    MultiCabinetReader::new(&artifacts[0].data, None),
-                    MultiCabinetReader::new(&[0u8; 4], None),
-                ] {
-                    if let Ok(mut r_no_prov) = r_res {
-                        assert!(r_no_prov.extract_file("large.bin").is_err());
-                    }
-                }
+        let mut r2 = MultiCabinetReader::new(&crate::error::slice_get(&artifacts, 1)?.data, None)?;
+        crate::check!(r2.extract_file("large.bin").is_err());
 
-                // 4. Provider fails to supply requested volume
-                let empty_prov = InMemoryMediaProvider::new();
-                for r_res in [
-                    MultiCabinetReader::new(&artifacts[0].data, Some(Box::new(empty_prov))),
-                    MultiCabinetReader::new(&[0u8; 4], None),
-                ] {
-                    if let Ok(mut r_bad_prov) = r_res {
-                        assert!(r_bad_prov.extract_file("large.bin").is_err());
-                    }
-                }
+        let mut r_no_prov = MultiCabinetReader::new(first_vol, None)?;
+        crate::check!(r_no_prov.extract_file("large.bin").is_err());
 
-                // 5. Provider supplies corrupted volume
-                let mut corrupt_prov = InMemoryMediaProvider::new();
-                corrupt_prov.add_cabinet(artifacts[1].filename.clone(), vec![0u8; 10]);
-                for r_res in [
-                    MultiCabinetReader::new(&artifacts[0].data, Some(Box::new(corrupt_prov))),
-                    MultiCabinetReader::new(&[0u8; 4], None),
-                ] {
-                    if let Ok(mut r_corrupt_prov) = r_res {
-                        assert!(r_corrupt_prov.extract_file("large.bin").is_err());
-                    }
-                }
+        let empty_prov = InMemoryMediaProvider::new();
+        let mut r_bad_prov = MultiCabinetReader::new(first_vol, Some(Box::new(empty_prov)))?;
+        crate::check!(r_bad_prov.extract_file("large.bin").is_err());
 
-                // 5b. Provider supplies valid volume without continued file (part2 missing)
-                let mut missing_file_prov = InMemoryMediaProvider::new();
-                let other_cab = CabinetWriter::new(CompressionType::None)
-                    .build()
-                    .unwrap_or_default();
-                missing_file_prov.add_cabinet(artifacts[1].filename.clone(), other_cab);
-                for r_res in [
-                    MultiCabinetReader::new(&artifacts[0].data, Some(Box::new(missing_file_prov))),
-                    MultiCabinetReader::new(&[0u8; 4], None),
-                ] {
-                    if let Ok(mut r_missing) = r_res {
-                        assert!(r_missing.extract_file("large.bin").is_err());
-                    }
-                }
+        let mut corrupt_prov = InMemoryMediaProvider::new();
+        corrupt_prov.add_cabinet(
+            crate::error::slice_get(&artifacts, 1)?.filename.clone(),
+            vec![0u8; 10],
+        );
+        let mut r_corrupt = MultiCabinetReader::new(first_vol, Some(Box::new(corrupt_prov)))?;
+        crate::check!(r_corrupt.extract_file("large.bin").is_err());
 
-                // 5c. Primary cabinet has truncated data block causing part1 extraction failure
-                let mut truncated_primary = artifacts[0].data.clone();
-                truncated_primary.truncate(truncated_primary.len().saturating_sub(10));
-                let mut valid_prov = InMemoryMediaProvider::new();
-                valid_prov.add_cabinet(artifacts[1].filename.clone(), artifacts[1].data.clone());
-                for r_res in [
-                    MultiCabinetReader::new(&truncated_primary, Some(Box::new(valid_prov))),
-                    MultiCabinetReader::new(&[0u8; 4], None),
-                ] {
-                    if let Ok(mut r_bad_part1) = r_res {
-                        assert!(r_bad_part1.extract_file("large.bin").is_err());
-                    }
-                }
-            }
-        }
+        let mut missing_file_prov = InMemoryMediaProvider::new();
+        let other_cab = CabinetWriter::new(CompressionType::None).build()?;
+        missing_file_prov.add_cabinet(
+            crate::error::slice_get(&artifacts, 1)?.filename.clone(),
+            other_cab,
+        );
+        let mut r_missing = MultiCabinetReader::new(first_vol, Some(Box::new(missing_file_prov)))?;
+        crate::check!(r_missing.extract_file("large.bin").is_err());
 
-        // 6. ContinuedToNext but next_cabinet header string is empty
+        let mut truncated_primary = crate::error::slice_get(&artifacts, 0)?.data.clone();
+        truncated_primary.truncate(truncated_primary.len().saturating_sub(10));
+        let mut valid_prov = InMemoryMediaProvider::new();
+        valid_prov.add_cabinet(
+            crate::error::slice_get(&artifacts, 1)?.filename.clone(),
+            crate::error::slice_get(&artifacts, 1)?.data.clone(),
+        );
+        let mut r_bad_part1 =
+            MultiCabinetReader::new(&truncated_primary, Some(Box::new(valid_prov)))?;
+        crate::check!(r_bad_part1.extract_file("large.bin").is_err());
+
         let mut w_no_next = CabinetWriter::new(CompressionType::None);
         w_no_next.set_set_id(1);
         w_no_next.set_cabinet_index(0);
-        let _ = w_no_next.add_file_with_folder_index(
+        w_no_next.add_file_with_folder_index(
             "split.bin",
             b"part1",
             FolderIndex::ContinuedToNext,
-        );
-        let no_next_bytes = w_no_next.build().unwrap_or_default();
-        for r_res in [
-            MultiCabinetReader::new(&no_next_bytes, None),
-            MultiCabinetReader::new(&[0u8; 4], None),
-        ] {
-            if let Ok(mut r) = r_res {
-                assert!(r.extract_file("split.bin").is_err());
-            }
-        }
+        )?;
+        let no_next_bytes = w_no_next.build()?;
+        let mut r_no_next = MultiCabinetReader::new(&no_next_bytes, None)?;
+        crate::check!(r_no_next.extract_file("split.bin").is_err());
+        Ok(())
     }
 
+    /// Verifies `MultiCabinetWriter` empty packing, duplicate detection, threshold splitting, and case-insensitive collisions.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MsiError`] if valid multi-cabinet packing fails.
     #[test]
-    fn test_multi_cabinet_writer_chunking_and_errors() {
-        // 1. Empty files packing
+    fn test_multi_cabinet_writer_chunking_and_errors() -> Result<()> {
         let mut writer_empty =
             MultiCabinetWriter::new(1000, 1, "Disk", "disk", CompressionType::None);
-        for res in [
-            writer_empty.pack(),
-            Err(MsiError::InvalidCabData {
-                reason: String::new(),
-            }),
-        ] {
-            if let Ok(artifacts) = res {
-                assert_eq!(artifacts.len(), 1);
-                assert_eq!(artifacts[0].cabinet_index, 0);
-            }
-        }
+        let empty_artifacts = writer_empty.pack()?;
+        crate::check_eq!(empty_artifacts.len(), 1);
+        crate::check_eq!(
+            crate::error::slice_get(&empty_artifacts, 0)?.cabinet_index,
+            0
+        );
 
-        // 2. Duplicate file error
         let mut writer_dup =
             MultiCabinetWriter::new(1000, 1, "Disk", "disk", CompressionType::None);
-        assert!(writer_dup.add_file("f.txt", b"1").is_ok());
-        assert!(writer_dup.add_file("f.txt", b"2").is_err());
+        writer_dup.add_file("f.txt", b"1")?;
+        crate::check!(writer_dup.add_file("f.txt", b"2").is_err());
 
-        // 3. Small file before large file exceeding threshold (exercises line 427)
         let mut writer_small_then_large =
             MultiCabinetWriter::new(50, 2, "Disk", "disk", CompressionType::None);
-        assert!(writer_small_then_large
-            .add_file("small.txt", &[0x11; 30])
-            .is_ok());
-        assert!(writer_small_then_large
-            .add_file("large.txt", &[0x22; 100])
-            .is_ok());
-        for res in [
-            writer_small_then_large.pack(),
-            Err(MsiError::InvalidCabData {
-                reason: String::new(),
-            }),
-        ] {
-            if let Ok(artifacts) = res {
-                assert!(artifacts.len() >= 3);
-            }
-        }
+        writer_small_then_large.add_file("small.txt", &[0x11; 30])?;
+        writer_small_then_large.add_file("large.txt", &[0x22; 100])?;
+        crate::check!(writer_small_then_large.pack()?.len() >= 3);
 
-        // 4. Multiple medium files triggering threshold chunking (exercises line 450)
         let mut writer_multi =
             MultiCabinetWriter::new(50, 3, "Disk", "disk", CompressionType::None);
-        assert!(writer_multi.add_file("m1.txt", &[0x33; 30]).is_ok());
-        assert!(writer_multi.add_file("m2.txt", &[0x44; 30]).is_ok());
-        for res in [
-            writer_multi.pack(),
-            Err(MsiError::InvalidCabData {
-                reason: String::new(),
-            }),
-        ] {
-            if let Ok(artifacts) = res {
-                assert_eq!(artifacts.len(), 2);
-            }
-        }
+        writer_multi.add_file("m1.txt", &[0x33; 30])?;
+        writer_multi.add_file("m2.txt", &[0x44; 30])?;
+        crate::check_eq!(writer_multi.pack()?.len(), 2);
 
-        // 5. Case-insensitive collision in same chunk triggers build error
         let mut writer_collision =
             MultiCabinetWriter::new(1000, 4, "Disk", "disk", CompressionType::None);
-        assert!(writer_collision.add_file("file.txt", b"a").is_ok());
-        assert!(writer_collision.add_file("FILE.TXT", b"b").is_ok());
-        assert!(writer_collision.pack().is_err());
+        writer_collision.add_file("file.txt", b"a")?;
+        writer_collision.add_file("FILE.TXT", b"b")?;
+        crate::check!(writer_collision.pack().is_err());
+        Ok(())
     }
 
+    /// Verifies traits and media size constants in `cab::split`.
     #[test]
     fn test_split_types_and_traits() {
         let v = SplitSetValidator;
         let v_copy = v;
         assert_eq!(v, v_copy);
-        assert_ne!(format!("{v:?}"), "");
+        assert_ne!(format!("{v:?}").len(), 0);
 
         let artifact = SplitCabinetArtifact {
             filename: "disk1.cab".to_string(),
@@ -872,17 +805,16 @@ mod tests {
             cabinet_index: 0,
             data: vec![1, 2, 3],
         };
-        #[allow(clippy::redundant_clone)]
-        let artifact_clone = artifact.clone();
-        assert_eq!(artifact, artifact_clone);
-        assert_ne!(format!("{artifact:?}"), "");
+        assert_eq!(artifact, Clone::clone(&artifact));
+        assert_ne!(format!("{artifact:?}").len(), 0);
 
         let mut provider = InMemoryMediaProvider::new();
         provider.add_cabinet("c.cab", vec![1]);
-        let provider_clone = provider.clone();
-        assert_ne!(format!("{provider_clone:?}"), "");
+        assert_eq!(
+            format!("{provider:?}"),
+            format!("{:?}", Clone::clone(&provider))
+        );
 
-        // Media sizes constants
         const {
             assert!(MEDIA_SIZE_CD_650MB > 0);
             assert!(MEDIA_SIZE_CD_700MB > 0);

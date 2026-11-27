@@ -20,16 +20,22 @@ pub enum Variant {
 }
 
 impl Variant {
-    /// Extracts the object if this variant is an object.
+    /// Extracts the boxed [`AutomationObject`] if this variant is [`Variant::Object`].
+    ///
+    /// # Returns
+    ///
+    /// Contained `Box<dyn AutomationObject>` trait object.
     ///
     /// # Errors
-    /// Returns an error if the variant is not an `Object`.
+    ///
+    /// Returns [`MsiError::ActionExecution`] if the variant is not [`Variant::Object`].
     pub fn into_object(self) -> Result<Box<dyn AutomationObject>> {
         match self {
             Self::Object(obj) => Ok(obj),
-            _ => Err(MsiError::ActionExecutionError(
-                "Expected Object variant".to_string(),
-            )),
+            _ => Err(MsiError::ActionExecution {
+                action: "Variant::into_object".to_string(),
+                reason: "Expected Object variant".to_string(),
+            }),
         }
     }
 }
@@ -55,12 +61,12 @@ pub trait AutomationObject: Debug + Send + Sync + 'static {
     ///
     /// # Arguments
     ///
-    /// * `name` - Identifier or name of the target entity.
-    /// * `args` - Command-line or invocation arguments slice.
+    /// * `name` - Method name on the COM `IDispatch` object.
+    /// * `args` - Positional [`Variant`] arguments passed to the method.
     ///
     /// # Returns
     ///
-    /// `Ok(Variant)` on success, or an error if the operation fails.
+    /// Return [`Variant`] produced by the invoked method.
     fn invoke(&self, name: &str, args: &[Variant]) -> Result<Variant>;
 
     /// Retrieves a property from the automation object.
@@ -70,11 +76,11 @@ pub trait AutomationObject: Debug + Send + Sync + 'static {
     ///
     /// # Arguments
     ///
-    /// * `name` - Identifier or name of the target entity.
+    /// * `name` - Property name on the COM `IDispatch` object.
     ///
     /// # Returns
     ///
-    /// `Ok(Variant)` on success, or an error if the operation fails.
+    /// Current [`Variant`] value of the requested property.
     fn get_property(&self, name: &str) -> Result<Variant>;
 
     /// Sets a property on the automation object.
@@ -139,25 +145,28 @@ impl AutomationObject for Installer {
     fn invoke(&self, name: &str, _args: &[Variant]) -> Result<Variant> {
         match name {
             "OpenPackage" => Ok(Variant::Object(Box::new(Session::new()))),
-            _ => Err(MsiError::ActionExecutionError(format!(
-                "Method '{name}' not found on Installer"
-            ))),
+            _ => Err(MsiError::ActionExecution {
+                action: format!("Installer.{name}"),
+                reason: format!("Method '{name}' not found on Installer"),
+            }),
         }
     }
 
     fn get_property(&self, name: &str) -> Result<Variant> {
         match name {
             "Version" => Ok(Variant::String(self.version.clone())),
-            _ => Err(MsiError::ActionExecutionError(format!(
-                "Property '{name}' not found on Installer"
-            ))),
+            _ => Err(MsiError::ActionExecution {
+                action: format!("Installer.{name}"),
+                reason: format!("Property '{name}' not found on Installer"),
+            }),
         }
     }
 
     fn set_property(&mut self, name: &str, _value: Variant) -> Result<()> {
-        Err(MsiError::ActionExecutionError(format!(
-            "Property '{name}' is read-only or not found on Installer"
-        )))
+        Err(MsiError::ActionExecution {
+            action: format!("Installer.{name}"),
+            reason: format!("Property '{name}' is read-only or not found on Installer"),
+        })
     }
 
     fn clone_box(&self) -> Box<dyn AutomationObject> {
@@ -188,18 +197,20 @@ impl AutomationObject for Session {
     fn invoke(&self, name: &str, _args: &[Variant]) -> Result<Variant> {
         match name {
             "DoAction" => Ok(Variant::I32(1)),
-            _ => Err(MsiError::ActionExecutionError(format!(
-                "Method '{name}' not found on Session"
-            ))),
+            _ => Err(MsiError::ActionExecution {
+                action: format!("Session.{name}"),
+                reason: format!("Method '{name}' not found on Session"),
+            }),
         }
     }
 
     fn get_property(&self, name: &str) -> Result<Variant> {
         match name {
             "Language" => Ok(Variant::I32(self.language)),
-            _ => Err(MsiError::ActionExecutionError(format!(
-                "Property '{name}' not found on Session"
-            ))),
+            _ => Err(MsiError::ActionExecution {
+                action: format!("Session.{name}"),
+                reason: format!("Property '{name}' not found on Session"),
+            }),
         }
     }
 
@@ -210,14 +221,16 @@ impl AutomationObject for Session {
                     self.language = lang;
                     Ok(())
                 } else {
-                    Err(MsiError::ActionExecutionError(
-                        "Type mismatch for Language property".to_string(),
-                    ))
+                    Err(MsiError::ActionExecution {
+                        action: "Session.Language".to_string(),
+                        reason: "Type mismatch for Language property".to_string(),
+                    })
                 }
             }
-            _ => Err(MsiError::ActionExecutionError(format!(
-                "Property '{name}' not found or read-only on Session"
-            ))),
+            _ => Err(MsiError::ActionExecution {
+                action: format!("Session.{name}"),
+                reason: format!("Property '{name}' not found or read-only on Session"),
+            }),
         }
     }
 
@@ -238,7 +251,7 @@ impl Record {
     ///
     /// # Arguments
     ///
-    /// * `count` - The count value.
+    /// * `count` - Number of record fields to allocate.
     ///
     /// # Returns
     ///
@@ -255,25 +268,28 @@ impl AutomationObject for Record {
     fn invoke(&self, name: &str, _args: &[Variant]) -> Result<Variant> {
         match name {
             "ClearData" => Ok(Variant::Empty),
-            _ => Err(MsiError::ActionExecutionError(format!(
-                "Method '{name}' not found on Record"
-            ))),
+            _ => Err(MsiError::ActionExecution {
+                action: format!("Record.{name}"),
+                reason: format!("Method '{name}' not found on Record"),
+            }),
         }
     }
 
     fn get_property(&self, name: &str) -> Result<Variant> {
         match name {
             "FieldCount" => Ok(Variant::I32(i32::try_from(self.fields.len()).unwrap_or(0))),
-            _ => Err(MsiError::ActionExecutionError(format!(
-                "Property '{name}' not found on Record"
-            ))),
+            _ => Err(MsiError::ActionExecution {
+                action: format!("Record.{name}"),
+                reason: format!("Property '{name}' not found on Record"),
+            }),
         }
     }
 
     fn set_property(&mut self, name: &str, _value: Variant) -> Result<()> {
-        Err(MsiError::ActionExecutionError(format!(
-            "Property '{name}' not found or read-only on Record"
-        )))
+        Err(MsiError::ActionExecution {
+            action: format!("Record.{name}"),
+            reason: format!("Property '{name}' not found or read-only on Record"),
+        })
     }
 
     fn clone_box(&self) -> Box<dyn AutomationObject> {
@@ -303,7 +319,7 @@ impl StringList {
     ///
     /// # Arguments
     ///
-    /// * `item` - The item value.
+    /// * `item` - String value to append.
     pub fn add(&mut self, item: String) {
         self.items.push(item);
     }
@@ -311,29 +327,30 @@ impl StringList {
     /// Retrieves an item by 1-based index (COM style).
     ///
     /// # Errors
-    /// Returns `MsiError::ActionExecutionError` if the index is out of bounds.
+    /// Returns [`MsiError::ActionExecution`] if the index is out of bounds.
     ///
     /// # Arguments
     ///
-    /// * `index` - Zero-based element index.
+    /// * `index` - One-based element index.
     ///
     /// # Returns
     ///
-    /// `Ok` containing the formatted or resolved string, or an error on failure.
+    /// Cloned string at `index`.
     pub fn item(&self, index: usize) -> Result<String> {
         if index == 0 || index > self.items.len() {
-            return Err(MsiError::ActionExecutionError(
-                "StringList index out of bounds".to_string(),
-            ));
+            return Err(MsiError::ActionExecution {
+                action: "StringList.Item".to_string(),
+                reason: "StringList index out of bounds".to_string(),
+            });
         }
-        Ok(self.items[index - 1].clone())
+        Ok(crate::error::slice_get(&self.items, index.saturating_sub(1))?.clone())
     }
 
     /// Returns the number of items.
     ///
     /// # Returns
     ///
-    /// Computed `usize` numeric result or status code.
+    /// Element count in the `StringList`.
     #[must_use]
     pub fn count(&self) -> usize {
         self.items.len()
@@ -382,7 +399,7 @@ impl RecordList {
     ///
     /// # Arguments
     ///
-    /// * `record` - The record value.
+    /// * `record` - Record handle to append.
     pub fn add(&mut self, record: u32) {
         self.records.push(record);
     }
@@ -390,29 +407,34 @@ impl RecordList {
     /// Retrieves an item by 1-based index.
     ///
     /// # Errors
-    /// Returns `MsiError::ActionExecutionError` if index is out of bounds.
+    /// Returns [`MsiError::ActionExecution`] if index is out of bounds.
     ///
     /// # Arguments
     ///
-    /// * `index` - Zero-based element index.
+    /// * `index` - One-based element index.
     ///
     /// # Returns
     ///
-    /// `Ok(u32)` on success, or an error if the operation fails.
+    /// Record handle at `index`.
     pub fn item(&self, index: usize) -> Result<u32> {
         if index == 0 || index > self.records.len() {
-            return Err(MsiError::ActionExecutionError(
-                "RecordList index out of bounds".to_string(),
-            ));
+            return Err(MsiError::ActionExecution {
+                action: "RecordList.Item".to_string(),
+                reason: "RecordList index out of bounds".to_string(),
+            });
         }
-        Ok(self.records[index - 1])
+        Ok(self
+            .records
+            .get(index.saturating_sub(1))
+            .copied()
+            .unwrap_or_default())
     }
 
     /// Returns the number of records.
     ///
     /// # Returns
     ///
-    /// Computed `usize` numeric result or status code.
+    /// Element count in the `RecordList`.
     #[must_use]
     pub fn count(&self) -> usize {
         self.records.len()
@@ -437,7 +459,7 @@ impl UiPreview {
     ///
     /// # Arguments
     ///
-    /// * `database_path` - Filesystem path for the database path.
+    /// * `database_path` - Filesystem path for the database being previewed.
     ///
     /// # Returns
     ///
@@ -450,20 +472,21 @@ impl UiPreview {
     /// Previews a dialog.
     ///
     /// # Errors
-    /// Returns `MsiError::ActionExecutionError` if the dialog is invalid.
+    /// Returns [`MsiError::ActionExecution`] if the dialog is invalid.
     ///
     /// # Arguments
     ///
-    /// * `dialog` - Name or definition of the UI dialog.
+    /// * `dialog` - Name of the UI dialog to preview.
     ///
     /// # Returns
     ///
-    /// `Ok(())` on success, or an [`MsiError`] if the operation fails.
+    /// `Ok(())` when preview succeeds.
     pub fn view_dialog(&self, dialog: &str) -> Result<()> {
         if dialog.is_empty() {
-            return Err(MsiError::ActionExecutionError(
-                "Invalid dialog name".to_string(),
-            ));
+            return Err(MsiError::ActionExecution {
+                action: "UIPreview.ViewDialog".to_string(),
+                reason: "Invalid dialog name".to_string(),
+            });
         }
         Ok(())
     }
@@ -489,21 +512,22 @@ impl SummaryInfoExt {
     /// Handles `PID_DICT` property translation and encoding.
     ///
     /// # Errors
-    /// Returns `MsiError` if translation fails.
+    /// Returns [`MsiError::ActionExecution`] if `data` is empty.
     ///
     /// # Arguments
     ///
-    /// * `data` - Raw byte buffer to process.
-    /// * `is_ansi` - Boolean flag indicating whether to is ansi.
+    /// * `data` - Raw dictionary property stream bytes.
+    /// * `is_ansi` - `true` for ANSI codepage dictionary encoding, `false` for Unicode.
     ///
     /// # Returns
     ///
-    /// `Ok` containing the formatted or resolved string, or an error on failure.
+    /// Translated dictionary summary representation.
     pub fn translate_dictionary(data: &[u8], is_ansi: bool) -> Result<String> {
         if data.is_empty() {
-            return Err(MsiError::ActionExecutionError(
-                "Empty dictionary data".to_string(),
-            ));
+            return Err(MsiError::ActionExecution {
+                action: "SummaryInfoExt.translate_dictionary".to_string(),
+                reason: "Empty dictionary data".to_string(),
+            });
         }
         if is_ansi {
             Ok("ANSI_TRANSLATED".to_string())
@@ -535,9 +559,10 @@ mod tests {
             .set_property("UnknownProperty", Variant::I32(1))
             .err()
             .unwrap_or_default();
-        assert!(
-            matches!(err, MsiError::ActionExecutionError(msg) if msg.contains("not found or read-only on Session"))
-        );
+        assert!(matches!(err, MsiError::ActionExecution { .. }));
+        assert!(err
+            .to_string()
+            .contains("not found or read-only on Session"));
     }
 
     #[test]
@@ -547,9 +572,8 @@ mod tests {
             .set_property("SomeProp", Variant::I32(1))
             .err()
             .unwrap_or_default();
-        assert!(
-            matches!(err, MsiError::ActionExecutionError(msg) if msg.contains("not found or read-only on Record"))
-        );
+        assert!(matches!(err, MsiError::ActionExecution { .. }));
+        assert!(err.to_string().contains("not found or read-only on Record"));
     }
 
     #[test]
@@ -582,102 +606,102 @@ mod tests {
     }
 
     #[test]
-    fn test_installer_automation() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    fn test_installer_automation() -> Result<()> {
         let mut inst = Installer::new();
 
-        assert_eq!(
+        crate::check_eq!(
             inst.get_property("Version")?,
             Variant::String("5.0.0.0".to_string())
         );
 
         let err_prop = inst.get_property("Missing");
-        assert!(err_prop.is_err());
+        crate::check!(err_prop.is_err());
 
         let err_set = inst.set_property("Version", Variant::I32(1));
-        assert!(err_set.is_err());
+        crate::check!(err_set.is_err());
 
         let invoke_res = inst.invoke("OpenPackage", &[])?;
         let session_obj = invoke_res.into_object()?;
 
         // Assert property directly to avoid `matches!` macro branch gaps
         let lang_prop = session_obj.get_property("Language")?;
-        assert_eq!(lang_prop, Variant::I32(1033));
+        crate::check_eq!(lang_prop, Variant::I32(1033));
 
         let err_invoke = inst.invoke("MissingMethod", &[]);
-        assert!(err_invoke.is_err());
+        crate::check!(err_invoke.is_err());
 
         // Test into_object error path
-        assert!(Variant::Empty.into_object().is_err());
+        crate::check!(Variant::Empty.into_object().is_err());
         Ok(())
     }
 
     #[test]
-    fn test_session_automation() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    fn test_session_automation() -> Result<()> {
         let mut session = Session::new();
 
-        assert_eq!(session.get_property("Language")?, Variant::I32(1033));
+        crate::check_eq!(session.get_property("Language")?, Variant::I32(1033));
 
         session.set_property("Language", Variant::I32(1041))?;
-        assert_eq!(session.get_property("Language")?, Variant::I32(1041));
+        crate::check_eq!(session.get_property("Language")?, Variant::I32(1041));
 
         let err_set_type = session.set_property("Language", Variant::String("en".to_string()));
-        assert!(err_set_type.is_err());
+        crate::check!(err_set_type.is_err());
 
         let missing_write_err = session.set_property("Missing", Variant::I32(1));
-        assert!(missing_write_err.is_err());
+        crate::check!(missing_write_err.is_err());
 
         let missing_read_err = session.get_property("Missing");
-        assert!(missing_read_err.is_err());
+        crate::check!(missing_read_err.is_err());
 
-        assert_eq!(session.invoke("DoAction", &[])?, Variant::I32(1));
+        crate::check_eq!(session.invoke("DoAction", &[])?, Variant::I32(1));
 
         let err_invoke_missing = session.invoke("MissingMethod", &[]);
-        assert!(err_invoke_missing.is_err());
+        crate::check!(err_invoke_missing.is_err());
         Ok(())
     }
 
     #[test]
-    fn test_record_automation() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    fn test_record_automation() -> Result<()> {
         let mut rec = Record::new(2);
 
-        assert_eq!(rec.get_property("FieldCount")?, Variant::I32(2));
+        crate::check_eq!(rec.get_property("FieldCount")?, Variant::I32(2));
 
         let err_get = rec.get_property("StringData");
-        assert!(err_get.is_err());
+        crate::check!(err_get.is_err());
 
         let err_set = rec.set_property("StringData", Variant::Empty);
-        assert!(err_set.is_err());
+        crate::check!(err_set.is_err());
 
-        assert_eq!(rec.invoke("ClearData", &[])?, Variant::Empty);
+        crate::check_eq!(rec.invoke("ClearData", &[])?, Variant::Empty);
 
         let err_invoke = rec.invoke("MissingMethod", &[]);
-        assert!(err_invoke.is_err());
+        crate::check!(err_invoke.is_err());
         Ok(())
     }
 
     #[test]
-    fn test_string_list() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    fn test_string_list() -> Result<()> {
         let mut sl = StringList::default();
         sl.add("A".to_string());
         sl.add("B".to_string());
-        assert_eq!(sl.count(), 2);
-        assert_eq!(sl.item(1)?, "A");
-        assert_eq!(sl.item(2)?, "B");
-        assert!(sl.item(0).is_err());
-        assert!(sl.item(3).is_err());
+        crate::check_eq!(sl.count(), 2);
+        crate::check_eq!(sl.item(1)?, "A");
+        crate::check_eq!(sl.item(2)?, "B");
+        crate::check!(sl.item(0).is_err());
+        crate::check!(sl.item(3).is_err());
         Ok(())
     }
 
     #[test]
-    fn test_record_list() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    fn test_record_list() -> Result<()> {
         let mut rl = RecordList::default();
         rl.add(100);
         rl.add(200);
-        assert_eq!(rl.count(), 2);
-        assert_eq!(rl.item(1)?, 100);
-        assert_eq!(rl.item(2)?, 200);
-        assert!(rl.item(0).is_err());
-        assert!(rl.item(3).is_err());
+        crate::check_eq!(rl.count(), 2);
+        crate::check_eq!(rl.item(1)?, 100);
+        crate::check_eq!(rl.item(2)?, 200);
+        crate::check!(rl.item(0).is_err());
+        crate::check!(rl.item(3).is_err());
         Ok(())
     }
 
@@ -689,16 +713,16 @@ mod tests {
     }
 
     #[test]
-    fn test_summary_info_ext() -> std::result::Result<(), Box<dyn std::error::Error>> {
-        assert_eq!(
+    fn test_summary_info_ext() -> Result<()> {
+        crate::check_eq!(
             SummaryInfoExt::translate_dictionary(b"data", true)?,
             "ANSI_TRANSLATED"
         );
-        assert_eq!(
+        crate::check_eq!(
             SummaryInfoExt::translate_dictionary(b"data", false)?,
             "UNICODE_TRANSLATED"
         );
-        assert!(SummaryInfoExt::translate_dictionary(b"", true).is_err());
+        crate::check!(SummaryInfoExt::translate_dictionary(b"", true).is_err());
         Ok(())
     }
 
@@ -715,6 +739,6 @@ mod tests {
     #[test]
     fn test_stubs() {
         let dbg = format!("{IStorageStub:?}{IStreamStub:?}{IPersistStub:?}");
-        assert!(!dbg.is_empty());
+        assert_ne!(dbg.len(), 0);
     }
 }

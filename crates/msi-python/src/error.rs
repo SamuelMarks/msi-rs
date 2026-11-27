@@ -1,186 +1,299 @@
-//! Python exception definitions and error conversions for `_msi`.
+//! Python exception definitions and exhaustive [`msi::MsiError`] conversions for `_msi`.
 
+use pyo3::create_exception;
 use pyo3::exceptions::PyException;
 use pyo3::prelude::*;
-use pyo3::sync::PyOnceLock;
-use pyo3::types::PyType;
 
-/// Defines a custom Python exception type inheriting from `$base` without duplicate inherent/trait methods.
-macro_rules! define_py_exception {
-    ($module:expr, $name:ident, $base:ty, $doc:expr) => {
-        #[doc = $doc]
-        #[derive(Debug, Clone, Copy)]
-        pub struct $name;
-
-        // SAFETY: `$name` registers a valid Python exception type object via `PyErr::new_type`.
-        unsafe impl pyo3::type_object::PyTypeInfo for $name {
-            #[inline]
-            fn type_object_raw(py: Python<'_>) -> *mut pyo3::ffi::PyTypeObject {
-                static TYPE_OBJECT: PyOnceLock<Py<PyType>> = PyOnceLock::new();
-                TYPE_OBJECT
-                    .get_or_init(py, || {
-                        PyErr::new_type(
-                            py,
-                            pyo3::ffi::c_str!(concat!($module, ".", stringify!($name))),
-                            Some(pyo3::ffi::c_str!($doc)),
-                            Some(&py.get_type::<$base>()),
-                            None,
-                        )
-                        .unwrap_or(py.get_type::<$base>().unbind())
-                    })
-                    .as_ptr()
-                    .cast()
-            }
-        }
-
-        impl $name {
-            /// Creates a new [`PyErr`] of this exception type with the given message.
-            ///
-            /// # Arguments
-            ///
-            /// * `args` - Exception message string.
-            ///
-            /// # Returns
-            ///
-            /// A newly constructed [`PyErr`] instance.
-            #[must_use]
-            pub fn new_err<A>(args: A) -> PyErr
-            where
-                A: pyo3::PyErrArguments + Send + Sync + 'static,
-            {
-                PyErr::new::<Self, A>(args)
-            }
-        }
-    };
-}
-
-define_py_exception!(
-    "_msi",
+create_exception!(
+    _msi,
     MsiError,
     PyException,
-    "Base exception for all msi-rs errors."
+    "Base exception for all `msi-rs` operations."
 );
-define_py_exception!(
-    "_msi",
+create_exception!(
+    _msi,
     ValidationError,
     MsiError,
-    "Package, table schema, or identifier validation failure."
+    "MSI or `WiX` schema, identifier, or parameter validation failure."
 );
-define_py_exception!(
-    "_msi",
+create_exception!(
+    _msi,
     DatabaseError,
     MsiError,
-    "Relational database constraint or catalog violation."
+    "MSI relational database, SQL, string pool, or CFB structural failure."
 );
-define_py_exception!(
-    "_msi",
+create_exception!(
+    _msi,
     CabinetError,
     MsiError,
-    "Cabinet compression, decompression, or corruption error."
+    "Cabinet (`.cab`) archive compression, decompression, or extraction failure."
 );
-define_py_exception!(
-    "_msi",
+create_exception!(
+    _msi,
     IoError,
     MsiError,
     "Filesystem, stream, or Compound File Binary I/O failure."
 );
-define_py_exception!(
-    "_msi",
+create_exception!(
+    _msi,
     WixError,
     MsiError,
     "`WiX` preprocessor, XML parser, compiler, or linker failure."
 );
 
-/// Converts an internal [`msi::MsiError`] reference into a corresponding [`PyErr`].
+/// Python exception class target for exhaustive [`msi::MsiError`] classification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PyExceptionKind {
+    /// Maps to [`ValidationError`].
+    Validation,
+    /// Maps to [`IoError`].
+    Io,
+    /// Maps to [`CabinetError`].
+    Cabinet,
+    /// Maps to [`DatabaseError`].
+    Database,
+    /// Maps to [`WixError`].
+    Wix,
+    /// Maps to base [`MsiError`].
+    Base,
+}
+
+/// Exhaustively matches an [`msi::MsiError`] reference to its [`PyExceptionKind`] without any `_` wildcard arm.
+macro_rules! exhaustive_py_exception_kind {
+    ($err:expr) => {{
+        use msi::MsiError as E;
+        match $err {
+            E::Validation { .. }
+            | E::InvalidArgument { .. }
+            | E::InvalidArchitecture { .. }
+            | E::UnsupportedArchitecture { .. }
+            | E::ArchitectureMismatch { .. }
+            | E::InvalidBitness { .. }
+            | E::InvalidInstallerVersion { .. }
+            | E::InvalidSummaryTemplate { .. }
+            | E::InvalidStorageClsid { .. }
+            | E::PathTraversal { .. }
+            | E::DataIntegrity { .. }
+            | E::FfiNullPointer { .. }
+            | E::FfiUtf8 { .. }
+            | E::FfiBufferTooSmall { .. }
+            | E::InvalidHandle { .. } => PyExceptionKind::Validation,
+
+            E::Io(_) | E::FileNotFound { .. } => PyExceptionKind::Io,
+
+            E::CabinetCodec { .. }
+            | E::InvalidCabSignature { .. }
+            | E::InvalidCabVersion { .. }
+            | E::InvalidCabChecksum { .. }
+            | E::InvalidCabData { .. }
+            | E::InvalidMszipSignature { .. }
+            | E::DecompressedSizeMismatch { .. }
+            | E::InvalidCabinetFolderIndex { .. }
+            | E::CabinetDeduplicationConflict { .. }
+            | E::CabinetFileNotFound { .. } => PyExceptionKind::Cabinet,
+
+            E::MissingTable { .. }
+            | E::PhysicalLayoutMismatch { .. }
+            | E::PhysicalLayoutError { .. }
+            | E::IntegerEncodingError { .. }
+            | E::StreamNameEncodingError { .. }
+            | E::Sql { .. }
+            | E::InvalidCfbSignature { .. }
+            | E::InvalidCfbClsid { .. }
+            | E::InvalidCfbMinorVersion { .. }
+            | E::InvalidCfbMajorVersion { .. }
+            | E::InvalidCfbByteOrder { .. }
+            | E::InvalidCfbSectorShift { .. }
+            | E::InvalidCfbMiniSectorShift { .. }
+            | E::InvalidCfbReserved { .. }
+            | E::InvalidCfbDirectorySectors { .. }
+            | E::InvalidCfbMiniStreamCutoff { .. }
+            | E::InvalidSector { .. }
+            | E::SectorChainCycle { .. }
+            | E::InvalidDirectoryEntry { .. }
+            | E::StreamNotFound { .. }
+            | E::DuplicateDirectoryEntry { .. }
+            | E::CfbCorrupted { .. }
+            | E::InvalidStreamName { .. }
+            | E::StreamSizeMismatch { .. }
+            | E::InvalidColumnType { .. }
+            | E::InvalidStringPool { .. }
+            | E::StringPoolIndexOutOfBounds { .. }
+            | E::InvalidSummaryInfo { .. }
+            | E::RecordLengthMismatch { .. }
+            | E::DatabaseMerge { .. }
+            | E::DatabaseExport { .. }
+            | E::TransformConflict { .. }
+            | E::InvalidTransform { .. }
+            | E::MsidbOperationFailed { .. }
+            | E::VirtualTableError { .. } => PyExceptionKind::Database,
+
+            E::Preprocessor { .. }
+            | E::XmlParse { .. }
+            | E::WixCompiler { .. }
+            | E::InvalidWixObject { .. }
+            | E::WixLinker { .. }
+            | E::WixExtension { .. }
+            | E::ExtensionXmlParse { .. }
+            | E::LinkerPayloadError { .. }
+            | E::IceValidation { .. }
+            | E::BurnBundleError { .. }
+            | E::PatchXmlParse { .. }
+            | E::PatchCorruptCab { .. } => PyExceptionKind::Wix,
+
+            E::Unsupported { .. }
+            | E::CustomActionBridgeError { .. }
+            | E::ExecutionFailed { .. }
+            | E::RollbackFailed { .. }
+            | E::TransactionStateMismatch { .. }
+            | E::DiskCostExceeded { .. }
+            | E::CustomActionFailed { .. }
+            | E::ScriptError { .. }
+            | E::UiError { .. }
+            | E::UiRender { .. }
+            | E::GuiRuntime { .. }
+            | E::ScriptRuntimeError { .. }
+            | E::WorkerIpcError { .. }
+            | E::Ipc { .. }
+            | E::BootHarnessError { .. }
+            | E::ConsoleInitError { .. }
+            | E::UkiPackageError { .. }
+            | E::BlockDeviceError { .. }
+            | E::PartitionError { .. }
+            | E::FileSystemFormatError { .. }
+            | E::SysrootMountError { .. }
+            | E::RegistryHiveError { .. }
+            | E::Registry { .. }
+            | E::Permissions { .. }
+            | E::DriverServicingError { .. }
+            | E::BootloaderError { .. }
+            | E::UnattendError { .. }
+            | E::UnsupportedPlatform { .. }
+            | E::UnsupportedPlatformFeature { .. }
+            | E::NetworkConfigError { .. }
+            | E::UserProvisioningError { .. }
+            | E::UserManagement { .. }
+            | E::LiveMediaError { .. }
+            | E::Chainer { .. }
+            | E::SqlProvisioning { .. }
+            | E::ServiceConfiguration { .. }
+            | E::Daemon { .. }
+            | E::SystemConfiguration { .. }
+            | E::OdbcConfig { .. }
+            | E::FontRegistration { .. }
+            | E::ComRpc { .. }
+            | E::MsiServer { .. }
+            | E::Assembly { .. }
+            | E::SxS { .. }
+            | E::DispatchBridge { .. }
+            | E::ActiveX { .. }
+            | E::DeltaDecode { .. }
+            | E::ActionExecution { .. }
+            | E::Locator { .. }
+            | E::SourceList { .. }
+            | E::Advertisement { .. }
+            | E::PatchApplication { .. }
+            | E::PatchSuperseded { .. }
+            | E::WrongPatchBaseline { .. }
+            | E::InvalidPatchSequence { .. }
+            | E::LoggingCallback { .. }
+            | E::ComRegistration { .. }
+            | E::IisConfiguration { .. }
+            | E::FirewallConfig { .. }
+            | E::SignatureVerification { .. }
+            | E::WimInvalidMagic { .. }
+            | E::WimChecksumMismatch { .. }
+            | E::WimDecompressionError { .. }
+            | E::WimXmlParseError { .. }
+            | E::WimFormat { .. }
+            | E::LaunchConditionFailed { .. }
+            | E::CustomActionServerProtocol { .. }
+            | E::ModuleRegistrationFailed { .. }
+            | E::CliUsage { .. }
+            | E::PanicBoundary { .. } => PyExceptionKind::Base,
+        }
+    }};
+}
+
+/// Exhaustively classifies every [`msi::MsiError`] variant into a [`PyExceptionKind`].
+///
+/// Deliberately omits any `_ =>` wildcard arm so adding a new variant to [`msi::MsiError`]
+/// forces an explicit compile-time Python exception classification decision.
 ///
 /// # Arguments
 ///
-/// * `err` - Internal library error reference.
+/// * `err` - Workspace error to classify.
 ///
 /// # Returns
 ///
-/// Python exception instance with detailed diagnostic message.
+/// Target [`PyExceptionKind`] for Python exception construction.
+const fn classify_error(err: &msi::MsiError) -> PyExceptionKind {
+    exhaustive_py_exception_kind!(err)
+}
+
+/// Converts an internal [`msi::MsiError`] reference into a typed [`PyErr`].
+///
+/// # Arguments
+///
+/// * `err` - Internal workspace error reference.
+///
+/// # Returns
+///
+/// Python exception instance carrying `err.to_string()`.
 #[must_use]
 pub fn to_py_err(err: &msi::MsiError) -> PyErr {
-    match err {
-        msi::MsiError::Validation { .. }
-        | msi::MsiError::InvalidArgument { .. }
-        | msi::MsiError::InvalidArchitecture { .. }
-        | msi::MsiError::UnsupportedArchitecture { .. }
-        | msi::MsiError::ArchitectureMismatch { .. }
-        | msi::MsiError::InvalidBitness { .. }
-        | msi::MsiError::InvalidInstallerVersion { .. } => {
-            ValidationError::new_err(err.to_string())
-        }
-        msi::MsiError::Io(_) => IoError::new_err(err.to_string()),
-        msi::MsiError::InvalidCabSignature { .. }
-        | msi::MsiError::InvalidCabVersion { .. }
-        | msi::MsiError::InvalidCabChecksum { .. }
-        | msi::MsiError::InvalidCabData { .. }
-        | msi::MsiError::LzxDecompressionFailed { .. }
-        | msi::MsiError::MszipDecompressionFailed { .. }
-        | msi::MsiError::InvalidMszipSignature { .. }
-        | msi::MsiError::DecompressedSizeMismatch { .. }
-        | msi::MsiError::InvalidCabinetFolderIndex { .. }
-        | msi::MsiError::CabinetDeduplicationConflict { .. }
-        | msi::MsiError::LzxCompressionFailed { .. }
-        | msi::MsiError::MszipCompressionFailed { .. }
-        | msi::MsiError::CabinetFileNotFound { .. } => CabinetError::new_err(err.to_string()),
-        msi::MsiError::MissingTable { .. }
-        | msi::MsiError::RecordLengthMismatch { .. }
-        | msi::MsiError::InvalidStringPool { .. }
-        | msi::MsiError::StringPoolIndexOutOfBounds { .. }
-        | msi::MsiError::InvalidSummaryInfo { .. }
-        | msi::MsiError::InvalidColumnType { .. } => DatabaseError::new_err(err.to_string()),
-        msi::MsiError::Preprocessor { .. }
-        | msi::MsiError::XmlParse { .. }
-        | msi::MsiError::WixCompiler { .. }
-        | msi::MsiError::InvalidWixObject { .. }
-        | msi::MsiError::WixLinker { .. }
-        | msi::MsiError::IceValidation { .. } => WixError::new_err(err.to_string()),
-        _ => MsiError::new_err(err.to_string()),
+    let message = err.to_string();
+    match classify_error(err) {
+        PyExceptionKind::Validation => ValidationError::new_err(message),
+        PyExceptionKind::Io => IoError::new_err(message),
+        PyExceptionKind::Cabinet => CabinetError::new_err(message),
+        PyExceptionKind::Database => DatabaseError::new_err(message),
+        PyExceptionKind::Wix => WixError::new_err(message),
+        PyExceptionKind::Base => MsiError::new_err(message),
     }
 }
 
-/// Registers the custom exception hierarchy into the Python module.
+/// Registers all `_msi` exception classes onto the target Python module.
 ///
 /// # Arguments
 ///
-/// * `m` - Module handle.
+/// * `m` - Bound Python module receiving the exception type attributes.
 ///
 /// # Errors
 ///
-/// Returns [`PyErr`] if registering exception types fails.
+/// Returns [`PyErr`] if setting any module attribute fails.
 ///
 /// # Returns
 ///
-/// `Ok(())` when all custom exception classes are added to `m`.
+/// `Ok(())` when all six exception types are registered.
 pub fn register_exceptions(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    let _ = m.add("MsiError", m.py().get_type::<MsiError>());
-    let _ = m.add("ValidationError", m.py().get_type::<ValidationError>());
-    let _ = m.add("DatabaseError", m.py().get_type::<DatabaseError>());
-    let _ = m.add("CabinetError", m.py().get_type::<CabinetError>());
-    let _ = m.add("IoError", m.py().get_type::<IoError>());
-    let _ = m.add("WixError", m.py().get_type::<WixError>());
+    let py = m.py();
+    m.add("MsiError", py.get_type::<MsiError>())?;
+    m.add("ValidationError", py.get_type::<ValidationError>())?;
+    m.add("DatabaseError", py.get_type::<DatabaseError>())?;
+    m.add("CabinetError", py.get_type::<CabinetError>())?;
+    m.add("IoError", py.get_type::<IoError>())?;
+    m.add("WixError", py.get_type::<WixError>())?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pyo3::types::PyDict;
 
-    /// Helper verifying exception registration on a module result.
+    /// Verifies `register_exceptions` on a valid or failing module creation result.
     ///
     /// # Arguments
     ///
-    /// * `res` - Result of constructing the target Python module.
+    /// * `res` - Result from `PyModule::new` or `PyModule::import`.
     ///
     /// # Returns
     ///
     /// `true` if `res` was `Ok` and all exception classes were registered, `false` otherwise.
     fn check_register_exceptions(res: PyResult<Bound<'_, PyModule>>) -> bool {
         res.is_ok_and(|m| {
-            let _ = register_exceptions(&m);
+            assert!(register_exceptions(&m).is_ok());
             assert!(matches!(m.hasattr("MsiError"), Ok(true)));
             assert!(matches!(m.hasattr("ValidationError"), Ok(true)));
             assert!(matches!(m.hasattr("DatabaseError"), Ok(true)));
@@ -191,67 +304,85 @@ mod tests {
         })
     }
 
-    /// Tests conversion from `msi::MsiError` variants to Python exceptions and exception registration.
+    /// Tests conversion from [`msi::MsiError`] variants to Python exceptions and exception registration.
     #[test]
     fn test_to_py_err() {
         Python::initialize();
         Python::attach(|py| {
-            // Validation and InvalidArgument
-            let val_err = msi::MsiError::Validation {
-                element: "prop".to_string(),
-                reason: "invalid".to_string(),
+            let val_err = msi::MsiError::PathTraversal {
+                entry: "../evil".to_string(),
+                reason: "traversal".to_string(),
             };
             assert!(to_py_err(&val_err).is_instance_of::<ValidationError>(py));
 
-            let arg_err = msi::MsiError::InvalidArgument {
-                argument: "arg".to_string(),
-                reason: "bad".to_string(),
-            };
-            assert!(to_py_err(&arg_err).is_instance_of::<ValidationError>(py));
-
-            // Io
             let io_err =
-                msi::MsiError::Io(msi::error::IoContext::from_string("not found".to_string()));
+                msi::MsiError::from(std::io::Error::new(std::io::ErrorKind::NotFound, "missing"));
             assert!(to_py_err(&io_err).is_instance_of::<IoError>(py));
 
-            // Cabinet errors
             let cab_sig = msi::MsiError::InvalidCabSignature {
                 found: [1, 2, 3, 4],
             };
             assert!(to_py_err(&cab_sig).is_instance_of::<CabinetError>(py));
 
-            // Database errors
             let db_err = msi::MsiError::MissingTable {
                 name: "Directory".to_string(),
             };
             assert!(to_py_err(&db_err).is_instance_of::<DatabaseError>(py));
 
-            // Wix errors
             let wix_err = msi::MsiError::WixCompiler {
                 element: "Product".to_string(),
                 message: "compiler failed".to_string(),
             };
             assert!(to_py_err(&wix_err).is_instance_of::<WixError>(py));
 
-            // Default fallback MsiError
             let other_err = msi::MsiError::CustomActionFailed {
                 action: "Act".to_string(),
                 reason: "fail".to_string(),
             };
             assert!(to_py_err(&other_err).is_instance_of::<MsiError>(py));
-            assert_eq!(
-                format!(
-                    "{MsiError:?},{ValidationError:?},{DatabaseError:?},{CabinetError:?},{IoError:?},{WixError:?}"
-                ),
-                "MsiError,ValidationError,DatabaseError,CabinetError,IoError,WixError"
-            );
 
-            // Register exceptions into a mock module
             assert!(check_register_exceptions(PyModule::new(py, "test_mod")));
             assert!(!check_register_exceptions(PyModule::import(
                 py,
                 "nonexistent_module_xyz"
             )));
+
+            let locals = PyDict::new(py);
+            assert!(py
+                .run(
+                    c"
+import types
+class FailingMod(types.ModuleType):
+    def __init__(self, fail_attr):
+        super().__init__('failing_mod')
+        object.__setattr__(self, '_fail_attr', fail_attr)
+    def __setattr__(self, name, value):
+        if name == object.__getattribute__(self, '_fail_attr'):
+            raise RuntimeError(f'reject {name}')
+        super().__setattr__(name, value)
+",
+                    None,
+                    Some(&locals),
+                )
+                .is_ok());
+            assert!(py
+                .eval(c"FailingMod", None, Some(&locals))
+                .is_ok_and(|cls| {
+                    for attr in [
+                        "MsiError",
+                        "ValidationError",
+                        "DatabaseError",
+                        "CabinetError",
+                        "IoError",
+                        "WixError",
+                    ] {
+                        let inst = cls
+                            .call1((attr,))
+                            .and_then(|o| o.cast_into::<PyModule>().map_err(PyErr::from));
+                        assert!(inst.is_ok_and(|m| register_exceptions(&m).is_err()));
+                    }
+                    true
+                }));
         });
     }
 }

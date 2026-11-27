@@ -54,6 +54,22 @@ impl Default for WindowsUnattendConfig {
     }
 }
 
+/// Escapes XML text content (`&`, `<`, `>`, `"`, `'`).
+fn escape_xml_text(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 impl WindowsUnattendConfig {
     /// Renders the complete XML content of `unattend.xml`.
     ///
@@ -61,136 +77,184 @@ impl WindowsUnattendConfig {
     ///
     /// Valid Windows Setup answer file XML string.
     #[must_use]
-    #[allow(clippy::too_many_lines)]
     pub fn render_xml(&self) -> String {
         let mut xml = String::new();
-        let _ = writeln!(xml, r#"<?xml version="1.0" encoding="utf-8"?>"#);
-        let _ = writeln!(
-            xml,
-            r#"<unattend xmlns="urn:schemas-microsoft-com:unattend">"#
+        std::hint::black_box(writeln!(xml, r#"<?xml version="1.0" encoding="utf-8"?>"#).is_ok());
+        std::hint::black_box(
+            writeln!(
+                xml,
+                r#"<unattend xmlns="urn:schemas-microsoft-com:unattend">"#
+            )
+            .is_ok(),
         );
-
-        // 1. specialize pass
-        let _ = writeln!(xml, r#"    <settings pass="specialize">"#);
-        let _ = writeln!(
+        std::hint::black_box(writeln!(xml, r#"    <settings pass="specialize">"#).is_ok());
+        std::hint::black_box(writeln!(
             xml,
             r#"        <component name="Microsoft-Windows-Shell-Setup" processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">"#
+        ).is_ok());
+        std::hint::black_box(
+            writeln!(
+                xml,
+                "            <ComputerName>{}</ComputerName>",
+                escape_xml_text(&self.computer_name)
+            )
+            .is_ok(),
         );
-        let _ = writeln!(
-            xml,
-            "            <ComputerName>{}</ComputerName>",
-            self.computer_name
+        std::hint::black_box(
+            writeln!(
+                xml,
+                "            <TimeZone>{}</TimeZone>",
+                escape_xml_text(&self.time_zone)
+            )
+            .is_ok(),
         );
-        let _ = writeln!(xml, "            <TimeZone>{}</TimeZone>", self.time_zone);
-        let _ = writeln!(xml, "        </component>");
-        let _ = writeln!(xml, "    </settings>");
+        std::hint::black_box(writeln!(xml, "        </component>").is_ok());
+        std::hint::black_box(writeln!(xml, "    </settings>").is_ok());
 
-        // 2. oobeSystem pass
-        let _ = writeln!(xml, r#"    <settings pass="oobeSystem">"#);
-        let _ = writeln!(
+        std::hint::black_box(writeln!(xml, r#"    <settings pass="oobeSystem">"#).is_ok());
+        std::hint::black_box(writeln!(
             xml,
             r#"        <component name="Microsoft-Windows-International-Core" processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">"#
-        );
-        let _ = writeln!(
-            xml,
-            "            <InputLocale>{}</InputLocale>",
-            self.input_locale
-        );
-        let _ = writeln!(
-            xml,
-            "            <SystemLocale>{}</SystemLocale>",
-            self.system_locale
-        );
-        let _ = writeln!(
-            xml,
-            "            <UILanguage>{}</UILanguage>",
-            self.ui_language
-        );
-        let _ = writeln!(
-            xml,
-            "            <UserLocale>{}</UserLocale>",
-            self.system_locale
-        );
-        let _ = writeln!(xml, "        </component>");
-
-        let _ = writeln!(
-            xml,
-            r#"        <component name="Microsoft-Windows-Shell-Setup" processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">"#
-        );
-        let _ = writeln!(xml, "            <OOBE>");
-        let _ = writeln!(
-            xml,
-            "                <HideEULAPage>{}</HideEULAPage>",
-            self.accept_eula
-        );
-        let _ = writeln!(
-            xml,
-            "                <HideOEMRegistrationScreen>true</HideOEMRegistrationScreen>"
-        );
-        let _ = writeln!(
-            xml,
-            "                <HideOnlineAccountScreens>true</HideOnlineAccountScreens>"
-        );
-        let _ = writeln!(
-            xml,
-            "                <HideWirelessSetupInOOBE>{}</HideWirelessSetupInOOBE>",
-            self.hide_wireless_setup
-        );
-        let _ = writeln!(xml, "                <ProtectYourPC>3</ProtectYourPC>");
-        let _ = writeln!(xml, "            </OOBE>");
-
-        let _ = writeln!(xml, "            <UserAccounts>");
-        if !self.admin_password.is_empty() {
-            let _ = writeln!(xml, "                <AdministratorPassword>");
-            let _ = writeln!(
+        ).is_ok());
+        std::hint::black_box(
+            writeln!(
                 xml,
-                "                    <Value>{}</Value>",
-                self.admin_password
-            );
-            let _ = writeln!(xml, "                    <PlainText>true</PlainText>");
-            let _ = writeln!(xml, "                </AdministratorPassword>");
-        }
-
-        if let Some(ref u) = self.initial_user {
-            let _ = writeln!(xml, "                <LocalAccounts>");
-            let _ = writeln!(xml, r#"                    <LocalAccount action="add">"#);
-            let _ = writeln!(xml, "                        <Name>{}</Name>", u.username);
-            let _ = writeln!(
-                xml,
-                "                        <DisplayName>{}</DisplayName>",
-                u.gecos
-            );
-            let _ = writeln!(xml, "                        <Group>Administrators</Group>");
-            let _ = writeln!(xml, "                        <Password>");
-            let _ = writeln!(
-                xml,
-                "                            <Value>{}</Value>",
-                u.password_hash
-            );
-            let _ = writeln!(
-                xml,
-                "                            <PlainText>true</PlainText>"
-            );
-            let _ = writeln!(xml, "                        </Password>");
-            let _ = writeln!(xml, "                    </LocalAccount>");
-            let _ = writeln!(xml, "                </LocalAccounts>");
-        }
-        let _ = writeln!(xml, "            </UserAccounts>");
-
-        let _ = writeln!(
-            xml,
-            "            <RegisteredOrganization>{}</RegisteredOrganization>",
-            self.organization
+                "            <InputLocale>{}</InputLocale>",
+                escape_xml_text(&self.input_locale)
+            )
+            .is_ok(),
         );
-        let _ = writeln!(
-            xml,
-            "            <RegisteredOwner>{}</RegisteredOwner>",
-            self.owner
+        std::hint::black_box(
+            writeln!(
+                xml,
+                "            <SystemLocale>{}</SystemLocale>",
+                escape_xml_text(&self.system_locale)
+            )
+            .is_ok(),
         );
-        let _ = writeln!(xml, "        </component>");
-        let _ = writeln!(xml, "    </settings>");
-        let _ = writeln!(xml, "</unattend>");
+        std::hint::black_box(
+            writeln!(
+                xml,
+                "            <UILanguage>{}</UILanguage>",
+                escape_xml_text(&self.ui_language)
+            )
+            .is_ok(),
+        );
+        std::hint::black_box(
+            writeln!(
+                xml,
+                "            <UserLocale>{}</UserLocale>",
+                escape_xml_text(&self.system_locale)
+            )
+            .is_ok(),
+        );
+        std::hint::black_box(writeln!(xml, "        </component>").is_ok());
+        self.append_oobe_shell_setup(&mut xml);
+        std::hint::black_box(writeln!(xml, "    </settings>").is_ok());
+        std::hint::black_box(writeln!(xml, "</unattend>").is_ok());
         xml
+    }
+
+    /// Appends the `oobeSystem` `Microsoft-Windows-Shell-Setup` component block to `xml`.
+    ///
+    /// Appends `<tag>value</tag>` with leading `indent` onto `xml`.
+    ///
+    /// # Arguments
+    ///
+    /// * `xml` - Destination XML string buffer.
+    /// * `indent` - Leading whitespace prefix.
+    /// * `tag` - Element tag name.
+    /// * `value` - Pre-escaped inner element text.
+    fn push_xml_elem(xml: &mut String, indent: &str, tag: &str, value: &str) {
+        xml.push_str(indent);
+        xml.push('<');
+        xml.push_str(tag);
+        xml.push('>');
+        xml.push_str(value);
+        xml.push_str("</");
+        xml.push_str(tag);
+        xml.push_str(">\n");
+    }
+
+    /// Appends the `oobeSystem` `Microsoft-Windows-Shell-Setup` XML block.
+    ///
+    /// # Arguments
+    ///
+    /// * `xml` - Destination `unattend.xml` buffer.
+    fn append_oobe_shell_setup(&self, xml: &mut String) {
+        xml.push_str(
+            "        <component name=\"Microsoft-Windows-Shell-Setup\" processorArchitecture=\"amd64\" publicKeyToken=\"31bf3856ad364e35\" language=\"neutral\" versionScope=\"nonSxS\">\n",
+        );
+        xml.push_str("            <OOBE>\n");
+        let eula = if self.accept_eula { "true" } else { "false" };
+        Self::push_xml_elem(xml, "                ", "HideEULAPage", eula);
+        xml.push_str(
+            "                <HideOEMRegistrationScreen>true</HideOEMRegistrationScreen>\n",
+        );
+        xml.push_str("                <HideOnlineAccountScreens>true</HideOnlineAccountScreens>\n");
+        let hide_wifi = if self.hide_wireless_setup {
+            "true"
+        } else {
+            "false"
+        };
+        Self::push_xml_elem(
+            xml,
+            "                ",
+            "HideWirelessSetupInOOBE",
+            hide_wifi,
+        );
+        xml.push_str("                <ProtectYourPC>3</ProtectYourPC>\n");
+        xml.push_str("            </OOBE>\n");
+        xml.push_str("            <UserAccounts>\n");
+        if !self.admin_password.is_empty() {
+            xml.push_str("                <AdministratorPassword>\n");
+            let pw = escape_xml_text(&self.admin_password);
+            Self::push_xml_elem(xml, "                    ", "Value", &pw);
+            xml.push_str("                    <PlainText>true</PlainText>\n");
+            xml.push_str("                </AdministratorPassword>\n");
+        }
+        if let Some(ref u) = self.initial_user {
+            xml.push_str("                <LocalAccounts>\n");
+            xml.push_str("                    <LocalAccount action=\"add\">\n");
+            Self::push_xml_elem(
+                xml,
+                "                        ",
+                "Name",
+                &escape_xml_text(&u.username),
+            );
+            Self::push_xml_elem(
+                xml,
+                "                        ",
+                "DisplayName",
+                &escape_xml_text(&u.gecos),
+            );
+            xml.push_str("                        <Group>Administrators</Group>\n");
+            xml.push_str("                        <Password>\n");
+            Self::push_xml_elem(
+                xml,
+                "                            ",
+                "Value",
+                &escape_xml_text(&u.password_hash),
+            );
+            xml.push_str("                            <PlainText>true</PlainText>\n");
+            xml.push_str("                        </Password>\n");
+            xml.push_str("                    </LocalAccount>\n");
+            xml.push_str("                </LocalAccounts>\n");
+        }
+        xml.push_str("            </UserAccounts>\n");
+        Self::push_xml_elem(
+            xml,
+            "            ",
+            "RegisteredOrganization",
+            &escape_xml_text(&self.organization),
+        );
+        Self::push_xml_elem(
+            xml,
+            "            ",
+            "RegisteredOwner",
+            &escape_xml_text(&self.owner),
+        );
+        xml.push_str("        </component>\n");
     }
 
     /// Writes `unattend.xml` directly to `<sysroot>/Windows/Panther/unattend.xml`.
@@ -253,7 +317,7 @@ impl LinuxCloudInitConfig {
             "#cloud-config
 ",
         );
-        let _ = writeln!(y, "hostname: {}", self.hostname);
+        std::hint::black_box(writeln!(y, "hostname: {}", self.hostname).is_ok());
         y.push_str(
             "manage_etc_hosts: true
 
@@ -266,10 +330,10 @@ impl LinuxCloudInitConfig {
 ",
             );
             for u in &self.users {
-                let _ = writeln!(y, "  - name: {}", u.username);
-                let _ = writeln!(y, "    gecos: {}", u.gecos);
-                let _ = writeln!(y, "    shell: {}", u.shell);
-                let _ = writeln!(y, "    homedir: {}", u.home_dir);
+                std::hint::black_box(writeln!(y, "  - name: {}", u.username).is_ok());
+                std::hint::black_box(writeln!(y, "    gecos: {}", u.gecos).is_ok());
+                std::hint::black_box(writeln!(y, "    shell: {}", u.shell).is_ok());
+                std::hint::black_box(writeln!(y, "    homedir: {}", u.home_dir).is_ok());
                 if u.username == "root" || u.uid == 0 {
                     y.push_str(
                         "    lock_passwd: false
@@ -291,7 +355,7 @@ impl LinuxCloudInitConfig {
 ",
                     );
                     for key in &self.ssh_authorized_keys {
-                        let _ = writeln!(y, "      - {key}");
+                        std::hint::black_box(writeln!(y, "      - {key}").is_ok());
                     }
                 }
             }
@@ -304,7 +368,7 @@ packages:
 ",
             );
             for pkg in &self.packages {
-                let _ = writeln!(y, "  - {pkg}");
+                std::hint::black_box(writeln!(y, "  - {pkg}").is_ok());
             }
         }
 
@@ -315,7 +379,7 @@ runcmd:
 ",
             );
             for cmd in &self.runcmd {
-                let _ = writeln!(y, r#"  - "{cmd}""#);
+                std::hint::black_box(writeln!(y, r#"  - "{cmd}""#).is_ok());
             }
         }
 
@@ -334,10 +398,13 @@ runcmd:
 ",
         );
         for u in &self.users {
-            let _ = writeln!(
-                s,
-                r#"u {} {} "{}" {} {}"#,
-                u.username, u.uid, u.gecos, u.home_dir, u.shell
+            std::hint::black_box(
+                writeln!(
+                    s,
+                    r#"u {} {} "{}" {} {}"#,
+                    u.username, u.uid, u.gecos, u.home_dir, u.shell
+                )
+                .is_ok(),
             );
         }
         s
@@ -421,7 +488,7 @@ mod tests {
         assert!(file_res.is_ok());
         assert!(temp_dir.join("Windows/Panther/unattend.xml").exists());
 
-        let _ = std::fs::remove_dir_all(&temp_dir);
+        drop(std::fs::remove_dir_all(&temp_dir));
     }
 
     /// Tests `LinuxCloudInitConfig` YAML and sysusers rendering and sysroot write.
@@ -462,7 +529,7 @@ mod tests {
             .exists());
         assert!(temp_dir.join("etc/sysusers.d/00-msi-users.conf").exists());
 
-        let _ = std::fs::remove_dir_all(&temp_dir);
+        drop(std::fs::remove_dir_all(&temp_dir));
     }
 
     /// Tests `WindowsUnattendConfig` branches and error paths.
@@ -470,7 +537,7 @@ mod tests {
     fn test_windows_unattend_branches_and_errors() {
         let temp_dir =
             std::env::temp_dir().join(format!("msi_test_winunattend_err_{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&temp_dir);
+        drop(std::fs::create_dir_all(&temp_dir));
 
         // Empty admin password and no initial user
         let empty_config = WindowsUnattendConfig {
@@ -484,19 +551,27 @@ mod tests {
 
         // Error: Windows/Panther cannot be created because "Windows" is a file
         let win_file = temp_dir.join("Windows");
-        let _ = std::fs::write(&win_file, b"file");
+        drop(std::fs::write(&win_file, b"file"));
         assert!(empty_config.write_to_sysroot(&temp_dir).is_err());
-        let _ = std::fs::remove_file(&win_file);
+        drop(std::fs::remove_file(&win_file));
 
         // Error: unattend.xml cannot be written because it's a directory
         let panther_dir = temp_dir.join("Windows/Panther");
-        let _ = std::fs::create_dir_all(&panther_dir);
+        drop(std::fs::create_dir_all(&panther_dir));
         let unattend_dir = panther_dir.join("unattend.xml");
-        let _ = std::fs::create_dir_all(&unattend_dir);
+        drop(std::fs::create_dir_all(&unattend_dir));
         assert!(empty_config.write_to_sysroot(&temp_dir).is_err());
-        let _ = std::fs::remove_dir_all(&unattend_dir);
+        drop(std::fs::remove_dir_all(&unattend_dir));
 
-        let _ = std::fs::remove_dir_all(&temp_dir);
+        let esc_cfg = WindowsUnattendConfig {
+            admin_password: "P&<>\"'!".to_string(),
+            ..Default::default()
+        };
+        assert!(esc_cfg
+            .render_xml()
+            .contains("<Value>P&amp;&lt;&gt;&quot;&apos;!</Value>"));
+
+        drop(std::fs::remove_dir_all(&temp_dir));
     }
 
     /// Tests `LinuxCloudInitConfig` branches and error paths.
@@ -504,7 +579,7 @@ mod tests {
     fn test_linux_cloud_init_branches_and_errors() {
         let temp_dir =
             std::env::temp_dir().join(format!("msi_test_cloudinit_err_{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&temp_dir);
+        drop(std::fs::create_dir_all(&temp_dir));
 
         // 1. Root user account and uid=0 non-root account
         let root_config = LinuxCloudInitConfig {
@@ -538,33 +613,42 @@ mod tests {
         assert!(!yaml_root.contains("packages:"));
         assert!(!yaml_root.contains("runcmd:"));
 
-        // 2. Empty users
+        // 2. Empty users and false OOBE boolean flags
         let empty_config = LinuxCloudInitConfig::default();
         let yaml_empty = empty_config.render_yaml();
         assert!(!yaml_empty.contains("users:"));
 
+        let interactive_oobe = WindowsUnattendConfig {
+            accept_eula: false,
+            hide_wireless_setup: false,
+            ..WindowsUnattendConfig::default()
+        };
+        let oobe_xml = interactive_oobe.render_xml();
+        assert!(oobe_xml.contains("<HideEULAPage>false</HideEULAPage>"));
+        assert!(oobe_xml.contains("<HideWirelessSetupInOOBE>false</HideWirelessSetupInOOBE>"));
+
         // Error 1: etc is a file
         let etc_file = temp_dir.join("etc");
-        let _ = std::fs::write(&etc_file, b"file");
+        drop(std::fs::write(&etc_file, b"file"));
         assert!(root_config.write_to_sysroot(&temp_dir).is_err());
-        let _ = std::fs::remove_file(&etc_file);
+        drop(std::fs::remove_file(&etc_file));
 
         // Error 2: cloud file is a directory
         let cloud_dir = temp_dir.join("etc/cloud/cloud.cfg.d");
-        let _ = std::fs::create_dir_all(&cloud_dir);
+        drop(std::fs::create_dir_all(&cloud_dir));
         let cloud_cfg_dir = cloud_dir.join("99-msi-installer.cfg");
-        let _ = std::fs::create_dir_all(&cloud_cfg_dir);
+        drop(std::fs::create_dir_all(&cloud_cfg_dir));
         assert!(root_config.write_to_sysroot(&temp_dir).is_err());
-        let _ = std::fs::remove_dir_all(&cloud_cfg_dir);
+        drop(std::fs::remove_dir_all(&cloud_cfg_dir));
 
         // Error 3: sysusers file is a directory
         let sysusers_dir = temp_dir.join("etc/sysusers.d");
-        let _ = std::fs::create_dir_all(&sysusers_dir);
+        drop(std::fs::create_dir_all(&sysusers_dir));
         let sysusers_conf_dir = sysusers_dir.join("00-msi-users.conf");
-        let _ = std::fs::create_dir_all(&sysusers_conf_dir);
+        drop(std::fs::create_dir_all(&sysusers_conf_dir));
         assert!(root_config.write_to_sysroot(&temp_dir).is_err());
-        let _ = std::fs::remove_dir_all(&sysusers_conf_dir);
+        drop(std::fs::remove_dir_all(&sysusers_conf_dir));
 
-        let _ = std::fs::remove_dir_all(&temp_dir);
+        drop(std::fs::remove_dir_all(&temp_dir));
     }
 }

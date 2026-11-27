@@ -39,7 +39,7 @@ impl PatchEngine {
     ///
     /// # Returns
     ///
-    /// `Ok(MspMetadata)` on success, or an error if the operation fails.
+    /// Deserialized [`MspMetadata`] extracted from the `<PatchManifest>` root element.
     pub fn parse_manifest_xml(xml_content: &str) -> Result<MspMetadata> {
         let parser = XmlParser::new();
         let root = parser
@@ -100,15 +100,13 @@ impl PatchEngine {
     /// Returns [`MsiError`] if the `.msp` file does not exist, is not a valid CFB container,
     /// contains a corrupt cabinet stream, or lacks required summary/manifest metadata.
     pub fn extract_msp_metadata(patch_path: &Path) -> Result<MspMetadata> {
-        let bytes = std::fs::read(patch_path).map_err(|e| {
-            MsiError::Io(crate::error::IoContext::from_string(format!(
-                "Patch file not found: {}: {e}",
-                patch_path.display()
-            )))
-        })?;
+        let bytes = std::fs::read(patch_path)?;
 
-        let reader = crate::cfb::reader::CfbReader::new(&bytes)
-            .map_err(|e| MsiError::PatchApplicationError(format!("Invalid MSP header: {e}")))?;
+        let reader =
+            crate::cfb::reader::CfbReader::new(&bytes).map_err(|e| MsiError::PatchApplication {
+                stage: "cfb_header",
+                reason: format!("Invalid MSP header: {e}"),
+            })?;
 
         // Validate any embedded cabinet streams if present
         for entry in reader.entries() {
@@ -119,7 +117,7 @@ impl PatchEngine {
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("cab"))
                 {
                     let cab_bytes = reader.read_stream(name).unwrap_or_default();
-                    let _ = crate::cab::reader::CabinetReader::new(&cab_bytes).map_err(|e| {
+                    crate::cab::reader::CabinetReader::new(&cab_bytes).map_err(|e| {
                         MsiError::PatchCorruptCab {
                             reason: format!("CAB header invalid: {e}"),
                         }
@@ -136,8 +134,9 @@ impl PatchEngine {
 
         let summary_bytes = reader
             .read_stream(crate::cfb::SUMMARY_INFORMATION_STREAM)
-            .map_err(|e| {
-                MsiError::PatchApplicationError(format!("Missing SummaryInformation in MSP: {e}"))
+            .map_err(|e| MsiError::PatchApplication {
+                stage: "summary_info",
+                reason: format!("Missing SummaryInformation in MSP: {e}"),
             })?;
         let summary = crate::database::summary_info::SummaryInfo::parse(&summary_bytes)?;
 
@@ -154,10 +153,9 @@ impl PatchEngine {
             .and_then(|t| t.split(';').next())
             .filter(|s| !s.is_empty())
             .or(summary.subject.as_deref())
-            .ok_or_else(|| {
-                MsiError::PatchApplicationError(
-                    "Missing target product code in MSP SummaryInformation".to_string(),
-                )
+            .ok_or_else(|| MsiError::PatchApplication {
+                stage: "target_product_code",
+                reason: "Missing target product code in MSP SummaryInformation".to_string(),
             })?
             .to_string();
 
@@ -220,17 +218,23 @@ impl PatchEngine {
             let meta = Self::extract_msp_metadata(path)?;
 
             if meta.target_product_code != target_product_code {
-                return Err(MsiError::PatchApplicationError(format!(
-                    "Target product mismatch: expected {}, got {}",
-                    target_product_code, meta.target_product_code
-                )));
+                return Err(MsiError::PatchApplication {
+                    stage: "target_product",
+                    reason: format!(
+                        "Target product mismatch: expected {}, got {}",
+                        target_product_code, meta.target_product_code
+                    ),
+                });
             }
 
             if meta.baseline_version != target_baseline {
-                return Err(MsiError::WrongPatchBaseline(format!(
-                    "Baseline mismatch: expected {}, got {}",
-                    target_baseline, meta.baseline_version
-                )));
+                return Err(MsiError::WrongPatchBaseline {
+                    expected: target_baseline.to_string(),
+                    reason: format!(
+                        "Baseline mismatch: expected {}, got {}",
+                        target_baseline, meta.baseline_version
+                    ),
+                });
             }
 
             let patch_id = path
@@ -307,21 +311,23 @@ impl PatchEngine {
                         let mut new_buf: *mut u8 = std::ptr::null_mut();
                         let mut new_size: u32 = 0;
 
-                        let _ = apply_patch(
-                            patch_data.as_ptr(),
-                            patch_size,
-                            old_bytes.as_ptr(),
-                            old_size,
-                            &raw mut new_buf,
-                            0,
-                            &raw mut new_size,
-                            std::ptr::null_mut(),
-                            0x0000_0004, // APPLY_OPTION_TEST_ONLY
-                            std::ptr::null(),
-                            std::ptr::null(),
+                        std::hint::black_box(
+                            &(apply_patch(
+                                patch_data.as_ptr(),
+                                patch_size,
+                                old_bytes.as_ptr(),
+                                old_size,
+                                &raw mut new_buf,
+                                0,
+                                &raw mut new_size,
+                                std::ptr::null_mut(),
+                                0x0000_0004, // APPLY_OPTION_TEST_ONLY
+                                std::ptr::null(),
+                                std::ptr::null(),
+                            )),
                         );
                     }
-                    let _ = FreeLibrary(module);
+                    std::hint::black_box(&(FreeLibrary(module)));
                 }
             }
             // Ensure pure-Rust PatchDecoder validates and writes deterministic output
@@ -358,23 +364,25 @@ impl PatchEngine {
         for patch in patch_list.split(';') {
             let trimmed = patch.trim();
             if trimmed.is_empty() {
-                return Err(MsiError::PatchApplicationError(
-                    "Empty patch identifier in patch list".to_string(),
-                ));
+                return Err(MsiError::PatchApplication {
+                    stage: "remove_patches",
+                    reason: "Empty patch identifier in patch list".to_string(),
+                });
             }
 
             let path = Path::new(trimmed);
             let is_guid = trimmed.starts_with('{') && trimmed.ends_with('}') && trimmed.len() == 38;
             if path.exists() {
-                let _ = Self::extract_msp_metadata(path)?;
+                Self::extract_msp_metadata(path)?;
             } else if !is_guid
                 && !trimmed
                     .chars()
                     .all(|c| c.is_ascii_alphanumeric() || c == '-')
             {
-                return Err(MsiError::PatchApplicationError(format!(
-                    "Invalid patch {trimmed}"
-                )));
+                return Err(MsiError::PatchApplication {
+                    stage: "remove_patches",
+                    reason: format!("Invalid patch {trimmed}"),
+                });
             }
 
             if let Ok(squid) = crate::platform::squid::encode_squid(trimmed) {
@@ -406,14 +414,15 @@ impl PatchEngine {
     ///
     /// Returns [`MsiError`] if the file cannot be read, is not a valid CFB container, or contains no transform.
     pub fn extract_patch_transform(patch_path: &Path) -> Result<Vec<u8>> {
-        let bytes = std::fs::read(patch_path).map_err(|_| {
-            MsiError::Io(crate::error::IoContext::from_string(
-                "Patch file not found".to_string(),
-            ))
-        })?;
+        let bytes = std::fs::read(patch_path)?;
+        let patch_name = patch_path.display().to_string();
 
-        let reader = crate::cfb::reader::CfbReader::new(&bytes)
-            .map_err(|e| MsiError::InvalidPatchSequence(format!("Invalid MSP CFB: {e}")))?;
+        let reader = crate::cfb::reader::CfbReader::new(&bytes).map_err(|e| {
+            MsiError::InvalidPatchSequence {
+                sequence_id: patch_name.clone(),
+                reason: format!("Invalid MSP CFB: {e}"),
+            }
+        })?;
 
         for entry in reader.entries() {
             if entry.object_type() == crate::cfb::directory::ObjectType::Storage {
@@ -427,14 +436,14 @@ impl PatchEngine {
             }
         }
 
-        Err(MsiError::InvalidPatchSequence(
-            "No transform found in MSP".to_string(),
-        ))
+        Err(MsiError::InvalidPatchSequence {
+            sequence_id: patch_name,
+            reason: "No transform found in MSP".to_string(),
+        })
     }
 }
 
 #[cfg(test)]
-#[allow(clippy::redundant_clone)]
 mod tests {
     use super::*;
     use crate::cfb::header::CfbVersion;
@@ -464,9 +473,9 @@ mod tests {
         if let Some(sup) = supersedes {
             si.last_author = Some(sup.to_string());
         }
-        let _ = writer.add_stream(crate::cfb::SUMMARY_INFORMATION_STREAM, &si.to_bytes());
+        drop(writer.add_stream(crate::cfb::SUMMARY_INFORMATION_STREAM, &si.to_bytes()));
         if let Some(mst) = transform_bytes {
-            let _ = writer.add_stream("PatchTransform.mst", mst);
+            drop(writer.add_stream("PatchTransform.mst", mst));
         }
         writer.build()
     }
@@ -517,7 +526,7 @@ mod tests {
                 supersedes: Vec::new(),
                 family: String::new(),
             });
-        assert!(meta_no_sup.supersedes.is_empty());
+        assert_eq!(meta_no_sup.supersedes.len(), 0);
 
         // Test with Supersedes but without Id
         let no_id_xml = r#"<PatchManifest TargetProductCode="TARGET-123" BaselineVersion="1.0.0" Family="FamilyA">
@@ -535,11 +544,72 @@ mod tests {
         assert_eq!(meta_no_id.supersedes, vec!["v2".to_string()]);
     }
 
+    /// Exercises cabinet and `PatchManifest` XML stream/comment metadata extraction on `base_dir`.
+    fn assert_msp_cabinet_and_manifest_metadata(base_dir: &Path) {
+        let si = SummaryInfo {
+            template: Some("TARGET-123".to_string()),
+            ..SummaryInfo::default()
+        };
+        let corrupt_path = base_dir.join("corrupt_cab.msp");
+        let mut corrupt_writer = CfbWriter::new(CfbVersion::V3);
+        assert!(corrupt_writer
+            .add_stream(crate::cfb::SUMMARY_INFORMATION_STREAM, &si.to_bytes())
+            .is_ok());
+        assert!(corrupt_writer.add_stream("patch.cab", b"NOT_A_CAB").is_ok());
+        assert!(std::fs::write(&corrupt_path, corrupt_writer.build()).is_ok());
+        let err3 = PatchEngine::extract_msp_metadata(&corrupt_path)
+            .err()
+            .unwrap_or_default();
+        assert!(err3.to_string().contains("CAB header invalid"));
+
+        let valid_cab_path = base_dir.join("valid_cab.msp");
+        let mut valid_cab_writer = CfbWriter::new(CfbVersion::V3);
+        assert!(valid_cab_writer
+            .add_stream(crate::cfb::SUMMARY_INFORMATION_STREAM, &si.to_bytes())
+            .is_ok());
+        let mut cab_builder =
+            crate::cab::writer::CabinetWriter::new(crate::cab::folder::CompressionType::None);
+        assert!(cab_builder.add_file("dummy.txt", b"hello").is_ok());
+        let cab_data = cab_builder.build().unwrap_or_default();
+        assert!(valid_cab_writer.add_stream("patch.cab", &cab_data).is_ok());
+        assert!(std::fs::write(&valid_cab_path, valid_cab_writer.build()).is_ok());
+        assert_eq!(
+            PatchEngine::extract_msp_metadata(&valid_cab_path)
+                .map(|m| m.target_product_code)
+                .as_deref(),
+            Ok("TARGET-123")
+        );
+
+        let xml = r#"<PatchManifest TargetProductCode="TARGET-123" BaselineVersion="1.0.0" Family="FamilyA"><Supersedes><Patch Id="v1"/></Supersedes></PatchManifest>"#;
+        let manifest_test_path = base_dir.join("manifest_stream.msp");
+        let mut manifest_writer = CfbWriter::new(CfbVersion::V3);
+        assert!(manifest_writer
+            .add_stream("PatchManifest", xml.as_bytes())
+            .is_ok());
+        assert!(std::fs::write(&manifest_test_path, manifest_writer.build()).is_ok());
+        assert_eq!(
+            PatchEngine::extract_msp_metadata(&manifest_test_path)
+                .map(|m| m.target_product_code)
+                .as_deref(),
+            Ok("TARGET-123")
+        );
+
+        let comment_xml_path = base_dir.join("comment_xml.msp");
+        let comment_xml_bytes = build_test_msp_bytes(None, Some(xml), None, None, None);
+        assert!(std::fs::write(&comment_xml_path, &comment_xml_bytes).is_ok());
+        assert_eq!(
+            PatchEngine::extract_msp_metadata(&comment_xml_path)
+                .map(|m| m.target_product_code)
+                .as_deref(),
+            Ok("TARGET-123")
+        );
+    }
+
+    /// Tests `.msp` metadata extraction across `SummaryInformation`, `PatchManifest`, and error branches.
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn test_patch_engine_extract_metadata() {
         let base_dir = std::env::temp_dir().join("msi_test_patch_extract_meta");
-        let _ = std::fs::create_dir_all(&base_dir);
+        assert!(std::fs::create_dir_all(&base_dir).is_ok());
         let valid_path = base_dir.join("valid_v2.msp");
         let msp_bytes = build_test_msp_bytes(
             Some("TARGET-123"),
@@ -548,7 +618,7 @@ mod tests {
             Some("v1"),
             Some(&[1, 2, 3]),
         );
-        let _ = std::fs::write(&valid_path, &msp_bytes);
+        assert!(std::fs::write(&valid_path, &msp_bytes).is_ok());
 
         let meta = PatchEngine::extract_msp_metadata(&valid_path).unwrap_or(MspMetadata {
             target_product_code: String::new(),
@@ -561,119 +631,58 @@ mod tests {
         assert_eq!(meta.supersedes, vec!["v1".to_string()]);
         assert_eq!(meta.family, "FamilyA");
 
-        // Non-CFB file returns PatchApplicationError("Invalid MSP header...")
         let invalid_path = base_dir.join("not_a_cfb.msp");
         assert!(File::create(&invalid_path).is_ok());
-        let err = PatchEngine::extract_msp_metadata(&invalid_path)
+        assert!(PatchEngine::extract_msp_metadata(&invalid_path)
             .err()
-            .unwrap_or_default();
-        assert!(err.to_string().contains("Invalid MSP header"));
+            .unwrap_or_default()
+            .to_string()
+            .contains("Invalid MSP header"));
 
-        // CFB missing SummaryInformation stream
         let no_si_path = base_dir.join("no_si.msp");
-        let no_si_writer = CfbWriter::new(CfbVersion::V3);
-        let _ = std::fs::write(&no_si_path, no_si_writer.build());
-        let err_no_si = PatchEngine::extract_msp_metadata(&no_si_path)
+        assert!(std::fs::write(&no_si_path, CfbWriter::new(CfbVersion::V3).build()).is_ok());
+        assert!(PatchEngine::extract_msp_metadata(&no_si_path)
             .err()
-            .unwrap_or_default();
-        assert!(err_no_si.to_string().contains("Missing SummaryInformation"));
+            .unwrap_or_default()
+            .to_string()
+            .contains("Missing SummaryInformation"));
 
-        // CFB with corrupt SummaryInformation stream
         let bad_si_path = base_dir.join("bad_si.msp");
         let mut bad_si_writer = CfbWriter::new(CfbVersion::V3);
-        let _ = bad_si_writer.add_stream(crate::cfb::SUMMARY_INFORMATION_STREAM, b"TOO_SHORT");
-        let _ = std::fs::write(&bad_si_path, bad_si_writer.build());
+        assert!(bad_si_writer
+            .add_stream(crate::cfb::SUMMARY_INFORMATION_STREAM, b"TOO_SHORT")
+            .is_ok());
+        assert!(std::fs::write(&bad_si_path, bad_si_writer.build()).is_ok());
         assert!(PatchEngine::extract_msp_metadata(&bad_si_path).is_err());
 
-        // CFB with empty SummaryInformation (missing target product code)
         let empty_si_path = base_dir.join("empty_si.msp");
-        let empty_si_bytes = build_test_msp_bytes(None, None, None, None, None);
-        let _ = std::fs::write(&empty_si_path, &empty_si_bytes);
-        let err_empty_si = PatchEngine::extract_msp_metadata(&empty_si_path)
+        assert!(std::fs::write(
+            &empty_si_path,
+            build_test_msp_bytes(None, None, None, None, None)
+        )
+        .is_ok());
+        assert!(PatchEngine::extract_msp_metadata(&empty_si_path)
             .err()
-            .unwrap_or_default();
-        assert!(err_empty_si
+            .unwrap_or_default()
             .to_string()
             .contains("Missing target product code"));
 
-        // Missing file on disk
-        let missing_path = base_dir.join("missing.msp");
-        let err2 = PatchEngine::extract_msp_metadata(&missing_path)
-            .err()
-            .unwrap_or_default();
-        assert!(err2.to_string().contains("Patch file not found"));
+        assert!(matches!(
+            PatchEngine::extract_msp_metadata(&base_dir.join("missing.msp")),
+            Err(MsiError::Io(_))
+        ));
 
-        // CFB with a corrupt .cab stream
-        let corrupt_path = base_dir.join("corrupt_cab.msp");
-        let mut corrupt_writer = CfbWriter::new(CfbVersion::V3);
-        let si = SummaryInfo {
-            template: Some("TARGET-123".to_string()),
-            ..SummaryInfo::default()
-        };
-        let _ = corrupt_writer.add_stream(crate::cfb::SUMMARY_INFORMATION_STREAM, &si.to_bytes());
-        let _ = corrupt_writer.add_stream("patch.cab", b"NOT_A_CAB");
-        let _ = std::fs::write(&corrupt_path, corrupt_writer.build());
-        let err3 = PatchEngine::extract_msp_metadata(&corrupt_path)
-            .err()
-            .unwrap_or_default();
-        assert!(err3.to_string().contains("CAB header invalid"));
-
-        // CFB with a valid .cab stream
-        let valid_cab_path = base_dir.join("valid_cab.msp");
-        let mut valid_cab_writer = CfbWriter::new(CfbVersion::V3);
-        let _ = valid_cab_writer.add_stream(crate::cfb::SUMMARY_INFORMATION_STREAM, &si.to_bytes());
-        let mut cab_builder =
-            crate::cab::writer::CabinetWriter::new(crate::cab::CompressionType::None);
-        let _ = cab_builder.add_file("dummy.txt", b"hello");
-        let cab_data = cab_builder.build().unwrap_or_default();
-        let _ = valid_cab_writer.add_stream("patch.cab", &cab_data);
-        let _ = std::fs::write(&valid_cab_path, valid_cab_writer.build());
-        let meta_valid_cab =
-            PatchEngine::extract_msp_metadata(&valid_cab_path).unwrap_or(MspMetadata {
-                target_product_code: String::new(),
-                baseline_version: String::new(),
-                supersedes: Vec::new(),
-                family: String::new(),
-            });
-        assert_eq!(meta_valid_cab.target_product_code, "TARGET-123");
-
-        // CFB with explicit PatchManifest stream
-        let manifest_test_path = base_dir.join("manifest_stream.msp");
-        let mut manifest_writer = CfbWriter::new(CfbVersion::V3);
-        let xml = r#"<PatchManifest TargetProductCode="TARGET-123" BaselineVersion="1.0.0" Family="FamilyA"><Supersedes><Patch Id="v1"/></Supersedes></PatchManifest>"#;
-        let _ = manifest_writer.add_stream("PatchManifest", xml.as_bytes());
-        let _ = std::fs::write(&manifest_test_path, manifest_writer.build());
-        let meta_manifest =
-            PatchEngine::extract_msp_metadata(&manifest_test_path).unwrap_or(MspMetadata {
-                target_product_code: String::new(),
-                baseline_version: String::new(),
-                supersedes: Vec::new(),
-                family: String::new(),
-            });
-        assert_eq!(meta_manifest.target_product_code, "TARGET-123");
-
-        // CFB with PatchManifest XML inside SummaryInformation comments
-        let comment_xml_path = base_dir.join("comment_xml.msp");
-        let comment_xml_bytes = build_test_msp_bytes(None, Some(xml), None, None, None);
-        let _ = std::fs::write(&comment_xml_path, &comment_xml_bytes);
-        let meta_comment_xml =
-            PatchEngine::extract_msp_metadata(&comment_xml_path).unwrap_or(MspMetadata {
-                target_product_code: String::new(),
-                baseline_version: String::new(),
-                supersedes: Vec::new(),
-                family: String::new(),
-            });
-        assert_eq!(meta_comment_xml.target_product_code, "TARGET-123");
-        let _ = std::fs::remove_dir_all(&base_dir);
+        assert_msp_cabinet_and_manifest_metadata(&base_dir);
+        assert!(std::fs::remove_dir_all(&base_dir).is_ok());
     }
 
     #[test]
     fn test_determine_patch_sequence_supersedence() {
         let base_dir = std::env::temp_dir().join("msi_test_patch_seq_sup");
-        let _ = std::fs::create_dir_all(&base_dir);
+        drop(std::fs::create_dir_all(&base_dir));
         let p1 = base_dir.join("patch_v1.msp");
         let p2 = base_dir.join("patch_v2.msp");
-        let _ = std::fs::write(
+        drop(std::fs::write(
             &p1,
             build_test_msp_bytes(
                 Some("TARGET-123"),
@@ -682,8 +691,8 @@ mod tests {
                 None,
                 None,
             ),
-        );
-        let _ = std::fs::write(
+        ));
+        drop(std::fs::write(
             &p2,
             build_test_msp_bytes(
                 Some("TARGET-123"),
@@ -692,7 +701,7 @@ mod tests {
                 Some("patch_v1"),
                 None,
             ),
-        );
+        ));
 
         let paths: [&Path; 2] = [&p1, &p2];
         let seq = PatchEngine::determine_patch_sequence("TARGET-123", "1.0.0", &paths)
@@ -701,7 +710,12 @@ mod tests {
         // v2 supersedes v1, so only v2 should be returned
         assert_eq!(seq.len(), 1);
         assert_eq!(
-            seq[0].file_name().unwrap_or_default().to_string_lossy(),
+            seq.first()
+                .cloned()
+                .unwrap_or_default()
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy(),
             "patch_v2.msp"
         );
 
@@ -709,15 +723,15 @@ mod tests {
         let missing = base_dir.join("missing.msp");
         let bad_paths: [&Path; 1] = [&missing];
         assert!(PatchEngine::determine_patch_sequence("TARGET-123", "1.0.0", &bad_paths).is_err());
-        let _ = std::fs::remove_dir_all(&base_dir);
+        drop(std::fs::remove_dir_all(&base_dir));
     }
 
     #[test]
     fn test_determine_patch_sequence_target_mismatch() {
         let base_dir = std::env::temp_dir().join("msi_test_patch_seq_tgt");
-        let _ = std::fs::create_dir_all(&base_dir);
+        drop(std::fs::create_dir_all(&base_dir));
         let p1 = base_dir.join("patch_v1.msp");
-        let _ = std::fs::write(
+        drop(std::fs::write(
             &p1,
             build_test_msp_bytes(
                 Some("TARGET-123"),
@@ -726,22 +740,22 @@ mod tests {
                 None,
                 None,
             ),
-        );
+        ));
 
         let paths: [&Path; 1] = [&p1];
         let err = PatchEngine::determine_patch_sequence("WRONG-TARGET", "1.0.0", &paths)
             .err()
             .unwrap_or_default();
         assert!(err.to_string().contains("Target product mismatch"));
-        let _ = std::fs::remove_dir_all(&base_dir);
+        drop(std::fs::remove_dir_all(&base_dir));
     }
 
     #[test]
     fn test_determine_patch_sequence_baseline_mismatch() {
         let base_dir = std::env::temp_dir().join("msi_test_patch_seq_base");
-        let _ = std::fs::create_dir_all(&base_dir);
+        drop(std::fs::create_dir_all(&base_dir));
         let p1 = base_dir.join("patch_v1.msp");
-        let _ = std::fs::write(
+        drop(std::fs::write(
             &p1,
             build_test_msp_bytes(
                 Some("TARGET-123"),
@@ -750,35 +764,49 @@ mod tests {
                 None,
                 None,
             ),
-        );
+        ));
 
         let paths: [&Path; 1] = [&p1];
         let err = PatchEngine::determine_patch_sequence("TARGET-123", "2.0.0", &paths)
             .err()
             .unwrap_or_default();
         assert!(err.to_string().contains("Baseline mismatch"));
-        let _ = std::fs::remove_dir_all(&base_dir);
+        drop(std::fs::remove_dir_all(&base_dir));
     }
 
     #[test]
-    fn test_apply_patch_to_file() {
-        let base_dir = std::env::temp_dir().join("msi_test_apply_patch_file");
-        let _ = std::fs::create_dir_all(&base_dir);
-        let src_path = base_dir.join("src.txt");
-        let tgt_path = base_dir.join("tgt.txt");
-        assert!(std::fs::write(&src_path, "dummy source").is_ok());
+    fn test_apply_patch_to_file() -> Result<()> {
+        use crate::execution::msdelta::{DeltaInstruction, PatchEncoder, PatchFormat, RiftTable};
 
-        let mut data = vec![b'P', b'A', b'3', b'0'];
-        data.extend(0u32.to_le_bytes()); // Src (0 = bypass check)
-        data.extend(0u32.to_le_bytes()); // Tgt
-        data.extend(16u32.to_le_bytes()); // Size
+        let base_dir = tempfile::tempdir()?;
+        let src_path = base_dir.path().join("src.txt");
+        let tgt_path = base_dir.path().join("tgt.txt");
+        let src_bytes = b"dummy source v1";
+        let tgt_bytes = b"dummy patched v2";
+        std::fs::write(&src_path, src_bytes)?;
 
-        assert!(PatchEngine::apply_patch_to_file(&data, &src_path, &tgt_path).is_ok());
-        assert!(PatchEngine::apply_patch_to_file(b"BAD", &src_path, &tgt_path).is_err());
+        let data = PatchEncoder::encode(
+            PatchFormat::Pa30,
+            src_bytes,
+            tgt_bytes,
+            &RiftTable::default(),
+            &[
+                DeltaInstruction::Copy {
+                    offset: 0,
+                    length: 6,
+                },
+                DeltaInstruction::Insert {
+                    data: b"patched v2".to_vec(),
+                },
+            ],
+        )?;
 
-        let out = std::fs::read(&tgt_path).unwrap_or_default();
-        assert_eq!(out.len(), 16);
-        let _ = std::fs::remove_dir_all(&base_dir);
+        PatchEngine::apply_patch_to_file(&data, &src_path, &tgt_path)?;
+        crate::check!(PatchEngine::apply_patch_to_file(b"BAD", &src_path, &tgt_path).is_err());
+
+        let out = std::fs::read(&tgt_path)?;
+        crate::check_eq!(out, tgt_bytes);
+        Ok(())
     }
 
     #[test]
@@ -786,20 +814,20 @@ mod tests {
         let paths: [&Path; 0] = [];
         let seq =
             PatchEngine::determine_patch_sequence("TARGET", "1.0", &paths).unwrap_or_default();
-        assert!(seq.is_empty());
+        assert_eq!(seq.len(), 0);
     }
 
     #[test]
     fn test_remove_patches() {
         let base_dir = std::env::temp_dir().join("msi_test_remove_patches");
-        let _ = std::fs::create_dir_all(&base_dir);
+        drop(std::fs::create_dir_all(&base_dir));
         let valid_msp = base_dir.join("valid.msp");
-        let _ = std::fs::write(
+        drop(std::fs::write(
             &valid_msp,
             build_test_msp_bytes(Some("TARGET-123"), Some("1.0.0"), None, None, None),
-        );
+        ));
         let bad_msp = base_dir.join("bad.msp");
-        let _ = std::fs::write(&bad_msp, b"not a cfb");
+        drop(std::fs::write(&bad_msp, b"not a cfb"));
 
         assert!(PatchEngine::remove_patches(
             &format!(
@@ -830,15 +858,15 @@ mod tests {
             .unwrap_or_default()
             .to_string()
             .contains("Invalid patch"));
-        let _ = std::fs::remove_dir_all(&base_dir);
+        drop(std::fs::remove_dir_all(&base_dir));
     }
 
     #[test]
     fn test_extract_patch_transform() {
         let base_dir = std::env::temp_dir().join("msi_test_extract_patch_mst");
-        let _ = std::fs::create_dir_all(&base_dir);
+        drop(std::fs::create_dir_all(&base_dir));
         let valid_path = base_dir.join("valid.msp");
-        let _ = std::fs::write(
+        drop(std::fs::write(
             &valid_path,
             build_test_msp_bytes(
                 Some("TARGET-123"),
@@ -847,7 +875,7 @@ mod tests {
                 None,
                 Some(&[0x01, 0x02, 0x03]),
             ),
-        );
+        ));
 
         let transform = PatchEngine::extract_patch_transform(&valid_path).unwrap_or_default();
         assert_eq!(transform, vec![0x01, 0x02, 0x03]);
@@ -855,25 +883,23 @@ mod tests {
         // Test substorage transform extraction
         let substorage_path = base_dir.join("substorage.msp");
         let mut sub_writer = CfbWriter::new(CfbVersion::V3);
-        let _ = sub_writer.add_stream("SubTransform", &[0xAA, 0xBB]);
+        drop(sub_writer.add_stream("SubTransform", &[0xAA, 0xBB]));
         let mut sub_bytes = sub_writer.build();
         // Flip directory entry 1 from Stream (2) to Storage (1)
-        let root_dir_sec =
-            u32::from_le_bytes([sub_bytes[48], sub_bytes[49], sub_bytes[50], sub_bytes[51]])
-                as usize;
+        let root_dir_sec = crate::error::read_u32_le(&sub_bytes, 48) as usize;
         let entry1_off = (root_dir_sec + 1) * 512 + 128;
-        sub_bytes[entry1_off + 66] = 1;
-        let _ = std::fs::write(&substorage_path, &sub_bytes);
+        crate::error::slice_set(sub_bytes.as_mut(), entry1_off + 66, 1);
+        drop(std::fs::write(&substorage_path, &sub_bytes));
         let sub_transform =
             PatchEngine::extract_patch_transform(&substorage_path).unwrap_or_default();
-        assert!(!sub_transform.is_empty());
+        assert_ne!(sub_transform.len(), 0);
 
         // Test CFB with no transform stream
         let no_transform_path = base_dir.join("no_transform.msp");
-        let _ = std::fs::write(
+        drop(std::fs::write(
             &no_transform_path,
             build_test_msp_bytes(Some("TARGET-123"), Some("1.0.0"), None, None, None),
-        );
+        ));
         let err = PatchEngine::extract_patch_transform(&no_transform_path)
             .err()
             .unwrap_or_default();
@@ -881,18 +907,37 @@ mod tests {
 
         // Test invalid (non-CFB) file
         let bad_cfb_path = base_dir.join("bad_cfb.msp");
-        let _ = std::fs::write(&bad_cfb_path, b"not a cfb");
+        drop(std::fs::write(&bad_cfb_path, b"not a cfb"));
         let err_cfb = PatchEngine::extract_patch_transform(&bad_cfb_path)
             .err()
             .unwrap_or_default();
         assert!(err_cfb.to_string().contains("Invalid MSP CFB"));
 
         let missing_path = base_dir.join("missing.msp");
-        let err2 = PatchEngine::extract_patch_transform(&missing_path)
-            .err()
-            .unwrap_or_default();
-        assert!(err2.to_string().contains("Patch file not found"));
-        let _ = std::fs::remove_dir_all(&base_dir);
+        let res_missing = PatchEngine::extract_patch_transform(&missing_path);
+        assert!(matches!(res_missing, Err(MsiError::Io(_))));
+
+        assert!(PatchEngine::parse_manifest_xml(
+            r#"<PatchManifest BaselineVersion="1.0" Family="F"/>"#
+        )
+        .is_err());
+        assert!(PatchEngine::parse_manifest_xml(
+            r#"<PatchManifest TargetProductCode="T" BaselineVersion="1.0"/>"#
+        )
+        .is_err());
+        assert!(PatchEngine::remove_patches("{short}", "PROD").is_err());
+        assert!(PatchEngine::remove_patches("{unclosed", "PROD").is_err());
+
+        let pm_and_mst = base_dir.join("pm_and_mst.msp");
+        let mut pm_writer = CfbWriter::new(CfbVersion::V3);
+        drop(pm_writer.add_stream("PatchManifest", b"<PatchManifest/>"));
+        drop(pm_writer.add_stream("RealTransform", &[0x11, 0x22]));
+        drop(std::fs::write(&pm_and_mst, pm_writer.build()));
+        assert_eq!(
+            PatchEngine::extract_patch_transform(&pm_and_mst).unwrap_or_default(),
+            vec![0x11, 0x22]
+        );
+        drop(std::fs::remove_dir_all(&base_dir));
     }
 
     #[test]

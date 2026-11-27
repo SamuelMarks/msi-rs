@@ -99,6 +99,10 @@ fn process_advertise_script_inner(
 /// * `sz_transforms` - Applied transforms.
 /// * `lgid_language` - Language ID.
 ///
+/// # Returns
+///
+/// Win32 status code (`0` = `ERROR_SUCCESS`, `87` = `ERROR_INVALID_PARAMETER`, `1603` = `ERROR_INSTALL_FAILURE`).
+///
 /// # Errors
 ///
 /// Returns `87` (`ERROR_INVALID_PARAMETER`) if `sz_package_path` is NULL.
@@ -115,14 +119,17 @@ pub unsafe extern "system" fn MsiAdvertiseProductA(
     lgid_language: u16,
 ) -> u32 {
     catch_unwind(|| {
-        advertise_product_inner(
-            crate::win32::strings::lpcstr_to_string(sz_package_path),
-            crate::win32::strings::lpcstr_to_string(sz_script_info).as_deref(),
-            crate::win32::strings::lpcstr_to_string(sz_transforms).as_deref(),
-            lgid_language,
-            0,
-            0,
-        )
+        // SAFETY: Caller upholds the FFI pointer and buffer validity contract; null cases are checked.
+        unsafe {
+            advertise_product_inner(
+                crate::win32::strings::lpcstr_to_string(sz_package_path),
+                crate::win32::strings::lpcstr_to_string(sz_script_info).as_deref(),
+                crate::win32::strings::lpcstr_to_string(sz_transforms).as_deref(),
+                lgid_language,
+                0,
+                0,
+            )
+        }
     })
     .unwrap_or(1603)
 }
@@ -135,6 +142,10 @@ pub unsafe extern "system" fn MsiAdvertiseProductA(
 /// * `sz_script_info` - Script information.
 /// * `sz_transforms` - Applied transforms.
 /// * `lgid_language` - Language ID.
+///
+/// # Returns
+///
+/// Win32 status code (`0` = `ERROR_SUCCESS`, `87` = `ERROR_INVALID_PARAMETER`, `1603` = `ERROR_INSTALL_FAILURE`).
 ///
 /// # Errors
 ///
@@ -152,19 +163,35 @@ pub unsafe extern "system" fn MsiAdvertiseProductW(
     lgid_language: u16,
 ) -> u32 {
     catch_unwind(|| {
-        advertise_product_inner(
-            crate::win32::strings::lpcwstr_to_string(sz_package_path),
-            crate::win32::strings::lpcwstr_to_string(sz_script_info).as_deref(),
-            crate::win32::strings::lpcwstr_to_string(sz_transforms).as_deref(),
-            lgid_language,
-            0,
-            0,
-        )
+        // SAFETY: Caller upholds the FFI pointer and buffer validity contract; null cases are checked.
+        unsafe {
+            advertise_product_inner(
+                crate::win32::strings::lpcwstr_to_string(sz_package_path),
+                crate::win32::strings::lpcwstr_to_string(sz_script_info).as_deref(),
+                crate::win32::strings::lpcwstr_to_string(sz_transforms).as_deref(),
+                lgid_language,
+                0,
+                0,
+            )
+        }
     })
     .unwrap_or(1603)
 }
 
 /// Advertises a product with advanced options (ANSI).
+///
+/// # Arguments
+///
+/// * `sz_package_path` - Null-terminated ANSI `.msi` package path.
+/// * `sz_script_info` - Optional destination `.aas` script path or `ADVERTISEFLAGS_*` marker.
+/// * `sz_transforms` - Optional semicolon-separated transform list.
+/// * `lgid_language` - Preferred language identifier (`LANGID`).
+/// * `dw_platform` - Target processor architecture flags.
+/// * `dw_options` - Extended advertisement option bitflags.
+///
+/// # Returns
+///
+/// Win32 status code (`0` = `ERROR_SUCCESS`, `87` = `ERROR_INVALID_PARAMETER`, `1603` = `ERROR_INSTALL_FAILURE`).
 ///
 /// # Safety
 ///
@@ -181,19 +208,35 @@ pub unsafe extern "system" fn MsiAdvertiseProductExA(
     dw_options: u32,
 ) -> u32 {
     catch_unwind(|| {
-        advertise_product_inner(
-            crate::win32::strings::lpcstr_to_string(sz_package_path),
-            crate::win32::strings::lpcstr_to_string(sz_script_info).as_deref(),
-            crate::win32::strings::lpcstr_to_string(sz_transforms).as_deref(),
-            lgid_language,
-            dw_platform,
-            dw_options,
-        )
+        // SAFETY: Caller upholds the FFI pointer and buffer validity contract; null cases are checked.
+        unsafe {
+            advertise_product_inner(
+                crate::win32::strings::lpcstr_to_string(sz_package_path),
+                crate::win32::strings::lpcstr_to_string(sz_script_info).as_deref(),
+                crate::win32::strings::lpcstr_to_string(sz_transforms).as_deref(),
+                lgid_language,
+                dw_platform,
+                dw_options,
+            )
+        }
     })
     .unwrap_or(1603)
 }
 
 /// Advertises a product with advanced options (Unicode).
+///
+/// # Arguments
+///
+/// * `sz_package_path` - Null-terminated UTF-16 `.msi` package path.
+/// * `sz_script_info` - Optional destination `.aas` script path or `ADVERTISEFLAGS_*` marker.
+/// * `sz_transforms` - Optional semicolon-separated transform list.
+/// * `lgid_language` - Preferred language identifier (`LANGID`).
+/// * `dw_platform` - Target processor architecture flags.
+/// * `dw_options` - Extended advertisement option bitflags.
+///
+/// # Returns
+///
+/// Win32 status code (`0` = `ERROR_SUCCESS`, `87` = `ERROR_INVALID_PARAMETER`, `1603` = `ERROR_INSTALL_FAILURE`).
 ///
 /// # Safety
 ///
@@ -210,14 +253,17 @@ pub unsafe extern "system" fn MsiAdvertiseProductExW(
     dw_options: u32,
 ) -> u32 {
     catch_unwind(|| {
-        advertise_product_inner(
-            crate::win32::strings::lpcwstr_to_string(sz_package_path),
-            crate::win32::strings::lpcwstr_to_string(sz_script_info).as_deref(),
-            crate::win32::strings::lpcwstr_to_string(sz_transforms).as_deref(),
-            lgid_language,
-            dw_platform,
-            dw_options,
-        )
+        // SAFETY: Caller upholds the FFI pointer and buffer validity contract; null cases are checked.
+        unsafe {
+            advertise_product_inner(
+                crate::win32::strings::lpcwstr_to_string(sz_package_path),
+                crate::win32::strings::lpcwstr_to_string(sz_script_info).as_deref(),
+                crate::win32::strings::lpcwstr_to_string(sz_transforms).as_deref(),
+                lgid_language,
+                dw_platform,
+                dw_options,
+            )
+        }
     })
     .unwrap_or(1603)
 }
@@ -230,6 +276,10 @@ pub unsafe extern "system" fn MsiAdvertiseProductExW(
 /// * `dw_flags` - Advertise flags.
 /// * `_ph_reg_data` - Registry data context.
 /// * `f_remove_items` - Whether to remove items.
+///
+/// # Returns
+///
+/// Win32 status code (`0` = `ERROR_SUCCESS`, `87` = `ERROR_INVALID_PARAMETER`, `1603` = `ERROR_INSTALL_FAILURE`).
 ///
 /// # Errors
 ///
@@ -246,11 +296,14 @@ pub unsafe extern "system" fn MsiAdvertiseScriptA(
     f_remove_items: i32,
 ) -> u32 {
     catch_unwind(|| {
-        advertise_script_inner(
-            crate::win32::strings::lpcstr_to_string(sz_script_file),
-            dw_flags,
-            f_remove_items,
-        )
+        // SAFETY: Caller upholds the FFI pointer and buffer validity contract; null cases are checked.
+        unsafe {
+            advertise_script_inner(
+                crate::win32::strings::lpcstr_to_string(sz_script_file),
+                dw_flags,
+                f_remove_items,
+            )
+        }
     })
     .unwrap_or(1603)
 }
@@ -263,6 +316,10 @@ pub unsafe extern "system" fn MsiAdvertiseScriptA(
 /// * `dw_flags` - Advertise flags.
 /// * `_ph_reg_data` - Registry data context.
 /// * `f_remove_items` - Whether to remove items.
+///
+/// # Returns
+///
+/// Win32 status code (`0` = `ERROR_SUCCESS`, `87` = `ERROR_INVALID_PARAMETER`, `1603` = `ERROR_INSTALL_FAILURE`).
 ///
 /// # Errors
 ///
@@ -279,11 +336,14 @@ pub unsafe extern "system" fn MsiAdvertiseScriptW(
     f_remove_items: i32,
 ) -> u32 {
     catch_unwind(|| {
-        advertise_script_inner(
-            crate::win32::strings::lpcwstr_to_string(sz_script_file),
-            dw_flags,
-            f_remove_items,
-        )
+        // SAFETY: Caller upholds the FFI pointer and buffer validity contract; null cases are checked.
+        unsafe {
+            advertise_script_inner(
+                crate::win32::strings::lpcwstr_to_string(sz_script_file),
+                dw_flags,
+                f_remove_items,
+            )
+        }
     })
     .unwrap_or(1603)
 }
@@ -297,6 +357,10 @@ pub unsafe extern "system" fn MsiAdvertiseScriptW(
 /// * `h_reg_data` - Registry data context.
 /// * `f_shortcuts` - Process shortcuts.
 /// * `f_remove_items` - Remove items.
+///
+/// # Returns
+///
+/// Win32 status code (`0` = `ERROR_SUCCESS`, `87` = `ERROR_INVALID_PARAMETER`, `1603` = `ERROR_INSTALL_FAILURE`).
 ///
 /// # Errors
 ///
@@ -315,12 +379,15 @@ pub unsafe extern "system" fn MsiProcessAdvertiseScriptA(
     f_remove_items: i32,
 ) -> u32 {
     catch_unwind(|| {
-        process_advertise_script_inner(
-            crate::win32::strings::lpcstr_to_string(sz_script_file),
-            crate::win32::strings::lpcstr_to_string(sz_icon_folder).as_deref(),
-            f_shortcuts,
-            f_remove_items,
-        )
+        // SAFETY: Caller upholds the FFI pointer and buffer validity contract; null cases are checked.
+        unsafe {
+            process_advertise_script_inner(
+                crate::win32::strings::lpcstr_to_string(sz_script_file),
+                crate::win32::strings::lpcstr_to_string(sz_icon_folder).as_deref(),
+                f_shortcuts,
+                f_remove_items,
+            )
+        }
     })
     .unwrap_or(1603)
 }
@@ -334,6 +401,10 @@ pub unsafe extern "system" fn MsiProcessAdvertiseScriptA(
 /// * `h_reg_data` - Registry data context.
 /// * `f_shortcuts` - Process shortcuts.
 /// * `f_remove_items` - Remove items.
+///
+/// # Returns
+///
+/// Win32 status code (`0` = `ERROR_SUCCESS`, `87` = `ERROR_INVALID_PARAMETER`, `1603` = `ERROR_INSTALL_FAILURE`).
 ///
 /// # Errors
 ///
@@ -352,12 +423,15 @@ pub unsafe extern "system" fn MsiProcessAdvertiseScriptW(
     f_remove_items: i32,
 ) -> u32 {
     catch_unwind(|| {
-        process_advertise_script_inner(
-            crate::win32::strings::lpcwstr_to_string(sz_script_file),
-            crate::win32::strings::lpcwstr_to_string(sz_icon_folder).as_deref(),
-            f_shortcuts,
-            f_remove_items,
-        )
+        // SAFETY: Caller upholds the FFI pointer and buffer validity contract; null cases are checked.
+        unsafe {
+            process_advertise_script_inner(
+                crate::win32::strings::lpcwstr_to_string(sz_script_file),
+                crate::win32::strings::lpcwstr_to_string(sz_icon_folder).as_deref(),
+                f_shortcuts,
+                f_remove_items,
+            )
+        }
     })
     .unwrap_or(1603)
 }
@@ -370,42 +444,50 @@ mod tests {
     #[test]
     fn test_msi_advertise_product_w() {
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe { MsiAdvertiseProductW(ptr::null(), ptr::null(), ptr::null(), 0) },
             87
         );
         let dummy = [u16::from(b'A'), 0];
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe { MsiAdvertiseProductW(dummy.as_ptr(), ptr::null(), ptr::null(), 0) },
             0
         );
 
         let invalid_w = [0xD800_u16, 0];
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe { MsiAdvertiseProductW(invalid_w.as_ptr(), ptr::null(), ptr::null(), 0) },
             87
         );
 
         let empty_w = [0_u16];
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe { MsiAdvertiseProductW(empty_w.as_ptr(), ptr::null(), ptr::null(), 0) },
             87
         );
 
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe { MsiAdvertiseProductExW(ptr::null(), ptr::null(), ptr::null(), 0, 0, 0) },
             87
         );
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe { MsiAdvertiseProductExW(dummy.as_ptr(), ptr::null(), ptr::null(), 0, 0, 0) },
             0
         );
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe {
                 MsiAdvertiseProductExW(invalid_w.as_ptr(), ptr::null(), ptr::null(), 0, 0, 0)
             },
             87
         );
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe { MsiAdvertiseProductExW(empty_w.as_ptr(), ptr::null(), ptr::null(), 0, 0, 0) },
             87
         );
@@ -414,17 +496,20 @@ mod tests {
     #[test]
     fn test_msi_advertise_product_ex_w() {
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe { MsiAdvertiseProductExW(ptr::null(), ptr::null(), ptr::null(), 0, 0, 0) },
             87
         );
         let dummy = [u16::from(b'A'), 0];
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe { MsiAdvertiseProductExW(dummy.as_ptr(), ptr::null(), ptr::null(), 0, 0, 0) },
             0
         );
 
         let invalid_w = [0xD800_u16, 0];
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe {
                 MsiAdvertiseProductExW(invalid_w.as_ptr(), ptr::null(), ptr::null(), 0, 0, 0)
             },
@@ -433,6 +518,7 @@ mod tests {
 
         let empty_w = [0_u16];
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe { MsiAdvertiseProductExW(empty_w.as_ptr(), ptr::null(), ptr::null(), 0, 0, 0) },
             87
         );
@@ -441,17 +527,20 @@ mod tests {
     #[test]
     fn test_msi_advertise_product_ex_a() {
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe { MsiAdvertiseProductExA(ptr::null(), ptr::null(), ptr::null(), 0, 0, 0) },
             87
         );
         let dummy = std::ffi::CString::new("A").unwrap_or_default();
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe { MsiAdvertiseProductExA(dummy.as_ptr(), ptr::null(), ptr::null(), 0, 0, 0) },
             0
         );
 
         let invalid_a = [i32::from(0xFF_u8), 0];
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe {
                 MsiAdvertiseProductExA(invalid_a.as_ptr().cast(), ptr::null(), ptr::null(), 0, 0, 0)
             },
@@ -460,6 +549,7 @@ mod tests {
 
         let empty_a = [0_i32];
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe {
                 MsiAdvertiseProductExA(empty_a.as_ptr().cast(), ptr::null(), ptr::null(), 0, 0, 0)
             },
@@ -470,44 +560,52 @@ mod tests {
     #[test]
     fn test_msi_advertise_product_a() {
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe { MsiAdvertiseProductA(ptr::null(), ptr::null(), ptr::null(), 0) },
             87
         );
         let dummy = [i32::from(b'A'), 0];
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe { MsiAdvertiseProductA(dummy.as_ptr().cast(), ptr::null(), ptr::null(), 0) },
             0
         );
 
         let invalid_a = [i32::from(0xFF_u8), 0];
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe { MsiAdvertiseProductA(invalid_a.as_ptr().cast(), ptr::null(), ptr::null(), 0) },
             87
         );
 
         let empty_a = [0_i32];
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe { MsiAdvertiseProductA(empty_a.as_ptr().cast(), ptr::null(), ptr::null(), 0) },
             87
         );
 
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe { MsiAdvertiseProductExA(ptr::null(), ptr::null(), ptr::null(), 0, 0, 0) },
             87
         );
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe {
                 MsiAdvertiseProductExA(dummy.as_ptr().cast(), ptr::null(), ptr::null(), 0, 0, 0)
             },
             0
         );
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe {
                 MsiAdvertiseProductExA(invalid_a.as_ptr().cast(), ptr::null(), ptr::null(), 0, 0, 0)
             },
             87
         );
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe {
                 MsiAdvertiseProductExA(empty_a.as_ptr().cast(), ptr::null(), ptr::null(), 0, 0, 0)
             },
@@ -518,11 +616,13 @@ mod tests {
     #[test]
     fn test_msi_advertise_script_a() {
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe { MsiAdvertiseScriptA(ptr::null(), AdvertiseFlags(0), ptr::null_mut(), 0) },
             87
         );
         let dummy = [i32::from(b'A'), 110];
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe {
                 MsiAdvertiseScriptA(dummy.as_ptr().cast(), AdvertiseFlags(0), ptr::null_mut(), 0)
             },
@@ -533,13 +633,15 @@ mod tests {
         assert!(std::fs::write(&temp_path, b"AAS\0\x01\x04test").is_ok());
         let valid_a = std::ffi::CString::new(temp_path.to_str().unwrap_or("")).unwrap_or_default();
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe { MsiAdvertiseScriptA(valid_a.as_ptr(), AdvertiseFlags(0), ptr::null_mut(), 0) },
             0
         );
-        let _ = std::fs::remove_file(&temp_path);
+        drop(std::fs::remove_file(&temp_path));
 
         let invalid_a = [i32::from(0xFF_u8), 0];
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe {
                 MsiAdvertiseScriptA(
                     invalid_a.as_ptr().cast(),
@@ -553,6 +655,7 @@ mod tests {
 
         let empty_a = [0_i32];
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe {
                 MsiAdvertiseScriptA(
                     empty_a.as_ptr().cast(),
@@ -568,11 +671,13 @@ mod tests {
     #[test]
     fn test_msi_advertise_script_w() {
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe { MsiAdvertiseScriptW(ptr::null(), AdvertiseFlags(0), ptr::null_mut(), 0) },
             87
         );
         let dummy = [u16::from(b'A'), 110];
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe { MsiAdvertiseScriptW(dummy.as_ptr(), AdvertiseFlags(0), ptr::null_mut(), 0) },
             110
         );
@@ -582,13 +687,15 @@ mod tests {
         let mut valid_w: Vec<u16> = temp_path.to_str().unwrap_or("").encode_utf16().collect();
         valid_w.push(0);
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe { MsiAdvertiseScriptW(valid_w.as_ptr(), AdvertiseFlags(0), ptr::null_mut(), 0) },
             0
         );
-        let _ = std::fs::remove_file(&temp_path);
+        drop(std::fs::remove_file(&temp_path));
 
         let invalid_w = [0xD800_u16, 0];
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe {
                 MsiAdvertiseScriptW(invalid_w.as_ptr(), AdvertiseFlags(0), ptr::null_mut(), 0)
             },
@@ -597,6 +704,7 @@ mod tests {
 
         let empty_w = [0_u16];
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe { MsiAdvertiseScriptW(empty_w.as_ptr(), AdvertiseFlags(0), ptr::null_mut(), 0) },
             87
         );
@@ -605,6 +713,7 @@ mod tests {
     #[test]
     fn test_msi_process_advertise_script_a() {
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe {
                 MsiProcessAdvertiseScriptA(
                     ptr::null(),
@@ -618,6 +727,7 @@ mod tests {
         );
         let dummy = [i32::from(b'A'), 0];
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe {
                 MsiProcessAdvertiseScriptA(
                     dummy.as_ptr().cast(),
@@ -634,6 +744,7 @@ mod tests {
         assert!(std::fs::write(&temp_path, b"AAS\0\x01\x04test").is_ok());
         let valid_a = std::ffi::CString::new(temp_path.to_str().unwrap_or("")).unwrap_or_default();
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe {
                 MsiProcessAdvertiseScriptA(
                     valid_a.as_ptr(),
@@ -645,10 +756,11 @@ mod tests {
             },
             0
         );
-        let _ = std::fs::remove_file(&temp_path);
+        drop(std::fs::remove_file(&temp_path));
 
         let invalid_a = [i32::from(0xFF_u8), 0];
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe {
                 MsiProcessAdvertiseScriptA(
                     invalid_a.as_ptr().cast(),
@@ -663,6 +775,7 @@ mod tests {
 
         let empty_a = [0_i32];
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe {
                 MsiProcessAdvertiseScriptA(
                     empty_a.as_ptr().cast(),
@@ -679,6 +792,7 @@ mod tests {
     #[test]
     fn test_msi_process_advertise_script_w() {
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe {
                 MsiProcessAdvertiseScriptW(
                     ptr::null(),
@@ -692,6 +806,7 @@ mod tests {
         );
         let dummy = [u16::from(b'A'), 0];
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe {
                 MsiProcessAdvertiseScriptW(
                     dummy.as_ptr(),
@@ -709,6 +824,7 @@ mod tests {
         let mut valid_w: Vec<u16> = temp_path.to_str().unwrap_or("").encode_utf16().collect();
         valid_w.push(0);
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe {
                 MsiProcessAdvertiseScriptW(
                     valid_w.as_ptr(),
@@ -720,10 +836,11 @@ mod tests {
             },
             0
         );
-        let _ = std::fs::remove_file(&temp_path);
+        drop(std::fs::remove_file(&temp_path));
 
         let invalid_w = [0xD800_u16, 0];
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe {
                 MsiProcessAdvertiseScriptW(
                     invalid_w.as_ptr(),
@@ -738,6 +855,7 @@ mod tests {
 
         let empty_w = [0_u16];
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe {
                 MsiProcessAdvertiseScriptW(
                     empty_w.as_ptr(),
@@ -757,38 +875,45 @@ mod tests {
         let dummy_w: Vec<u16> = vec![100, 0];
 
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe { MsiAdvertiseProductA(dummy_a.as_ptr(), ptr::null(), ptr::null(), 9999) },
             0
         );
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe { MsiAdvertiseProductW(dummy_w.as_ptr(), ptr::null(), ptr::null(), 9999) },
             0
         );
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe {
                 MsiAdvertiseProductExA(dummy_a.as_ptr(), ptr::null(), ptr::null(), 9999, 0, 0)
             },
             0
         );
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe {
                 MsiAdvertiseProductExW(dummy_w.as_ptr(), ptr::null(), ptr::null(), 9999, 0, 0)
             },
             0
         );
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe {
                 MsiAdvertiseScriptA(dummy_a.as_ptr(), AdvertiseFlags(0), ptr::null_mut(), -99)
             },
             110
         );
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe {
                 MsiAdvertiseScriptW(dummy_w.as_ptr(), AdvertiseFlags(0), ptr::null_mut(), -99)
             },
             110
         );
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe {
                 MsiProcessAdvertiseScriptA(
                     dummy_a.as_ptr(),
@@ -801,6 +926,7 @@ mod tests {
             110
         );
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe {
                 MsiProcessAdvertiseScriptW(
                     dummy_w.as_ptr(),

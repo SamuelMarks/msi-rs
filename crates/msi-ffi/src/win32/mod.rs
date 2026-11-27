@@ -14,7 +14,8 @@ pub use record::MsiRecordDataSize;
 pub mod record_stream;
 pub mod registry;
 /// Shared thread-safe registry backend for Win32 MSI registry queries.
-pub(crate) mod registry_backend;
+pub mod registry_backend;
+pub use registry_backend::with_registry;
 pub mod state;
 pub mod strings;
 pub mod summary;
@@ -25,7 +26,7 @@ pub mod view;
 
 use std::panic;
 
-use crate::handles::{close_all_handles, close_handle, MsiHandle, MSI_NULL_HANDLE};
+use crate::handles::{close_all_handles, close_handle, RawMsiHandle, MSI_NULL_HANDLE};
 
 /// A Win32 `DWORD`.
 pub type Dword = u32;
@@ -73,6 +74,8 @@ pub const ERROR_INSTALL_FAILURE: Uint = 1603;
 pub const ERROR_FUNCTION_FAILED: Uint = 1627;
 /// `ERROR_UNKNOWN_PRODUCT`
 pub const ERROR_UNKNOWN_PRODUCT: Uint = 1605;
+/// `ERROR_UNKNOWN_FEATURE`
+pub const ERROR_UNKNOWN_FEATURE: Uint = 1606;
 /// `ERROR_UNKNOWN_PATCH`
 pub const ERROR_UNKNOWN_PATCH: Uint = 1647;
 
@@ -88,7 +91,7 @@ pub const ERROR_UNKNOWN_PATCH: Uint = 1647;
 #[cfg_attr(not(test), no_mangle)]
 #[inline(never)]
 #[must_use]
-pub extern "system" fn MsiCloseHandle(handle: MsiHandle) -> Uint {
+pub extern "system" fn MsiCloseHandle(handle: RawMsiHandle) -> Uint {
     let result = panic::catch_unwind(|| {
         if handle == MSI_NULL_HANDLE {
             return ERROR_SUCCESS; // Closing a null handle is a no-op that succeeds in Win32
@@ -113,7 +116,7 @@ pub extern "system" fn MsiCloseHandle(handle: MsiHandle) -> Uint {
 #[must_use]
 pub extern "system" fn MsiCloseAllHandles() -> Uint {
     let result = panic::catch_unwind(|| {
-        close_all_handles();
+        let _closed_count = close_all_handles();
         ERROR_SUCCESS
     });
 
@@ -132,6 +135,12 @@ pub const ERROR_OPEN_FAILED: Uint = 110;
 /// Not supported.
 pub const ERROR_NOT_SUPPORTED: Uint = 50;
 
+/// The specified path is invalid.
+pub const ERROR_BAD_PATHNAME: Uint = 161;
+
+/// The Windows Installer Service could not be accessed.
+pub const ERROR_INSTALL_SERVICE_FAILURE: Uint = 1601;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -142,7 +151,10 @@ mod tests {
     #[test]
     fn test_msi_close_handle() {
         assert_eq!(MsiCloseHandle(MSI_NULL_HANDLE), ERROR_SUCCESS);
-        assert_eq!(MsiCloseHandle(9999), ERROR_INVALID_HANDLE);
+        assert_eq!(
+            MsiCloseHandle(RawMsiHandle::from_raw(9999)),
+            ERROR_INVALID_HANDLE
+        );
 
         let rec = Record::new();
         let obj = MsiObject::Record(MsiRecordHandle { inner: rec });

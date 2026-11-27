@@ -21,19 +21,20 @@ pub fn csum_compute(bytes: &[u8], seed: u32) -> u32 {
     let remainder = chunks.remainder();
 
     for chunk in chunks {
-        let word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let word = crate::error::read_u32_le(chunk, 0);
         csum ^= word;
     }
 
     let mut tail = 0u32;
     if remainder.len() == 3 {
-        tail = (u32::from(remainder[0]) << 16)
-            | (u32::from(remainder[1]) << 8)
-            | u32::from(remainder[2]);
+        tail = (u32::from(remainder.first().copied().unwrap_or_default()) << 16)
+            | (u32::from(remainder.get(1).copied().unwrap_or_default()) << 8)
+            | u32::from(remainder.get(2).copied().unwrap_or_default());
     } else if remainder.len() == 2 {
-        tail = (u32::from(remainder[0]) << 8) | u32::from(remainder[1]);
+        tail = (u32::from(remainder.first().copied().unwrap_or_default()) << 8)
+            | u32::from(remainder.get(1).copied().unwrap_or_default());
     } else if remainder.len() == 1 {
-        tail = u32::from(remainder[0]);
+        tail = u32::from(remainder.first().copied().unwrap_or_default());
     }
 
     csum ^ tail
@@ -52,21 +53,20 @@ pub fn csum_compute(bytes: &[u8], seed: u32) -> u32 {
 ///
 /// The 32-bit IEEE 802.3 CRC32 checksum.
 #[must_use]
-pub const fn compute_crc32(bytes: &[u8]) -> u32 {
+pub const fn compute_crc32(mut bytes: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFF_u32;
-    let mut idx = 0;
-    while idx < bytes.len() {
-        crc ^= bytes[idx] as u32;
-        let mut bit = 0;
+    while let [byte, rest @ ..] = bytes {
+        crc ^= *byte as u32;
+        let mut bit = 0_u8;
         while bit < 8 {
             if (crc & 1) != 0 {
                 crc = (crc >> 1) ^ 0xEDB8_8320;
             } else {
                 crc >>= 1;
             }
-            bit += 1;
+            bit = bit.saturating_add(1);
         }
-        idx += 1;
+        bytes = rest;
     }
     !crc
 }

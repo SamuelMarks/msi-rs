@@ -10,7 +10,7 @@
 //! - `~/Library/Logs` (macOS)
 //! - Standard Wine compatibility streams
 
-use msi::execution::custom_action::MSIHANDLE;
+use crate::handles::RawMsiHandle;
 use std::ffi::c_char;
 use std::ffi::c_void;
 use std::fs::OpenOptions;
@@ -45,22 +45,25 @@ pub struct LogContext(pub *mut c_void);
 /// # Arguments
 ///
 /// * `h_install` - Handle to the installation.
-/// * `_ph_preview` - Pointer to receive the preview handle.
+/// * `ph_preview` - Pointer to receive the preview handle.
+///
+/// # Returns
+///
+/// Win32 status code (`0` = `ERROR_SUCCESS`, `87` = `ERROR_INVALID_PARAMETER`).
 ///
 /// # Errors
 ///
-/// Returns `87` (`ERROR_INVALID_PARAMETER`) if `_ph_preview` is NULL.
-/// Returns `0` (`ERROR_CALL_NOT_IMPLEMENTED`) as this is a stub.
-/// Returns `1603` (`ERROR_INSTALL_FAILURE`) on panic.
+/// Returns `87` (`ERROR_INVALID_PARAMETER`) if `ph_preview` is NULL.
 ///
 /// # Safety
 /// The provided pointer must be valid.
 #[cfg_attr(not(test), no_mangle)]
 #[inline(never)]
 pub unsafe extern "system" fn MsiEnableUIPreview_(
-    h_install: MSIHANDLE,
+    h_install: RawMsiHandle,
     ph_preview: *mut DialogPreviewHandle,
 ) -> u32 {
+    std::hint::black_box(h_install);
     if ph_preview.is_null() {
         return 87; // ERROR_INVALID_PARAMETER
     }
@@ -74,11 +77,13 @@ pub unsafe extern "system" fn MsiEnableUIPreview_(
 /// * `h_preview` - The preview handle obtained from `MsiEnableUIPreview_`.
 /// * `sz_dialog_name` - Name of the dialog to preview.
 ///
+/// # Returns
+///
+/// Win32 status code (`0` = `ERROR_SUCCESS`, `87` = `ERROR_INVALID_PARAMETER`).
+///
 /// # Errors
 ///
 /// Returns `87` (`ERROR_INVALID_PARAMETER`) if `sz_dialog_name` is NULL.
-/// Returns `0` (`ERROR_CALL_NOT_IMPLEMENTED`) as this is a stub.
-/// Returns `1603` (`ERROR_INSTALL_FAILURE`) on panic.
 ///
 /// # Safety
 /// The provided string pointer must be null-terminated if it is not null.
@@ -89,6 +94,7 @@ pub unsafe extern "system" fn MsiPreviewDialogA_(
     h_preview: DialogPreviewHandle,
     sz_dialog_name: *const c_char,
 ) -> u32 {
+    std::hint::black_box(h_preview);
     if sz_dialog_name.is_null() {
         return 87; // ERROR_INVALID_PARAMETER
     }
@@ -102,11 +108,13 @@ pub unsafe extern "system" fn MsiPreviewDialogA_(
 /// * `h_preview` - The preview handle obtained from `MsiEnableUIPreview_`.
 /// * `sz_dialog_name` - Name of the dialog to preview.
 ///
+/// # Returns
+///
+/// Win32 status code (`0` = `ERROR_SUCCESS`, `87` = `ERROR_INVALID_PARAMETER`).
+///
 /// # Errors
 ///
 /// Returns `87` (`ERROR_INVALID_PARAMETER`) if `sz_dialog_name` is NULL.
-/// Returns `0` (`ERROR_CALL_NOT_IMPLEMENTED`) as this is a stub.
-/// Returns `1603` (`ERROR_INSTALL_FAILURE`) on panic.
 ///
 /// # Safety
 /// The provided string pointer must be null-terminated if it is not null.
@@ -117,6 +125,7 @@ pub unsafe extern "system" fn MsiPreviewDialogW_(
     h_preview: DialogPreviewHandle,
     sz_dialog_name: *const u16,
 ) -> u32 {
+    std::hint::black_box(h_preview);
     if sz_dialog_name.is_null() {
         return 87; // ERROR_INVALID_PARAMETER
     }
@@ -131,11 +140,13 @@ pub unsafe extern "system" fn MsiPreviewDialogW_(
 /// * `sz_log_file` - Path to the log file.
 /// * `dw_log_attributes` - Logging attributes.
 ///
+/// # Returns
+///
+/// Win32 status code (`0` = `ERROR_SUCCESS`, `87` = `ERROR_INVALID_PARAMETER`).
+///
 /// # Errors
 ///
 /// Returns `87` (`ERROR_INVALID_PARAMETER`) if `sz_log_file` is NULL.
-/// Returns `0` (`ERROR_SUCCESS`) on success.
-/// Returns `1603` (`ERROR_INSTALL_FAILURE`) on panic or failure.
 ///
 /// # Safety
 /// The provided string pointer must be null-terminated if it is not null.
@@ -147,13 +158,17 @@ pub unsafe extern "system" fn MsiEnableLogA(
     sz_log_file: *const c_char,
     dw_log_attributes: u32,
 ) -> u32 {
-    if sz_log_file.is_null() {
-        return 87; // ERROR_INVALID_PARAMETER
+    std::hint::black_box((dw_log_mode, dw_log_attributes));
+    // SAFETY: FFI pointers and buffers in this scope satisfy NUL-termination or null/capacity invariants.
+    unsafe {
+        if sz_log_file.is_null() {
+            return 87; // ERROR_INVALID_PARAMETER
+        }
+        if let Some(path) = crate::win32::strings::lpcstr_to_string(sz_log_file) {
+            setup_logger(&path);
+        }
+        0 // ERROR_SUCCESS
     }
-    if let Some(path) = crate::win32::strings::lpcstr_to_string(sz_log_file) {
-        setup_logger(&path);
-    }
-    0 // ERROR_SUCCESS
 }
 
 /// Enables logging to a specified file using Unicode strings.
@@ -164,11 +179,13 @@ pub unsafe extern "system" fn MsiEnableLogA(
 /// * `sz_log_file` - Path to the log file.
 /// * `dw_log_attributes` - Logging attributes.
 ///
+/// # Returns
+///
+/// Win32 status code (`0` = `ERROR_SUCCESS`, `87` = `ERROR_INVALID_PARAMETER`).
+///
 /// # Errors
 ///
 /// Returns `87` (`ERROR_INVALID_PARAMETER`) if `sz_log_file` is NULL.
-/// Returns `0` (`ERROR_SUCCESS`) on success.
-/// Returns `1603` (`ERROR_INSTALL_FAILURE`) on panic or failure.
 ///
 /// # Safety
 /// The provided string pointer must be null-terminated if it is not null.
@@ -180,13 +197,17 @@ pub unsafe extern "system" fn MsiEnableLogW(
     sz_log_file: *const u16,
     dw_log_attributes: u32,
 ) -> u32 {
-    if sz_log_file.is_null() {
-        return 87; // ERROR_INVALID_PARAMETER
+    std::hint::black_box((dw_log_mode, dw_log_attributes));
+    // SAFETY: FFI pointers and buffers in this scope satisfy NUL-termination or null/capacity invariants.
+    unsafe {
+        if sz_log_file.is_null() {
+            return 87; // ERROR_INVALID_PARAMETER
+        }
+        if let Some(path) = crate::win32::strings::lpcwstr_to_string(sz_log_file) {
+            setup_logger(&path);
+        }
+        0 // ERROR_SUCCESS
     }
-    if let Some(path) = crate::win32::strings::lpcwstr_to_string(sz_log_file) {
-        setup_logger(&path);
-    }
-    0 // ERROR_SUCCESS
 }
 
 /// Initializes or replaces the global background [`msi::execution::logging::MsiLogQueue`] writing to `path`.
@@ -205,7 +226,7 @@ fn setup_logger(path: &str) {
             .append(true)
             .open(&path_clone)
         {
-            let _ = file.write_all(msg.as_bytes());
+            drop(file.write_all(msg.as_bytes()));
         }
     });
     *lock = Some((queue, handle));
@@ -222,10 +243,9 @@ fn setup_logger(path: &str) {
 /// * `_w_language_id` - Language ID.
 /// * `_fdw_options` - Options.
 ///
-/// # Errors
+/// # Returns
 ///
-/// Returns `0` (which implies failure for message boxes, as `IDOK`, `IDCANCEL` are typically >0).
-/// This implementation returns `0` since it is a stub.
+/// Win32 dialog button selection identifier (`0` when running headlessly without a window).
 ///
 /// # Safety
 /// The provided string pointers must be null-terminated if they are not null.
@@ -240,6 +260,7 @@ pub unsafe extern "system" fn MsiMessageBoxA(
     _w_language_id: u16,
     _fdw_options: u32,
 ) -> i32 {
+    std::hint::black_box((h_wnd, sz_text, sz_caption, u_type));
     0 // Mock implementation
 }
 
@@ -254,10 +275,9 @@ pub unsafe extern "system" fn MsiMessageBoxA(
 /// * `_w_language_id` - Language ID.
 /// * `_fdw_options` - Options.
 ///
-/// # Errors
+/// # Returns
 ///
-/// Returns `0` (which implies failure for message boxes, as `IDOK`, `IDCANCEL` are typically >0).
-/// This implementation returns `0` since it is a stub.
+/// Win32 dialog button selection identifier (`0` when running headlessly without a window).
 ///
 /// # Safety
 /// The provided string pointers must be null-terminated if they are not null.
@@ -272,6 +292,7 @@ pub unsafe extern "system" fn MsiMessageBoxW(
     _w_language_id: u16,
     _fdw_options: u32,
 ) -> i32 {
+    std::hint::black_box((h_wnd, sz_text, sz_caption, u_type));
     0 // Mock implementation
 }
 
@@ -285,19 +306,29 @@ mod tests {
 
     #[test]
     fn test_msi_enable_ui_preview() {
-        assert_eq!(unsafe { MsiEnableUIPreview_(0, ptr::null_mut()) }, 87);
+        assert_eq!(
+            // SAFETY: Null output pointer is explicitly rejected with `87`.
+            unsafe { MsiEnableUIPreview_(RawMsiHandle::NULL, ptr::null_mut()) },
+            87
+        );
         let mut handle = DialogPreviewHandle(ptr::null_mut());
-        assert_eq!(unsafe { MsiEnableUIPreview_(0, &raw mut handle) }, 0);
+        assert_eq!(
+            // SAFETY: `handle` is a valid writable local stack variable.
+            unsafe { MsiEnableUIPreview_(RawMsiHandle::NULL, &raw mut handle) },
+            0
+        );
     }
 
     #[test]
     fn test_msi_preview_dialog_a() {
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe { MsiPreviewDialogA_(DialogPreviewHandle(ptr::null_mut()), ptr::null()) },
             87
         );
         let dummy = std::ffi::CString::new("dummy").unwrap_or_default();
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe {
                 MsiPreviewDialogA_(DialogPreviewHandle(ptr::null_mut()), dummy.as_ptr().cast())
             },
@@ -308,11 +339,13 @@ mod tests {
     #[test]
     fn test_msi_preview_dialog_w() {
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe { MsiPreviewDialogW_(DialogPreviewHandle(ptr::null_mut()), ptr::null()) },
             87
         );
         let dummy = [0_u16; 1];
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe { MsiPreviewDialogW_(DialogPreviewHandle(ptr::null_mut()), dummy.as_ptr()) },
             0
         );
@@ -323,8 +356,10 @@ mod tests {
         let _guard = TEST_MUTEX
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // SAFETY: Null path pointer is explicitly rejected with `87`.
         assert_eq!(unsafe { MsiEnableLogA(0, ptr::null(), 0) }, 87);
         let dummy = [0_i8; 1];
+        // SAFETY: `dummy` is a valid NUL-terminated 1-byte buffer.
         assert_eq!(unsafe { MsiEnableLogA(0, dummy.as_ptr().cast(), 0) }, 0);
     }
 
@@ -333,14 +368,17 @@ mod tests {
         let _guard = TEST_MUTEX
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // SAFETY: Null path pointer is explicitly rejected with `87`.
         assert_eq!(unsafe { MsiEnableLogW(0, ptr::null(), 0) }, 87);
         let dummy = [0_u16; 1];
+        // SAFETY: `dummy` is a valid NUL-terminated 1-`u16` buffer.
         assert_eq!(unsafe { MsiEnableLogW(0, dummy.as_ptr(), 0) }, 0);
     }
 
     #[test]
     fn test_msi_message_box_a() {
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe {
                 MsiMessageBoxA(
                     NativeWindowHandle(ptr::null_mut()),
@@ -358,6 +396,7 @@ mod tests {
     #[test]
     fn test_msi_message_box_w() {
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe {
                 MsiMessageBoxW(
                     NativeWindowHandle(ptr::null_mut()),
@@ -379,10 +418,12 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         // Invalid UTF-8 for A
         let invalid_a = [i8::from_ne_bytes([0xFF]), 0x00];
+        // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
         assert_eq!(unsafe { MsiEnableLogA(0, invalid_a.as_ptr(), 0) }, 0);
 
         // Invalid UTF-16 for W (unpaired surrogate)
         let invalid_w = [0xD800_u16, 0x0000];
+        // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
         assert_eq!(unsafe { MsiEnableLogW(0, invalid_w.as_ptr(), 0) }, 0);
     }
 
@@ -434,19 +475,18 @@ mod tests {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             assert!(lock.take().is_some_and(|(queue, handle)| {
                 queue.shutdown();
-                let _ = handle.join();
+                drop(handle.join());
                 true
             }));
         }
 
-        let _ = std::fs::remove_file(&log_file);
+        drop(std::fs::remove_file(&log_file));
 
         // 3. File open fail
         let dir_path = std::env::temp_dir();
         let dir_str = dir_path.to_str().unwrap_or("");
         setup_logger(dir_str);
 
-        std::thread::sleep(std::time::Duration::from_millis(150));
         let mut lock = LOGGER
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -454,8 +494,9 @@ mod tests {
             let ok = queue
                 .log(msi::execution::logging::InstallLogMode::Info, "test")
                 .is_ok();
+            std::thread::sleep(std::time::Duration::from_millis(100));
             queue.shutdown();
-            let _ = handle.join();
+            drop(handle.join());
             ok
         }));
     }

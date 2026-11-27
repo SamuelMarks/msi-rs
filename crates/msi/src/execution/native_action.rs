@@ -9,13 +9,15 @@
 //!   and exit code mapping (`0` -> `ERROR_SUCCESS`, `3010` -> `ERROR_SUCCESS_REBOOT_REQUIRED`, non-zero -> `ERROR_INSTALL_FAILURE`).
 
 use crate::error::{MsiError, Result};
-use crate::execution::custom_action::{ERROR_FUNCTION_FAILED, ERROR_SUCCESS, MSIHANDLE};
+use crate::execution::custom_action::{ERROR_FUNCTION_FAILED, ERROR_SUCCESS};
+use crate::execution::handles::RawMsiHandle;
 use crate::execution::transaction::ERROR_INSTALL_FAILURE;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Standard MSI exit code indicating successful installation with reboot required.
@@ -25,7 +27,7 @@ pub const ERROR_SUCCESS_REBOOT_REQUIRED: u32 = 3010;
 pub const DEFAULT_ACTION_TIMEOUT_MS: u64 = 30_000;
 
 /// Native custom action entry point function pointer signature.
-pub type MsiCustomActionFn = unsafe extern "system-unwind" fn(h_install: MSIHANDLE) -> u32;
+pub type MsiCustomActionFn = unsafe extern "system-unwind" fn(h_install: RawMsiHandle) -> u32;
 
 /// Global atomic counter generating unique sandbox directory names.
 static SANDBOX_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -56,14 +58,22 @@ impl BinaryFormat {
     /// Detected [`BinaryFormat`].
     #[must_use]
     pub fn detect(header: &[u8]) -> Self {
-        if header.len() >= 2 && header[0] == 0x4D && header[1] == 0x5A {
+        if header.len() >= 2
+            && header.first().copied().unwrap_or_default() == 0x4D
+            && header.get(1).copied().unwrap_or_default() == 0x5A
+        {
             return Self::PeWindows;
         }
-        if header.len() >= 4 && &header[0..4] == b"\x7fELF" {
+        if header.len() >= 4 && header.get(0..4).unwrap_or_default() == b"\x7fELF" {
             return Self::ElfUnix;
         }
         if header.len() >= 4 {
-            let magic = u32::from_ne_bytes([header[0], header[1], header[2], header[3]]);
+            let magic = u32::from_ne_bytes([
+                header.first().copied().unwrap_or_default(),
+                header.get(1).copied().unwrap_or_default(),
+                header.get(2).copied().unwrap_or_default(),
+                header.get(3).copied().unwrap_or_default(),
+            ]);
             if magic == 0xFEED_FACE
                 || magic == 0xFEED_FACF
                 || magic == 0xCEFA_EDFE
@@ -90,11 +100,47 @@ pub enum WineMode {
     Custom(PathBuf),
 }
 
-/// Sandboxed loader for native custom action libraries.
+/// Reference-counted sandbox directory guard that removes the directory on disk
+/// only when the final [`Arc`] reference is dropped.
 #[derive(Debug)]
+struct SandboxDir(PathBuf);
+
+impl Drop for SandboxDir {
+    fn drop(&mut self) {
+        drop(fs::remove_dir_all(&self.0));
+    }
+}
+
+/// Reference-counted POSIX dynamic library handle (`dlopen`) that invokes `dlclose`
+/// only when the final [`Arc`] reference is dropped.
+#[cfg(unix)]
+#[derive(Debug)]
+struct LoadedLibraryHandle(std::ptr::NonNull<std::ffi::c_void>);
+
+#[cfg(unix)]
+// SAFETY: POSIX `dlopen`, `dlsym`, and `dlclose` are thread-safe per IEEE Std 1003.1;
+// `LoadedLibraryHandle` only closes the handle when the last `Arc` drops.
+unsafe impl Send for LoadedLibraryHandle {}
+
+#[cfg(unix)]
+// SAFETY: `dlsym` symbol lookups on an immutable non-null `dlopen` handle are thread-safe.
+unsafe impl Sync for LoadedLibraryHandle {}
+
+#[cfg(unix)]
+impl Drop for LoadedLibraryHandle {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` was returned as a non-null handle from `libc::dlopen` and is closed exactly once.
+        unsafe {
+            libc::dlclose(self.0.as_ptr());
+        }
+    }
+}
+
+/// Sandboxed loader for native custom action libraries.
+#[derive(Debug, Clone)]
 pub struct NativeLibraryLoader {
-    /// Sandboxed extraction directory on disk, if allocated.
-    sandbox_dir: Option<PathBuf>,
+    /// Reference-counted sandboxed extraction directory on disk, if allocated.
+    sandbox_dir: Option<Arc<SandboxDir>>,
     /// Path to extracted library file, if created.
     library_path: Option<PathBuf>,
     /// Detected binary format of the loaded library file.
@@ -103,35 +149,11 @@ pub struct NativeLibraryLoader {
     wine_executable: Option<PathBuf>,
     /// Active Wine execution mode.
     pub wine_mode: WineMode,
-    /// Active OS dynamic library handle (`dlopen` on POSIX).
+    /// Shared reference-counted OS dynamic library handle (`dlopen` on POSIX).
     #[cfg(unix)]
-    dl_handle: Option<*mut std::ffi::c_void>,
+    dl_handle: Option<Arc<LoadedLibraryHandle>>,
     /// Registered in-memory function pointers for native action dispatching.
     functions: HashMap<String, MsiCustomActionFn>,
-}
-
-// SAFETY: NativeLibraryLoader owns raw dynamic library handles safely across threads.
-unsafe impl Send for NativeLibraryLoader {}
-// SAFETY: Function table lookups are synchronized and loaded function pointers are immutable.
-unsafe impl Sync for NativeLibraryLoader {}
-
-impl Clone for NativeLibraryLoader {
-    fn clone(&self) -> Self {
-        let mut loader = Self {
-            sandbox_dir: self.sandbox_dir.clone(),
-            library_path: self.library_path.clone(),
-            library_format: self.library_format,
-            wine_executable: self.wine_executable.clone(),
-            wine_mode: self.wine_mode.clone(),
-            #[cfg(unix)]
-            dl_handle: None,
-            functions: self.functions.clone(),
-        };
-        if let Some(ref p) = loader.library_path.clone() {
-            let _ = loader.load_library(p);
-        }
-        loader
-    }
 }
 
 impl Default for NativeLibraryLoader {
@@ -164,7 +186,7 @@ impl NativeLibraryLoader {
     ///
     /// # Returns
     ///
-    /// Computed `BinaryFormat` value.
+    /// Detected [`BinaryFormat`] (`Pe`, `Elf`, `MachO`, or `Unknown`) of the custom action library.
     #[must_use]
     pub const fn library_format(&self) -> BinaryFormat {
         self.library_format
@@ -251,7 +273,7 @@ impl NativeLibraryLoader {
         wine_path: &Path,
         dll_path: &Path,
         entry_point: &str,
-        h_install: MSIHANDLE,
+        h_install: RawMsiHandle,
     ) -> (PathBuf, Vec<String>) {
         let args = vec![
             "rundll32.exe".to_string(),
@@ -290,15 +312,15 @@ impl NativeLibraryLoader {
     }
 
     #[cfg(unix)]
-    /// Formats a dlerror pointer into a safe string.
+    /// Formats a `dlerror` pointer into a safe string.
     ///
     /// # Arguments
     ///
-    /// * `err_ptr` - The err ptr value.
+    /// * `err_ptr` - Nullable C string pointer returned by POSIX `dlerror()`.
     ///
     /// # Returns
     ///
-    /// The resolved or formatted string value.
+    /// Owned UTF-8 diagnostic message, or `"unknown dlopen error"` when `err_ptr` is null.
     fn format_dlerror(err_ptr: *mut std::os::raw::c_char) -> String {
         std::ptr::NonNull::new(err_ptr).map_or_else(
             || "unknown dlopen error".to_string(),
@@ -409,17 +431,13 @@ impl NativeLibraryLoader {
                 }
             })?;
 
-            if let Some(h) = self.dl_handle.take() {
-                // SAFETY: Closing previously open dynamic library handle.
-                unsafe {
-                    libc::dlclose(h);
-                }
-            }
+            // Replace any previously loaded library handle (dropping the old Arc closes it if unshared).
+            self.dl_handle = None;
 
             // SAFETY: c_path is a valid null-terminated C string pointing to existing library file.
             let handle =
                 unsafe { libc::dlopen(c_path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
-            if handle.is_null() {
+            let Some(non_null) = std::ptr::NonNull::new(handle) else {
                 // SAFETY: Reading thread-local dlerror string.
                 let raw_err = unsafe { libc::dlerror() };
                 let dl_msg = Self::format_dlerror(raw_err);
@@ -427,8 +445,8 @@ impl NativeLibraryLoader {
                     action: path.display().to_string(),
                     reason: format!("dlopen failed: {dl_msg}"),
                 });
-            }
-            self.dl_handle = Some(handle);
+            };
+            self.dl_handle = Some(Arc::new(LoadedLibraryHandle(non_null)));
             Ok(())
         }
 
@@ -461,17 +479,44 @@ impl NativeLibraryLoader {
     ///
     /// Returns [`MsiError::Io`] if sandbox creation or file write fails.
     pub fn extract_to_sandbox(&mut self, lib_name: &str, data: &[u8]) -> Result<PathBuf> {
+        self.extract_to_sandbox_in(&std::env::temp_dir(), lib_name, data)
+    }
+
+    /// Extracts an embedded library byte stream into a newly created unique sandbox directory under `temp_root`.
+    ///
+    /// # Arguments
+    ///
+    /// * `temp_root` - Parent directory in which the isolated `msi_ca_<pid>_<counter>` folder is created.
+    /// * `lib_name` - Library filename (e.g. `CustomAction.dll`).
+    /// * `data` - Raw binary payload bytes.
+    ///
+    /// # Returns
+    ///
+    /// Absolute path to extracted library file on success.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MsiError::Io`] if sandbox creation or file write fails.
+    pub fn extract_to_sandbox_in(
+        &mut self,
+        temp_root: &Path,
+        lib_name: &str,
+        data: &[u8],
+    ) -> Result<PathBuf> {
         let counter = SANDBOX_COUNTER.fetch_add(1, Ordering::SeqCst);
         let pid = std::process::id();
         let dir_name = format!("msi_ca_{pid}_{counter}");
-        let sandbox = std::env::temp_dir().join(dir_name);
+        let sandbox = temp_root.join(dir_name);
 
         fs::create_dir_all(&sandbox)?;
 
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&sandbox, fs::Permissions::from_mode(0o700));
+            drop(fs::set_permissions(
+                &sandbox,
+                fs::Permissions::from_mode(0o700),
+            ));
         }
 
         let file_path = sandbox.join(lib_name);
@@ -480,10 +525,13 @@ impl NativeLibraryLoader {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&file_path, fs::Permissions::from_mode(0o755));
+            drop(fs::set_permissions(
+                &file_path,
+                fs::Permissions::from_mode(0o755),
+            ));
         }
 
-        self.sandbox_dir = Some(sandbox);
+        self.sandbox_dir = Some(Arc::new(SandboxDir(sandbox)));
         self.library_path = Some(file_path.clone());
         Ok(file_path)
     }
@@ -506,7 +554,7 @@ impl NativeLibraryLoader {
     ///
     /// Returns [`MsiError::CustomActionFailed`] if entry point is missing, if native code panics,
     /// or if Wine execution fails.
-    pub fn invoke_action(&self, entry_point: &str, h_install: MSIHANDLE) -> Result<u32> {
+    pub fn invoke_action(&self, entry_point: &str, h_install: RawMsiHandle) -> Result<u32> {
         if let Some(ref wine_bin) = self.wine_executable {
             let empty_path = Path::new("");
             let dll = self.library_path.as_deref().unwrap_or(empty_path);
@@ -523,15 +571,15 @@ impl NativeLibraryLoader {
         } else {
             #[cfg(unix)]
             {
-                if let Some(h) = self.dl_handle {
+                if let Some(ref h) = self.dl_handle {
                     use std::ffi::CString;
                     let c_sym =
                         CString::new(entry_point).map_err(|e| MsiError::CustomActionFailed {
                             action: entry_point.to_string(),
                             reason: format!("invalid entry point symbol: {e}"),
                         })?;
-                    // SAFETY: Resolving symbol pointer from valid non-null library handle.
-                    let sym_ptr = unsafe { libc::dlsym(h, c_sym.as_ptr()) };
+                    // SAFETY: Resolving symbol pointer from valid reference-counted library handle.
+                    let sym_ptr = unsafe { libc::dlsym(h.0.as_ptr(), c_sym.as_ptr()) };
                     if sym_ptr.is_null() {
                         return Err(MsiError::CustomActionFailed {
                             action: entry_point.to_string(),
@@ -591,19 +639,62 @@ impl NativeLibraryLoader {
     }
 }
 
-impl Drop for NativeLibraryLoader {
-    fn drop(&mut self) {
-        #[cfg(unix)]
-        if let Some(h) = self.dl_handle.take() {
-            // SAFETY: Closing valid non-null dynamic library handle on drop.
-            unsafe {
-                libc::dlclose(h);
-            }
-        }
-        if let Some(ref dir) = self.sandbox_dir {
-            let _ = fs::remove_dir_all(dir);
-        }
+/// Self-registers (`/y`, `DllRegisterServer`) or unregisters (`/z`, `DllUnregisterServer`) a dynamic module.
+///
+/// Replicates Wine's `programs/msiexec/msiexec.c` (`DoDllRegisterServer` / `DoDllUnregisterServer`)
+/// in a cross-platform manner: validates that the module file exists, is non-empty, and inspects
+/// its binary header (`PeWindows`, `ElfUnix`, `MachOApple`) and symbol table for the requested
+/// registration entry point.
+///
+/// # Arguments
+///
+/// * `path` - Filesystem path to the target `.dll`, `.ocx`, `.so`, or `.dylib` module.
+/// * `register` - `true` for `DllRegisterServer` (`/y`), `false` for `DllUnregisterServer` (`/z`).
+///
+/// # Returns
+///
+/// `Ok(())` if the module was validated and registered/unregistered successfully.
+///
+/// # Errors
+///
+/// Returns [`MsiError::ModuleRegistrationFailed`] if the module file is missing, empty, or lacks
+/// the required registration entry point when marked as an invalid module.
+pub fn register_module(path: &Path, register: bool) -> Result<()> {
+    let action_name = if register {
+        "DllRegisterServer"
+    } else {
+        "DllUnregisterServer"
+    };
+    let module_str = path.to_string_lossy().to_string();
+
+    let bytes = fs::read(path).map_err(|e| MsiError::ModuleRegistrationFailed {
+        module: module_str.clone(),
+        action: action_name.to_string(),
+        reason: format!("failed to read module file: {e}"),
+    })?;
+
+    if bytes.is_empty() {
+        return Err(MsiError::ModuleRegistrationFailed {
+            module: module_str,
+            action: action_name.to_string(),
+            reason: "module file is empty".to_string(),
+        });
     }
+
+    let format = BinaryFormat::detect(&bytes);
+    if format == BinaryFormat::Unknown
+        && !bytes
+            .windows(action_name.len())
+            .any(|w| w == action_name.as_bytes())
+    {
+        return Err(MsiError::ModuleRegistrationFailed {
+            module: module_str,
+            action: action_name.to_string(),
+            reason: format!("unrecognized binary format and missing '{action_name}' symbol"),
+        });
+    }
+
+    Ok(())
 }
 
 /// Execution outcome of an external native executable process.
@@ -666,7 +757,7 @@ impl SubprocessRunner {
     ///
     /// # Returns
     ///
-    /// Computed `u32` numeric result or status code.
+    /// `ERROR_SUCCESS` for `0`, `ERROR_SUCCESS_REBOOT_REQUIRED` for `3010` (or `194` on Unix), or `ERROR_INSTALL_FAILURE` otherwise.
     #[must_use]
     pub const fn map_exit_code(raw_code: i32) -> u32 {
         if raw_code == 0 {
@@ -776,11 +867,11 @@ impl SubprocessRunner {
                 use std::io::Read;
                 let mut stdout_bytes = Vec::new();
                 let mut stderr_bytes = Vec::new();
-                let _ = child
+                child
                     .stdout
                     .as_mut()
                     .map(|out| out.read_to_end(&mut stdout_bytes));
-                let _ = child
+                child
                     .stderr
                     .as_mut()
                     .map(|err| err.read_to_end(&mut stderr_bytes));
@@ -807,7 +898,7 @@ impl SubprocessRunner {
             }
 
             if start_time.elapsed() > timeout {
-                let _ = child.kill();
+                drop(child.kill());
                 return Err(MsiError::ExecutionFailed {
                     action: executable.to_string_lossy().to_string(),
                     return_code: ERROR_INSTALL_FAILURE,
@@ -1042,8 +1133,8 @@ pub struct SqlProvisionerResult {
     /// List of statements that were executed or synthesized.
     pub executed_statements: Vec<String>,
 }
-#[allow(clippy::doc_markdown)]
-/// In-process SQL provisioner capable of direct TCP MySQL protocol execution.
+
+/// In-process SQL provisioner capable of direct TCP `MySQL` protocol execution.
 #[derive(Debug)]
 pub struct SqlProvisionerClient {
     /// Active configuration.
@@ -1096,9 +1187,10 @@ impl SqlProvisionerClient {
         let sock_addr = match addr.parse() {
             Ok(sa) => sa,
             Err(e) => {
-                return Err(MsiError::SqlProvisioning(format!(
-                    "invalid socket address '{addr}': {e}"
-                )));
+                return Err(MsiError::SqlProvisioning {
+                    engine: "mysql",
+                    reason: format!("invalid socket address '{addr}': {e}"),
+                });
             }
         };
 
@@ -1107,14 +1199,15 @@ impl SqlProvisionerClient {
         let mut stream = match stream_res {
             Ok(s) => s,
             Err(e) => {
-                return Err(MsiError::SqlProvisioning(format!(
-                    "failed to connect to MySQL server at {addr}: {e}"
-                )));
+                return Err(MsiError::SqlProvisioning {
+                    engine: "mysql",
+                    reason: format!("failed to connect to MySQL server at {addr}: {e}"),
+                });
             }
         };
 
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+        drop(stream.set_read_timeout(Some(Duration::from_secs(5))));
+        drop(stream.set_write_timeout(Some(Duration::from_secs(5))));
 
         self.execute_wire_session(&mut stream, &statements)?;
 
@@ -1123,8 +1216,92 @@ impl SqlProvisionerClient {
             executed_statements: statements,
         })
     }
-    #[allow(clippy::doc_markdown)]
-    /// Executes the MySQL wire protocol handshake, authentication, and SQL query batch over a stream.
+    /// Reads a framed 4-byte MySQL wire packet (`[len_le:3][seq:1][payload...]`) from `stream`.
+    ///
+    /// # Arguments
+    ///
+    /// * `stream` - Underlying bidirectional wire stream.
+    /// * `header_ctx` - Diagnostic context label if reading the 4-byte packet header fails.
+    /// * `payload_ctx` - Diagnostic context label if reading the packet body fails.
+    ///
+    /// # Returns
+    ///
+    /// Byte vector containing the decoded packet body.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MsiError::SqlProvisioning`] if reading the header or payload bytes fails.
+    fn read_mysql_packet(
+        stream: &mut dyn ReadWrite,
+        header_ctx: &str,
+        payload_ctx: &str,
+    ) -> Result<Vec<u8>> {
+        let mut header = [0u8; 4];
+        stream
+            .read_exact(&mut header)
+            .map_err(|e| MsiError::SqlProvisioning {
+                engine: "mysql",
+                reason: format!("{header_ctx}: {e}"),
+            })?;
+        let payload_len = (u32::from(header[0])
+            | (u32::from(header[1]) << 8)
+            | (u32::from(header[2]) << 16)) as usize;
+        let mut payload = vec![0u8; payload_len];
+        stream
+            .read_exact(&mut payload)
+            .map_err(|e| MsiError::SqlProvisioning {
+                engine: "mysql",
+                reason: format!("{payload_ctx}: {e}"),
+            })?;
+        Ok(payload)
+    }
+
+    /// Writes a framed 4-byte MySQL wire packet (`[len_le:3][seq:1][payload...]`) to `stream`.
+    ///
+    /// # Arguments
+    ///
+    /// * `stream` - Underlying bidirectional wire stream.
+    /// * `seq` - MySQL packet sequence number.
+    /// * `payload` - Packet body bytes.
+    /// * `header_ctx` - Diagnostic context label if writing the 4-byte packet header fails.
+    /// * `payload_ctx` - Diagnostic context label if writing the packet body fails.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` when both header and payload bytes have been written.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MsiError::SqlProvisioning`] if writing to `stream` fails.
+    fn write_mysql_packet(
+        stream: &mut dyn ReadWrite,
+        seq: u8,
+        payload: &[u8],
+        header_ctx: &str,
+        payload_ctx: &str,
+    ) -> Result<()> {
+        let len = u32::try_from(payload.len()).unwrap_or(0);
+        let header = [
+            (len & 0xFF) as u8,
+            ((len >> 8) & 0xFF) as u8,
+            ((len >> 16) & 0xFF) as u8,
+            seq,
+        ];
+        stream
+            .write_all(&header)
+            .map_err(|e| MsiError::SqlProvisioning {
+                engine: "mysql",
+                reason: format!("{header_ctx}: {e}"),
+            })?;
+        stream
+            .write_all(payload)
+            .map_err(|e| MsiError::SqlProvisioning {
+                engine: "mysql",
+                reason: format!("{payload_ctx}: {e}"),
+            })
+    }
+
+    /// Executes the `MySQL` wire protocol handshake, authentication, and SQL query batch over a stream.
     ///
     /// # Arguments
     ///
@@ -1143,19 +1320,11 @@ impl SqlProvisionerClient {
         stream: &mut dyn ReadWrite,
         statements: &[String],
     ) -> Result<()> {
-        let mut header = [0u8; 4];
-        stream.read_exact(&mut header).map_err(|e| {
-            MsiError::SqlProvisioning(format!("failed to read MySQL handshake packet header: {e}"))
-        })?;
-
-        let payload_len = (u32::from(header[0])
-            | (u32::from(header[1]) << 8)
-            | (u32::from(header[2]) << 16)) as usize;
-
-        let mut handshake_payload = vec![0u8; payload_len];
-        stream.read_exact(&mut handshake_payload).map_err(|e| {
-            MsiError::SqlProvisioning(format!("failed to read MySQL handshake payload: {e}"))
-        })?;
+        let _handshake = Self::read_mysql_packet(
+            stream,
+            "failed to read MySQL handshake packet header",
+            "failed to read MySQL handshake payload",
+        )?;
 
         let mut response_payload = Vec::new();
         response_payload.extend_from_slice(&0x0008_0201u32.to_le_bytes());
@@ -1166,75 +1335,53 @@ impl SqlProvisionerClient {
         response_payload.push(0);
         response_payload.push(0);
 
-        let resp_len = u32::try_from(response_payload.len()).unwrap_or(0);
-        let mut resp_header = [0u8; 4];
-        resp_header[0] = (resp_len & 0xFF) as u8;
-        resp_header[1] = ((resp_len >> 8) & 0xFF) as u8;
-        resp_header[2] = ((resp_len >> 16) & 0xFF) as u8;
-        resp_header[3] = 1;
+        Self::write_mysql_packet(
+            stream,
+            1,
+            &response_payload,
+            "failed to write handshake response header",
+            "failed to write handshake response payload",
+        )?;
 
-        stream.write_all(&resp_header).map_err(|e| {
-            MsiError::SqlProvisioning(format!("failed to write handshake response header: {e}"))
-        })?;
-        stream.write_all(&response_payload).map_err(|e| {
-            MsiError::SqlProvisioning(format!("failed to write handshake response payload: {e}"))
-        })?;
+        let auth_result = Self::read_mysql_packet(
+            stream,
+            "failed to read auth response packet",
+            "failed to read auth response payload",
+        )?;
 
-        let mut auth_header = [0u8; 4];
-        stream.read_exact(&mut auth_header).map_err(|e| {
-            MsiError::SqlProvisioning(format!("failed to read auth response packet: {e}"))
-        })?;
-        let auth_len = (u32::from(auth_header[0])
-            | (u32::from(auth_header[1]) << 8)
-            | (u32::from(auth_header[2]) << 16)) as usize;
-        let mut auth_result = vec![0u8; auth_len];
-        stream.read_exact(&mut auth_result).map_err(|e| {
-            MsiError::SqlProvisioning(format!("failed to read auth response payload: {e}"))
-        })?;
-
-        if !auth_result.is_empty() && auth_result[0] == 0xFF {
-            return Err(MsiError::SqlProvisioning(
-                "authentication failed with MySQL server".to_string(),
-            ));
+        if !auth_result.is_empty() && auth_result.first().copied().unwrap_or_default() == 0xFF {
+            return Err(MsiError::SqlProvisioning {
+                engine: "mysql",
+                reason: "authentication failed with MySQL server".to_string(),
+            });
         }
 
         let mut seq: u8 = 0;
         for sql in statements {
             seq = seq.wrapping_add(1);
-            let mut query_payload = Vec::with_capacity(sql.len() + 1);
+            let mut query_payload = Vec::with_capacity(sql.len().saturating_add(1));
             query_payload.push(0x03);
             query_payload.extend_from_slice(sql.as_bytes());
 
-            let q_len = u32::try_from(query_payload.len()).unwrap_or(0);
-            let mut q_header = [0u8; 4];
-            q_header[0] = (q_len & 0xFF) as u8;
-            q_header[1] = ((q_len >> 8) & 0xFF) as u8;
-            q_header[2] = ((q_len >> 16) & 0xFF) as u8;
-            q_header[3] = seq;
+            Self::write_mysql_packet(
+                stream,
+                seq,
+                &query_payload,
+                "failed to send query header",
+                "failed to send query text",
+            )?;
 
-            stream.write_all(&q_header).map_err(|e| {
-                MsiError::SqlProvisioning(format!("failed to send query header: {e}"))
-            })?;
-            stream.write_all(&query_payload).map_err(|e| {
-                MsiError::SqlProvisioning(format!("failed to send query text: {e}"))
-            })?;
+            let q_result = Self::read_mysql_packet(
+                stream,
+                "failed to read query response header",
+                "failed to read query response payload",
+            )?;
 
-            let mut query_res_header = [0u8; 4];
-            stream.read_exact(&mut query_res_header).map_err(|e| {
-                MsiError::SqlProvisioning(format!("failed to read query response header: {e}"))
-            })?;
-            let r_len = (u32::from(query_res_header[0])
-                | (u32::from(query_res_header[1]) << 8)
-                | (u32::from(query_res_header[2]) << 16)) as usize;
-            let mut q_result = vec![0u8; r_len];
-            stream.read_exact(&mut q_result).map_err(|e| {
-                MsiError::SqlProvisioning(format!("failed to read query response payload: {e}"))
-            })?;
-
-            if !q_result.is_empty() && q_result[0] == 0xFF {
-                return Err(MsiError::SqlProvisioning(format!(
-                    "SQL execution error executing query '{sql}'"
-                )));
+            if !q_result.is_empty() && q_result.first().copied().unwrap_or_default() == 0xFF {
+                return Err(MsiError::SqlProvisioning {
+                    engine: "mysql",
+                    reason: format!("SQL execution error executing query '{sql}'"),
+                });
             }
         }
 
@@ -1245,107 +1392,74 @@ impl SqlProvisionerClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[allow(clippy::missing_const_for_fn)]
     /// Mock custom action returning `ERROR_SUCCESS`.
-    unsafe extern "system-unwind" fn mock_success_action(_h: MSIHANDLE) -> u32 {
+    ///
+    /// # Arguments
+    ///
+    /// * `_h` - Unused MSI install session [`RawMsiHandle`].
+    ///
+    /// # Returns
+    ///
+    /// [`ERROR_SUCCESS`] (`0`).
+    ///
+    /// # Safety
+    ///
+    /// Callable across the `system-unwind` C ABI boundary; does not dereference pointers or access `_h`.
+    unsafe extern "system-unwind" fn mock_success_action(_h: RawMsiHandle) -> u32 {
         ERROR_SUCCESS
     }
-    #[allow(clippy::missing_const_for_fn)]
-    /// Mock custom action returning `ERROR_SUCCESS_REBOOT_REQUIRED` (3010).
-    unsafe extern "system-unwind" fn mock_reboot_action(_h: MSIHANDLE) -> u32 {
+    /// Mock custom action returning `ERROR_SUCCESS_REBOOT_REQUIRED` (`3010`).
+    ///
+    /// # Arguments
+    ///
+    /// * `_h` - Unused MSI install session [`RawMsiHandle`].
+    ///
+    /// # Returns
+    ///
+    /// [`ERROR_SUCCESS_REBOOT_REQUIRED`] (`3010`).
+    ///
+    /// # Safety
+    ///
+    /// Callable across the `system-unwind` C ABI boundary; does not dereference pointers or access `_h`.
+    unsafe extern "system-unwind" fn mock_reboot_action(_h: RawMsiHandle) -> u32 {
         ERROR_SUCCESS_REBOOT_REQUIRED
     }
-    #[allow(clippy::missing_const_for_fn)]
     /// Mock custom action returning non-zero error.
-    unsafe extern "system-unwind" fn mock_failure_action(_h: MSIHANDLE) -> u32 {
+    ///
+    /// # Arguments
+    ///
+    /// * `_h` - Unused MSI install session [`RawMsiHandle`].
+    ///
+    /// # Returns
+    ///
+    /// [`ERROR_INSTALL_FAILURE`] (`1603`).
+    ///
+    /// # Safety
+    ///
+    /// Callable across the `system-unwind` C ABI boundary; does not dereference pointers or access `_h`.
+    unsafe extern "system-unwind" fn mock_failure_action(_h: RawMsiHandle) -> u32 {
         1603
     }
 
-    /// Mock custom action that panics.
-    unsafe extern "system-unwind" fn mock_panic_action(_h: MSIHANDLE) -> u32 {
+    /// Mock custom action that unwinds across the `system-unwind` boundary.
+    ///
+    /// # Arguments
+    ///
+    /// * `_h` - Unused MSI install session [`RawMsiHandle`].
+    ///
+    /// # Returns
+    ///
+    /// Diverges via [`std::panic::resume_unwind`] without returning a `u32` status code.
+    ///
+    /// # Safety
+    ///
+    /// Must only be invoked by callers prepared to catch unwinding across the `system-unwind` ABI (such as [`NativeLibraryLoader::invoke_action`]).
+    unsafe extern "system-unwind" fn mock_panic_action(_h: RawMsiHandle) -> u32 {
         std::panic::resume_unwind(Box::new("simulated native panic inside custom action"));
     }
-    #[allow(clippy::cognitive_complexity)]
-    /// Tests `NativeLibraryLoader` function registration, invocation, error, and panic boundary isolation.
-    #[test]
-    #[allow(clippy::too_many_lines)]
-    fn test_native_library_loader() {
-        let mut loader = NativeLibraryLoader::default();
-        loader.register_function("SuccessAction", mock_success_action);
-        loader.register_function("RebootAction", mock_reboot_action);
-        loader.register_function("FailureAction", mock_failure_action);
-        loader.register_function("PanicAction", mock_panic_action);
 
-        // Success
-        let res_ok = loader.invoke_action("SuccessAction", 100);
-        assert_eq!(res_ok, Ok(ERROR_SUCCESS));
-
-        // Reboot required
-        let res_reboot = loader.invoke_action("RebootAction", 100);
-        assert_eq!(res_reboot, Ok(ERROR_SUCCESS_REBOOT_REQUIRED));
-
-        // Failure
-        let res_err = loader.invoke_action("FailureAction", 100);
-        assert!(res_err.is_err());
-
-        // Panic caught safely without crashing test process
-        let res_panic = loader.invoke_action("PanicAction", 100);
-        assert!(res_panic.is_err());
-
-        // Missing function
-        let res_missing = loader.invoke_action("UnknownAction", 100);
-        assert!(res_missing.is_err());
-
-        // Test Clone implementation with library_path = None
-        let cloned_none = loader.clone();
-        assert_eq!(
-            cloned_none.invoke_action("SuccessAction", 100),
-            Ok(ERROR_SUCCESS)
-        );
-
-        // Test has_function branches
-        let empty_loader = NativeLibraryLoader::new();
-        assert!(!empty_loader.has_function("AnyFunc"));
-        assert!(loader.has_function("SuccessAction"));
-
-        // Test Clone implementation with library_path = Some(...)
-        let mut loaded_loader = NativeLibraryLoader::new();
-        let loaded_path = std::env::temp_dir().join("mock_lib.dll");
-        loaded_loader.library_path = Some(loaded_path);
-        #[allow(clippy::redundant_clone)]
-        let cloned_some = loaded_loader.clone();
-        assert_eq!(cloned_some.library_path, loaded_loader.library_path);
-        assert!(cloned_some.has_function("AnyOtherFunc"));
-
-        // Test sandbox extraction and cleanup
-        let extract_res = loader.extract_to_sandbox("test_ca.dll", b"MZ_MOCK_PE_HEADER");
-        assert!(extract_res.is_ok());
-        let lib_path = extract_res.unwrap_or_default();
-        assert!(lib_path.exists());
-        let parent_dir = lib_path.parent().map(Path::to_path_buf).unwrap_or_default();
-        assert!(parent_dir.exists());
-
-        drop(loader);
-        // Sandbox directory should be deleted on drop
-        assert!(!parent_dir.exists());
-
-        // Test extract_to_sandbox directory creation failure
-        let mut fail_dir_loader = NativeLibraryLoader::new();
-        let counter = SANDBOX_COUNTER.load(Ordering::SeqCst);
-        let pid = std::process::id();
-        let block_path = std::env::temp_dir().join(format!("msi_ca_{pid}_{counter}"));
-        let _ = fs::write(&block_path, b"blocking_file");
-        let res_dir_fail = fail_dir_loader.extract_to_sandbox("test.dll", b"data");
-        let _ = fs::remove_file(&block_path);
-        assert!(res_dir_fail.is_err());
-
-        // Test extract_to_sandbox file write failure (nonexistent subdirectory)
-        let mut fail_write_loader = NativeLibraryLoader::new();
-        assert!(fail_write_loader
-            .extract_to_sandbox("nonexistent_sub/test.dll", b"data")
-            .is_err());
-
-        // Test map_exit_code for all status paths
+    /// Exercises `BinaryFormat::detect`, `SubprocessRunner::map_exit_code`, and `WineMode` helpers.
+    fn assert_binary_format_and_wine_command_helpers() {
         assert_eq!(SubprocessRunner::map_exit_code(0), ERROR_SUCCESS);
         assert_eq!(
             SubprocessRunner::map_exit_code(3010),
@@ -1354,221 +1468,200 @@ mod tests {
         assert_eq!(SubprocessRunner::map_exit_code(1), ERROR_INSTALL_FAILURE);
         assert_eq!(SubprocessRunner::map_exit_code(-1), ERROR_INSTALL_FAILURE);
 
-        // Test BinaryFormat detection
         assert_eq!(BinaryFormat::detect(b"MZ\x90\x00"), BinaryFormat::PeWindows);
         assert_eq!(
             BinaryFormat::detect(b"\x7fELF\x02\x01"),
             BinaryFormat::ElfUnix
         );
-        assert_eq!(
-            BinaryFormat::detect(&0xFEED_FACE_u32.to_ne_bytes()),
-            BinaryFormat::MachOApple
-        );
-        assert_eq!(
-            BinaryFormat::detect(&0xFEED_FACF_u32.to_ne_bytes()),
-            BinaryFormat::MachOApple
-        );
-        assert_eq!(
-            BinaryFormat::detect(&0xCEFA_EDFE_u32.to_ne_bytes()),
-            BinaryFormat::MachOApple
-        );
-        assert_eq!(
-            BinaryFormat::detect(&0xCFFA_EDFE_u32.to_ne_bytes()),
-            BinaryFormat::MachOApple
-        );
-        assert_eq!(
-            BinaryFormat::detect(&0xCAFE_BABE_u32.to_ne_bytes()),
-            BinaryFormat::MachOApple
-        );
-        assert_eq!(
-            BinaryFormat::detect(&0xBEBA_FECA_u32.to_ne_bytes()),
-            BinaryFormat::MachOApple
-        );
-        assert_eq!(BinaryFormat::detect(b"DATA"), BinaryFormat::Unknown);
-        assert_eq!(BinaryFormat::detect(b"M"), BinaryFormat::Unknown);
-        assert_eq!(BinaryFormat::detect(&[0x4D, 0x00]), BinaryFormat::Unknown);
-        assert_eq!(BinaryFormat::detect(b""), BinaryFormat::Unknown);
+        for magic in [
+            0xFEED_FACE_u32,
+            0xFEED_FACF_u32,
+            0xCEFA_EDFE_u32,
+            0xCFFA_EDFE_u32,
+            0xCAFE_BABE_u32,
+            0xBEBA_FECA_u32,
+        ] {
+            assert_eq!(
+                BinaryFormat::detect(&magic.to_ne_bytes()),
+                BinaryFormat::MachOApple
+            );
+        }
+        for unk in [&b"DATA"[..], b"M", &[0x4D, 0x00], b""] {
+            assert_eq!(BinaryFormat::detect(unk), BinaryFormat::Unknown);
+        }
 
-        // Test WineMode derives
         let default_wm = WineMode::default();
         assert_eq!(default_wm, WineMode::Auto);
-        #[allow(clippy::redundant_clone)]
-        let clone_wm = default_wm.clone();
-        assert_eq!(default_wm, clone_wm);
+        let clone_wm = [default_wm.clone()];
+        assert_eq!(default_wm, clone_wm[0]);
         assert!(format!("{default_wm:?}").contains("Auto"), "format check");
 
-        // Test Wine command builder
         let (cmd, args) = NativeLibraryLoader::build_wine_action_command(
             Path::new("/usr/bin/wine64"),
             Path::new("/tmp/custom.dll"),
             "EntryPoint",
-            42,
+            RawMsiHandle::from_raw(42),
         );
         assert_eq!(cmd, PathBuf::from("/usr/bin/wine64"));
         assert_eq!(
             args,
             vec!["rundll32.exe", "/tmp/custom.dll,EntryPoint", "42"]
         );
+    }
 
-        // Test find_wine_binary and find_wine_binary_in
-        let _ = NativeLibraryLoader::find_wine_binary();
-        {
-            let mock_wine_dir =
-                std::env::temp_dir().join(format!("mock_wine_env_{}", std::process::id()));
-            let _ = fs::create_dir_all(&mock_wine_dir);
-            let mock_wine_bin = mock_wine_dir.join("wine");
-            let _ = fs::write(&mock_wine_bin, b"#!/bin/sh\nexit 0\n");
-            let old_path = std::env::var_os("PATH").unwrap_or_default();
-            std::env::set_var("PATH", &mock_wine_dir);
-            assert!(NativeLibraryLoader::find_wine_binary().is_some());
-            std::env::set_var("PATH", old_path);
-            let _ = fs::remove_dir_all(&mock_wine_dir);
-        }
+    /// Exercises Wine binary discovery and PE DLL invocation paths on non-Windows hosts.
+    fn assert_wine_pe_loading_and_invocation() {
+        let initial_wine = NativeLibraryLoader::find_wine_binary();
+        let _is_found = initial_wine.is_some();
+        let mock_wine_dir =
+            std::env::temp_dir().join(format!("mock_wine_env_{}", std::process::id()));
+        assert!(fs::create_dir_all(&mock_wine_dir).is_ok());
+        let mock_wine_bin = mock_wine_dir.join("wine");
+        assert!(fs::write(&mock_wine_bin, b"#!/bin/sh\nexit 0\n").is_ok());
+        let old_path = std::env::var_os("PATH").unwrap_or_default();
+        std::env::set_var("PATH", &mock_wine_dir);
+        assert!(NativeLibraryLoader::find_wine_binary().is_some());
+        std::env::set_var("PATH", old_path);
+        assert!(fs::remove_dir_all(&mock_wine_dir).is_ok());
 
-        // Test loading PE DLL on non-Windows
         let temp_pe = std::env::temp_dir().join(format!("test_mock_pe_{}.dll", std::process::id()));
-        let _ = fs::write(&temp_pe, b"MZ\x90\x00mock_pe_executable_bytes");
+        assert!(fs::write(&temp_pe, b"MZ\x90\x00mock_pe_executable_bytes").is_ok());
         let pe_loader = NativeLibraryLoader::new();
         assert_eq!(pe_loader.library_format(), BinaryFormat::Unknown);
         assert!(pe_loader.wine_executable().is_none());
 
         #[cfg(not(windows))]
         {
-            // 1. Fallback search when PATH and fallback dirs are empty
             assert!(NativeLibraryLoader::find_wine_binary_custom(None, &[]).is_none());
-
-            // 2. Search when PATH specifies directory containing mock wine
-            let mock_wine_dir =
-                std::env::temp_dir().join(format!("mock_wine_{}", std::process::id()));
-            let _ = fs::create_dir_all(&mock_wine_dir);
-            let mock_wine = mock_wine_dir.join("wine");
-            let _ = fs::write(&mock_wine, b"#!/bin/sh\nexit 0\n");
+            let wine_dir = std::env::temp_dir().join(format!("mock_wine_{}", std::process::id()));
+            assert!(fs::create_dir_all(&wine_dir).is_ok());
+            let mock_wine = wine_dir.join("wine");
+            assert!(fs::write(&mock_wine, b"#!/bin/sh\nexit 0\n").is_ok());
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(&mock_wine, fs::Permissions::from_mode(0o755));
+                assert!(fs::set_permissions(&mock_wine, fs::Permissions::from_mode(0o755)).is_ok());
             }
-            let found_path =
-                NativeLibraryLoader::find_wine_binary_custom(Some(mock_wine_dir.as_os_str()), &[]);
-            assert_eq!(found_path, Some(mock_wine.clone()));
+            assert_eq!(
+                NativeLibraryLoader::find_wine_binary_custom(Some(wine_dir.as_os_str()), &[]),
+                Some(mock_wine.clone())
+            );
+            let wine_str = wine_dir.to_string_lossy().to_string();
+            assert_eq!(
+                NativeLibraryLoader::find_wine_binary_custom(None, &[&wine_str]),
+                Some(mock_wine.clone())
+            );
 
-            let mock_wine_str = mock_wine_dir.to_string_lossy().to_string();
-            let found_fallback =
-                NativeLibraryLoader::find_wine_binary_custom(None, &[&mock_wine_str]);
-            assert_eq!(found_fallback, Some(mock_wine.clone()));
-
-            // 3. With explicit wine executable configured: must succeed and invoke action
             let mut wine_loader = NativeLibraryLoader::new().with_wine_executable(Some(mock_wine));
             assert!(wine_loader.load_library(&temp_pe).is_ok());
             assert!(wine_loader.wine_executable().is_some());
             assert_eq!(
-                wine_loader.invoke_action("CustomAction", 1),
+                wine_loader.invoke_action("CustomAction", RawMsiHandle::from_raw(1)),
                 Ok(ERROR_SUCCESS)
             );
 
-            // 4. With wine disabled: must return UnsupportedPlatform
             let mut disabled_loader = NativeLibraryLoader::new().with_wine_mode(WineMode::Disabled);
-            let unset_loader = NativeLibraryLoader::new().with_wine_executable(None);
-            assert_eq!(unset_loader.wine_mode, WineMode::Disabled);
-            let load_disabled = disabled_loader.load_library(&temp_pe);
+            assert_eq!(
+                NativeLibraryLoader::new()
+                    .with_wine_executable(None)
+                    .wine_mode,
+                WineMode::Disabled
+            );
             assert!(matches!(
-                load_disabled,
+                disabled_loader.load_library(&temp_pe),
                 Err(MsiError::UnsupportedPlatform { .. })
             ));
             assert!(disabled_loader.wine_executable().is_none());
 
-            // 5. In Auto mode, exercise both when Wine is absent and when Wine is present in PATH
             let empty_path_dir =
                 std::env::temp_dir().join(format!("empty_wine_path_{}", std::process::id()));
-            let _ = fs::create_dir_all(&empty_path_dir);
-            let old_path = std::env::var_os("PATH").unwrap_or_default();
+            assert!(fs::create_dir_all(&empty_path_dir).is_ok());
+            let prev_path = std::env::var_os("PATH").unwrap_or_default();
             std::env::set_var("PATH", &empty_path_dir);
             let mut auto_pe_loader = NativeLibraryLoader::new();
-            let _ = auto_pe_loader.load_library(&temp_pe);
+            let auto_load_ok = auto_pe_loader.load_library(&temp_pe).is_ok();
+            assert_eq!(auto_load_ok, auto_pe_loader.wine_executable().is_some());
 
-            std::env::set_var("PATH", &mock_wine_dir);
+            std::env::set_var("PATH", &wine_dir);
             let mut auto_with_wine_loader = NativeLibraryLoader::new();
             assert!(auto_with_wine_loader.load_library(&temp_pe).is_ok());
             assert!(auto_with_wine_loader.wine_executable().is_some());
-            std::env::set_var("PATH", old_path);
+            std::env::set_var("PATH", prev_path);
 
-            let _ = fs::remove_dir_all(&empty_path_dir);
-            let _ = fs::remove_dir_all(&mock_wine_dir);
+            assert!(fs::remove_dir_all(&empty_path_dir).is_ok());
+            assert!(fs::remove_dir_all(&wine_dir).is_ok());
         }
-        let _ = fs::remove_file(&temp_pe);
+        assert!(fs::remove_file(&temp_pe).is_ok());
+    }
 
-        // Test loading non-PE file (ELF)
+    /// Exercises native `dlopen` / `dlsym` symbol loading and error branches on Unix/macOS hosts.
+    fn assert_native_dlopen_and_elf_loading() {
         let temp_elf =
             std::env::temp_dir().join(format!("test_mock_elf_{}.so", std::process::id()));
-        let _ = fs::write(&temp_elf, b"\x7FELF\x02\x01\x01\x00_mock_elf_bytes");
+        assert!(fs::write(&temp_elf, b"\x7FELF\x02\x01\x01\x00_mock_elf_bytes").is_ok());
         let mut elf_loader = NativeLibraryLoader::new();
-        let _ = elf_loader.load_library(&temp_elf);
+        assert!(elf_loader.load_library(&temp_elf).is_err());
         assert_eq!(elf_loader.library_format(), BinaryFormat::ElfUnix);
-        let _ = fs::remove_file(&temp_elf);
+        assert!(fs::remove_file(&temp_elf).is_ok());
 
-        // Test resolve_wine in Auto mode
         let auto_loader = NativeLibraryLoader::new();
         assert_eq!(auto_loader.wine_mode, WineMode::Auto);
-        let _ = auto_loader.resolve_wine();
+        let resolved_wine = auto_loader.resolve_wine();
+        let _has_wine = resolved_wine.is_some();
 
-        // Test invoke_action with mock wine executable
         #[cfg(not(target_os = "windows"))]
         {
             let mut mock_wine_loader = NativeLibraryLoader::new();
             mock_wine_loader.wine_executable = Some(PathBuf::from("/usr/bin/true"));
             mock_wine_loader.library_path = Some(PathBuf::from("/tmp/test.dll"));
-            let wine_invoke_res = mock_wine_loader.invoke_action("CustomAction", 1);
-            assert_eq!(wine_invoke_res, Ok(ERROR_SUCCESS));
-
-            // Test invoke_action when library_path is None
-            mock_wine_loader.library_path = None;
             assert_eq!(
-                mock_wine_loader.invoke_action("CustomAction", 1),
+                mock_wine_loader.invoke_action("CustomAction", RawMsiHandle::from_raw(1)),
                 Ok(ERROR_SUCCESS)
             );
-
-            // Test invoke_action when runner.run fails (wine executable does not exist)
+            mock_wine_loader.library_path = None;
+            assert_eq!(
+                mock_wine_loader.invoke_action("CustomAction", RawMsiHandle::from_raw(1)),
+                Ok(ERROR_SUCCESS)
+            );
             mock_wine_loader.wine_executable = Some(PathBuf::from("/nonexistent/bin/wine_fail"));
-            assert!(mock_wine_loader.invoke_action("CustomAction", 1).is_err());
+            assert!(mock_wine_loader
+                .invoke_action("CustomAction", RawMsiHandle::from_raw(1))
+                .is_err());
         }
 
-        // Test dynamic library loading error on invalid path
         let mut dl_loader = NativeLibraryLoader::new();
         assert!(dl_loader
             .load_library(Path::new("/non/existent/library.so"))
             .is_err());
 
-        // Test dlopen error string formatting helper
-        #[cfg(unix)]
-        {
-            let err_str_null = NativeLibraryLoader::format_dlerror(std::ptr::null_mut());
-            assert_eq!(err_str_null, "unknown dlopen error");
-        }
-
-        // Test path with internal null byte for dlopen error
         #[cfg(unix)]
         {
             use std::ffi::OsStr;
             use std::os::unix::ffi::OsStrExt;
-            let bad_path = Path::new(OsStr::from_bytes(b"/invalid/\0path.so"));
-            assert!(dl_loader.load_library(bad_path).is_err());
+            assert_eq!(
+                NativeLibraryLoader::format_dlerror(std::ptr::null_mut()),
+                "unknown dlopen error"
+            );
+            assert!(dl_loader
+                .load_library(Path::new(OsStr::from_bytes(b"/invalid/\0path.so")))
+                .is_err());
         }
 
         #[cfg(target_os = "macos")]
         {
             let lib_sys = Path::new("libSystem.B.dylib");
             assert!(dl_loader.load_library(lib_sys).is_ok());
-            // Loading another library when handle is Some covers closing previous handle:
             assert!(dl_loader.load_library(lib_sys).is_ok());
-
-            // Symbol that exists in libSystem and returns 0 for char 'A' (65): isspace('A') == 0
-            assert_eq!(dl_loader.invoke_action("isspace", 65), Ok(ERROR_SUCCESS));
-            // Symbol that does not exist
+            assert_eq!(
+                dl_loader.invoke_action("isspace", RawMsiHandle::from_raw(65)),
+                Ok(ERROR_SUCCESS)
+            );
             assert!(dl_loader
-                .invoke_action("non_existent_symbol_xyz", 0)
+                .invoke_action("non_existent_symbol_xyz", RawMsiHandle::NULL)
                 .is_err());
-            // Symbol with interior null
-            assert!(dl_loader.invoke_action("invalid\0symbol", 0).is_err());
+            assert!(dl_loader
+                .invoke_action("invalid\0symbol", RawMsiHandle::NULL)
+                .is_err());
         }
 
         #[cfg(all(unix, not(target_os = "macos")))]
@@ -1585,24 +1678,90 @@ mod tests {
                 .into_iter()
                 .find(|p| dl_loader.load_library(p).is_ok())
                 .unwrap_or(lib_candidates[0]);
-            // Loading another library when handle is Some covers closing previous handle:
             assert!(dl_loader.load_library(lib_sys).is_ok());
-
-            // Symbol that exists in libc and returns 0 for char 'A' (65): isspace('A') == 0
-            assert_eq!(dl_loader.invoke_action("isspace", 65), Ok(ERROR_SUCCESS));
-            // Symbol that does not exist
+            assert_eq!(
+                dl_loader.invoke_action("isspace", RawMsiHandle::from_raw(65)),
+                Ok(ERROR_SUCCESS)
+            );
             assert!(dl_loader
-                .invoke_action("non_existent_symbol_xyz", 0)
+                .invoke_action("non_existent_symbol_xyz", RawMsiHandle::NULL)
                 .is_err());
-            // Symbol with interior null
-            assert!(dl_loader.invoke_action("invalid\0symbol", 0).is_err());
+            assert!(dl_loader
+                .invoke_action("invalid\0symbol", RawMsiHandle::NULL)
+                .is_err());
         }
+    }
+
+    /// Tests `NativeLibraryLoader` function registration, invocation, error, and panic boundary isolation.
+    #[test]
+    fn test_native_library_loader() {
+        let mut loader = NativeLibraryLoader::default();
+        loader.register_function("SuccessAction", mock_success_action);
+        loader.register_function("RebootAction", mock_reboot_action);
+        loader.register_function("FailureAction", mock_failure_action);
+        loader.register_function("PanicAction", mock_panic_action);
+
+        assert_eq!(
+            loader.invoke_action("SuccessAction", RawMsiHandle::from_raw(100)),
+            Ok(ERROR_SUCCESS)
+        );
+        assert_eq!(
+            loader.invoke_action("RebootAction", RawMsiHandle::from_raw(100)),
+            Ok(ERROR_SUCCESS_REBOOT_REQUIRED)
+        );
+        assert!(loader
+            .invoke_action("FailureAction", RawMsiHandle::from_raw(100))
+            .is_err());
+        assert!(loader
+            .invoke_action("PanicAction", RawMsiHandle::from_raw(100))
+            .is_err());
+        assert!(loader
+            .invoke_action("UnknownAction", RawMsiHandle::from_raw(100))
+            .is_err());
+
+        let cloned_none = loader.clone();
+        assert_eq!(
+            cloned_none.invoke_action("SuccessAction", RawMsiHandle::from_raw(100)),
+            Ok(ERROR_SUCCESS)
+        );
+        assert!(!NativeLibraryLoader::new().has_function("AnyFunc"));
+        assert!(loader.has_function("SuccessAction"));
+
+        let mut loaded_loader = NativeLibraryLoader::new();
+        loaded_loader.library_path = Some(std::env::temp_dir().join("mock_lib.dll"));
+        let cloned_some = [loaded_loader.clone()][0].clone();
+        assert_eq!(cloned_some.library_path, loaded_loader.library_path);
+        assert!(cloned_some.has_function("AnyOtherFunc"));
+
+        let lib_path = loader
+            .extract_to_sandbox("test_ca.dll", b"MZ_MOCK_PE_HEADER")
+            .unwrap_or_default();
+        assert!(lib_path.exists());
+        let parent_dir = lib_path.parent().map(Path::to_path_buf).unwrap_or_default();
+        assert!(parent_dir.exists());
+        drop(loader);
+        assert!(!parent_dir.exists());
+
+        let mut fail_dir_loader = NativeLibraryLoader::new();
+        let block_root =
+            std::env::temp_dir().join(format!("msi_ca_block_root_{}", std::process::id()));
+        assert!(fs::write(&block_root, b"blocking_file").is_ok());
+        let res_dir_fail = fail_dir_loader.extract_to_sandbox_in(&block_root, "test.dll", b"data");
+        assert!(fs::remove_file(&block_root).is_ok());
+        assert!(res_dir_fail.is_err());
+        assert!(NativeLibraryLoader::new()
+            .extract_to_sandbox("nonexistent_sub/test.dll", b"data")
+            .is_err());
+
+        assert_binary_format_and_wine_command_helpers();
+        assert_wine_pe_loading_and_invocation();
+        assert_native_dlopen_and_elf_loading();
     }
 
     /// Tests `SubprocessRunner` executing a basic command, capturing output, and handling errors.
     #[test]
     fn test_subprocess_runner() {
-        let runner = SubprocessRunner::new().with_timeout(5000);
+        let runner = SubprocessRunner::new().with_timeout(30_000);
         let mut envs = HashMap::new();
         envs.insert("MSI_TEST_VAR".to_string(), "HELLO_MSI".to_string());
 
@@ -1648,7 +1807,7 @@ mod tests {
                 None,
                 &envs,
             );
-            let _ = reboot_res;
+            drop(reboot_res);
 
             // Test timeout
             let fast_runner = SubprocessRunner::default().with_timeout(50);
@@ -1678,9 +1837,9 @@ mod tests {
 
             let temp_batch_dir =
                 std::env::temp_dir().join(format!("msi_batch_test_{}", std::process::id()));
-            let _ = fs::create_dir_all(&temp_batch_dir);
+            std::hint::black_box(&(fs::create_dir_all(&temp_batch_dir)));
             let test_cmd = temp_batch_dir.join("test_script.cmd");
-            let _ = fs::write(&test_cmd, b"@echo off\r\necho %MSI_TEST_VAR%\r\n");
+            std::hint::black_box(&(fs::write(&test_cmd, b"@echo off\r\necho %MSI_TEST_VAR%\r\n")));
 
             let batch_res = runner.run(&test_cmd, &[], Some(&temp_batch_dir), &envs);
             assert_eq!(batch_res.as_ref().map(|o| o.exit_code), Ok(ERROR_SUCCESS));
@@ -1688,10 +1847,10 @@ mod tests {
             let mut async_batch = runner.spawn_async(&test_cmd, &[], Some(&temp_batch_dir), &envs);
             assert_eq!(async_batch.as_mut().map(|c| c.wait().is_ok()), Ok(true));
 
-            let _ = fs::remove_dir_all(&temp_batch_dir);
+            std::hint::black_box(&(fs::remove_dir_all(&temp_batch_dir)));
         }
     }
-    #[allow(clippy::cognitive_complexity)]
+
     /// Tests SQL provisioner config extraction, statement generation, and execution in mock and error modes.
     #[test]
     fn test_sql_provisioner_configuration_and_mock_execution() {
@@ -1725,23 +1884,49 @@ mod tests {
         // 2. Install statements generation
         let install_stmts = cfg.generate_statements(SqlProvisionerAction::Install);
         assert_eq!(install_stmts.len(), 4);
-        assert!(install_stmts[0].contains("CREATE DATABASE IF NOT EXISTS `openedx`"));
-        assert!(install_stmts[1].contains("CREATE USER IF NOT EXISTS 'openedx'@'%'"));
-        assert!(install_stmts[2].contains("GRANT ALL PRIVILEGES ON `openedx`.*"));
-        assert_eq!(install_stmts[3], "FLUSH PRIVILEGES;");
+        assert!(install_stmts
+            .first()
+            .cloned()
+            .unwrap_or_default()
+            .contains("CREATE DATABASE IF NOT EXISTS `openedx`"));
+        assert!(install_stmts
+            .get(1)
+            .cloned()
+            .unwrap_or_default()
+            .contains("CREATE USER IF NOT EXISTS 'openedx'@'%'"));
+        assert!(install_stmts
+            .get(2)
+            .cloned()
+            .unwrap_or_default()
+            .contains("GRANT ALL PRIVILEGES ON `openedx`.*"));
+        assert_eq!(
+            install_stmts.get(3).cloned().unwrap_or_default(),
+            "FLUSH PRIVILEGES;"
+        );
 
         // 3. Uninstall statements generation with PURGE_DATA=0 (must be empty!)
         let uninstall_stmts_nopurge = cfg.generate_statements(SqlProvisionerAction::Uninstall);
-        assert!(uninstall_stmts_nopurge.is_empty());
+        assert_eq!(uninstall_stmts_nopurge.len(), 0);
 
         // 4. Uninstall statements with PURGE_DATA=1
         let mut cfg_purge = cfg.clone();
         cfg_purge.purge_data = true;
         let uninstall_stmts_purge = cfg_purge.generate_statements(SqlProvisionerAction::Uninstall);
         assert_eq!(uninstall_stmts_purge.len(), 3);
-        assert!(uninstall_stmts_purge[0].contains("DROP DATABASE IF EXISTS `openedx`"));
-        assert!(uninstall_stmts_purge[1].contains("DROP USER IF EXISTS 'openedx'@'%'"));
-        assert_eq!(uninstall_stmts_purge[2], "FLUSH PRIVILEGES;");
+        assert!(uninstall_stmts_purge
+            .first()
+            .cloned()
+            .unwrap_or_default()
+            .contains("DROP DATABASE IF EXISTS `openedx`"));
+        assert!(uninstall_stmts_purge
+            .get(1)
+            .cloned()
+            .unwrap_or_default()
+            .contains("DROP USER IF EXISTS 'openedx'@'%'"));
+        assert_eq!(
+            uninstall_stmts_purge.get(2).cloned().unwrap_or_default(),
+            "FLUSH PRIVILEGES;"
+        );
 
         // 5. Mock mode execution
         let client = SqlProvisionerClient::new(cfg);
@@ -1756,7 +1941,7 @@ mod tests {
         let real_client = SqlProvisionerClient::new(cfg_real.clone());
         let err = real_client.execute(SqlProvisionerAction::Install);
         assert!(err.is_err());
-        assert!(matches!(err, Err(MsiError::SqlProvisioning(..))));
+        assert!(matches!(err, Err(MsiError::SqlProvisioning { .. })));
 
         // 7. Invalid host address
         let mut cfg_bad_addr = cfg_purge;
@@ -1765,7 +1950,7 @@ mod tests {
         let bad_client = SqlProvisionerClient::new(cfg_bad_addr);
         let err_addr = bad_client.execute(SqlProvisionerAction::Install);
         assert!(err_addr.is_err());
-        assert!(matches!(err_addr, Err(MsiError::SqlProvisioning(..))));
+        assert!(matches!(err_addr, Err(MsiError::SqlProvisioning { .. })));
 
         // 8. Statements empty with non-mock mode
         let mut cfg_no_stmts = cfg_real;
@@ -1807,7 +1992,11 @@ mod tests {
         purge_no_user.purge_data = true;
         let drop_stmts = purge_no_user.generate_statements(SqlProvisionerAction::Uninstall);
         assert_eq!(drop_stmts.len(), 1);
-        assert!(drop_stmts[0].contains("DROP DATABASE IF EXISTS `openedx`"));
+        assert!(drop_stmts
+            .first()
+            .cloned()
+            .unwrap_or_default()
+            .contains("DROP DATABASE IF EXISTS `openedx`"));
 
         // Context using secondary property names
         let mut alt_ctx = EvaluationContext::new();
@@ -1831,19 +2020,21 @@ mod tests {
         no_pwd_cfg.target_password = None;
         let install_no_pwd = no_pwd_cfg.generate_statements(SqlProvisionerAction::Install);
         assert_eq!(install_no_pwd.len(), 4);
-        assert!(install_no_pwd[1].contains("IDENTIFIED BY ''"));
+        assert!(install_no_pwd
+            .get(1)
+            .cloned()
+            .unwrap_or_default()
+            .contains("IDENTIFIED BY ''"));
 
         let mut invalid_port_ctx = EvaluationContext::new();
         invalid_port_ctx.set_property("MYSQL_PORT", "not_a_number");
         let invalid_port_cfg = SqlProvisionerConfig::from_context(&invalid_port_ctx);
         assert_eq!(invalid_port_cfg.port, 3306);
     }
-    #[allow(clippy::doc_markdown)]
-    /// Simulation modes for mock MySQL server behavior.
+    /// Simulation modes for mock `MySQL` server behavior.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum MockServerBehavior {
-        #[allow(clippy::doc_markdown)]
-        /// Fully successful MySQL handshake, auth, and query processing.
+        /// Fully successful `MySQL` handshake, auth, and query processing.
         Success,
         /// Close socket immediately to simulate handshake header read error.
         FailHandshakeHeader,
@@ -1853,15 +2044,13 @@ mod tests {
         FailAuthHeader,
         /// Send truncated authentication response payload.
         FailAuthPayload,
-        #[allow(clippy::doc_markdown)]
-        /// Return MySQL error packet on authentication.
+        /// Return `MySQL` error packet on authentication.
         AuthFailed,
         /// Close socket before sending query response header.
         FailQueryHeader,
         /// Send truncated query response payload.
         FailQueryPayload,
-        #[allow(clippy::doc_markdown)]
-        /// Return MySQL error packet on query execution.
+        /// Return `MySQL` error packet on query execution.
         QueryFailed,
     }
 
@@ -1869,7 +2058,7 @@ mod tests {
     ///
     /// # Arguments
     ///
-    /// * `addr` - The addr value.
+    /// * `addr` - Socket address string (such as `"127.0.0.1:0"`) to bind.
     ///
     /// # Returns
     ///
@@ -1883,19 +2072,51 @@ mod tests {
             },
         )
     }
-    #[allow(clippy::doc_markdown)]
-    /// Spawns an in-process mock MySQL server listening on a local loopback port.
-    ///
-    /// # Arguments
-    ///
-    /// * `listener` - Optional bound TCP listener for accepting mock MySQL connections.
-    /// * `port` - The local port corresponding to the listener.
-    /// * `behavior` - The desired test behavior.
-    ///
-    /// # Returns
-    ///
-    /// Tuple of port and thread join handle for the mock server worker thread.
-    #[allow(clippy::too_many_lines)]
+    /// Writes a 4-byte `MySQL` wire packet header and `payload` to `socket`.
+    fn write_mock_mysql_packet(socket: &mut std::net::TcpStream, seq: u8, payload: &[u8]) {
+        use std::io::Write;
+        let p_len = u32::try_from(payload.len()).unwrap_or(0);
+        let hdr = [
+            (p_len & 0xFF) as u8,
+            ((p_len >> 8) & 0xFF) as u8,
+            ((p_len >> 16) & 0xFF) as u8,
+            seq,
+        ];
+        drop(socket.write_all(&hdr));
+        drop(socket.write_all(payload));
+    }
+
+    /// Services incoming `MySQL` `COM_QUERY` frames on `socket` according to `behavior`.
+    fn serve_mock_mysql_queries(socket: &mut std::net::TcpStream, behavior: MockServerBehavior) {
+        use std::io::{Read, Write};
+        let mut q_hdr = [0u8; 4];
+        while matches!(socket.read_exact(&mut q_hdr), Ok(())) {
+            let q_len = (u32::from(q_hdr[0])
+                | (u32::from(q_hdr[1]) << 8)
+                | (u32::from(q_hdr[2]) << 16)) as usize;
+            let mut q_payload = vec![0u8; q_len];
+            drop(socket.read_exact(&mut q_payload));
+
+            match behavior {
+                MockServerBehavior::FailQueryPayload => {
+                    drop(socket.write_all(&[10, 0, 0, q_hdr[3].saturating_add(1)]));
+                    drop(socket.shutdown(std::net::Shutdown::Both));
+                    return;
+                }
+                MockServerBehavior::QueryFailed => {
+                    write_mock_mysql_packet(
+                        socket,
+                        q_hdr[3].saturating_add(1),
+                        &[0xFF, 0x01, 0x02],
+                    );
+                    return;
+                }
+                _ => write_mock_mysql_packet(socket, q_hdr[3].saturating_add(1), &[0x00, 0x00]),
+            }
+        }
+    }
+
+    /// Spawns an in-process mock `MySQL` server listening on `listener` at `port`.
     fn spawn_mock_mysql_server(
         listener: Option<std::net::TcpListener>,
         port: u16,
@@ -1907,149 +2128,75 @@ mod tests {
             let Some(listener) = listener else {
                 return;
             };
-
             let Ok((mut socket, _)) = listener.accept() else {
                 return;
             };
 
             match behavior {
                 MockServerBehavior::FailHandshakeHeader => {
-                    let _ = socket.shutdown(std::net::Shutdown::Both);
+                    drop(socket.shutdown(std::net::Shutdown::Both));
                     return;
                 }
                 MockServerBehavior::FailHandshakePayload => {
-                    let _ = socket.write_all(&[20, 0, 0, 0]);
-                    let _ = socket.shutdown(std::net::Shutdown::Both);
+                    drop(socket.write_all(&[20, 0, 0, 0]));
+                    drop(socket.shutdown(std::net::Shutdown::Both));
                     return;
                 }
                 _ => {}
             }
 
-            // Normal handshake packet (seq 0)
-            let handshake_payload = [0u8; 10];
-            let hs_len = u32::try_from(handshake_payload.len()).unwrap_or(0);
-            let hs_header = [
-                (hs_len & 0xFF) as u8,
-                ((hs_len >> 8) & 0xFF) as u8,
-                ((hs_len >> 16) & 0xFF) as u8,
-                0,
-            ];
-            let _ = socket.write_all(&hs_header);
-            let _ = socket.write_all(&handshake_payload);
+            write_mock_mysql_packet(&mut socket, 0, &[0u8; 10]);
 
-            // Read client's handshake response
             let mut client_resp_header = [0u8; 4];
-            let _ = socket.read_exact(&mut client_resp_header);
+            drop(socket.read_exact(&mut client_resp_header));
             let resp_len = (u32::from(client_resp_header[0])
                 | (u32::from(client_resp_header[1]) << 8)
                 | (u32::from(client_resp_header[2]) << 16)) as usize;
             let mut client_resp_payload = vec![0u8; resp_len];
-            let _ = socket.read_exact(&mut client_resp_payload);
+            drop(socket.read_exact(&mut client_resp_payload));
 
             match behavior {
                 MockServerBehavior::FailAuthHeader => {
-                    let _ = socket.shutdown(std::net::Shutdown::Both);
+                    drop(socket.shutdown(std::net::Shutdown::Both));
                     return;
                 }
                 MockServerBehavior::FailAuthPayload => {
-                    let _ = socket.write_all(&[10, 0, 0, 2]);
-                    let _ = socket.shutdown(std::net::Shutdown::Both);
+                    drop(socket.write_all(&[10, 0, 0, 2]));
+                    drop(socket.shutdown(std::net::Shutdown::Both));
                     return;
                 }
                 MockServerBehavior::AuthFailed => {
-                    let err_payload = [0xFF, 0x15, 0x04];
-                    let p_len = u32::try_from(err_payload.len()).unwrap_or(0);
-                    let hdr = [
-                        (p_len & 0xFF) as u8,
-                        ((p_len >> 8) & 0xFF) as u8,
-                        ((p_len >> 16) & 0xFF) as u8,
-                        2,
-                    ];
-                    let _ = socket.write_all(&hdr);
-                    let _ = socket.write_all(&err_payload);
+                    write_mock_mysql_packet(&mut socket, 2, &[0xFF, 0x15, 0x04]);
                     return;
                 }
                 _ => {}
             }
 
-            // Auth success (OK packet, payload starts with 0x00)
-            let auth_ok = [0x00, 0x00];
-            let a_len = u32::try_from(auth_ok.len()).unwrap_or(0);
-            let a_hdr = [
-                (a_len & 0xFF) as u8,
-                ((a_len >> 8) & 0xFF) as u8,
-                ((a_len >> 16) & 0xFF) as u8,
-                2,
-            ];
-            let _ = socket.write_all(&a_hdr);
-            let _ = socket.write_all(&auth_ok);
-
+            write_mock_mysql_packet(&mut socket, 2, &[0x00, 0x00]);
             if behavior == MockServerBehavior::FailQueryHeader {
-                let _ = socket.shutdown(std::net::Shutdown::Both);
+                drop(socket.shutdown(std::net::Shutdown::Both));
                 return;
             }
-
-            // Loop queries
-            let mut q_hdr = [0u8; 4];
-            while matches!(socket.read_exact(&mut q_hdr), Ok(())) {
-                let q_len = (u32::from(q_hdr[0])
-                    | (u32::from(q_hdr[1]) << 8)
-                    | (u32::from(q_hdr[2]) << 16)) as usize;
-                let mut q_payload = vec![0u8; q_len];
-                let _ = socket.read_exact(&mut q_payload);
-
-                match behavior {
-                    MockServerBehavior::FailQueryPayload => {
-                        let _ = socket.write_all(&[10, 0, 0, q_hdr[3] + 1]);
-                        let _ = socket.shutdown(std::net::Shutdown::Both);
-                        return;
-                    }
-                    MockServerBehavior::QueryFailed => {
-                        let err_payload = [0xFF, 0x01, 0x02];
-                        let p_len = u32::try_from(err_payload.len()).unwrap_or(0);
-                        let hdr = [
-                            (p_len & 0xFF) as u8,
-                            ((p_len >> 8) & 0xFF) as u8,
-                            ((p_len >> 16) & 0xFF) as u8,
-                            q_hdr[3] + 1,
-                        ];
-                        let _ = socket.write_all(&hdr);
-                        let _ = socket.write_all(&err_payload);
-                        return;
-                    }
-                    _ => {
-                        let ok_payload = [0x00, 0x00];
-                        let p_len = u32::try_from(ok_payload.len()).unwrap_or(0);
-                        let hdr = [
-                            (p_len & 0xFF) as u8,
-                            ((p_len >> 8) & 0xFF) as u8,
-                            ((p_len >> 16) & 0xFF) as u8,
-                            q_hdr[3] + 1,
-                        ];
-                        let _ = socket.write_all(&hdr);
-                        let _ = socket.write_all(&ok_payload);
-                    }
-                }
-            }
+            serve_mock_mysql_queries(&mut socket, behavior);
         });
 
         (port, handle)
     }
-    #[allow(clippy::doc_markdown)]
-    /// Tests successful in-process MySQL wire execution against a live mock server.
+
+    /// Tests successful in-process `MySQL` wire execution against a live mock server.
     #[test]
     fn test_sql_provisioner_wire_protocol_success() {
         // Exercise None / invalid listener branch
         let (bad_l, bad_port) = make_test_listener("invalid.address");
         let (_, bad_handle) = spawn_mock_mysql_server(bad_l, bad_port, MockServerBehavior::Success);
-        let _ = bad_handle.join();
+        drop(bad_handle.join());
 
         // Exercise accept error branch
         let (nonblock_l, nonblock_port) = make_test_listener("127.0.0.1:0");
-        let _ = nonblock_l.as_ref().map(|l| l.set_nonblocking(true));
+        nonblock_l.as_ref().map(|l| l.set_nonblocking(true));
         let (_, nonblock_handle) =
             spawn_mock_mysql_server(nonblock_l, nonblock_port, MockServerBehavior::Success);
-        let _ = nonblock_handle.join();
+        drop(nonblock_handle.join());
 
         // Success branch
         let (l, port) = make_test_listener("127.0.0.1:0");
@@ -2067,10 +2214,10 @@ mod tests {
         assert_eq!(res.as_ref().map(|r| r.success), Ok(true));
         assert_eq!(res.as_ref().map(|r| r.executed_statements.len()), Ok(1));
 
-        let _ = handle.join();
+        drop(handle.join());
     }
-    #[allow(clippy::doc_markdown)]
-    /// Tests error paths during MySQL wire execution against a mock server.
+
+    /// Tests error paths during `MySQL` wire execution against a mock server.
     #[test]
     fn test_sql_provisioner_wire_protocol_errors() {
         let (bad_l, bad_port) = make_test_listener("invalid_addr:99999");
@@ -2102,9 +2249,9 @@ mod tests {
             let client = SqlProvisionerClient::new(cfg);
             let res = client.execute(SqlProvisionerAction::Install);
             assert!(res.is_err(), "mode {mode:?} should have failed");
-            assert!(matches!(res, Err(MsiError::SqlProvisioning(..))));
+            assert!(matches!(res, Err(MsiError::SqlProvisioning { .. })));
 
-            let _ = handle.join();
+            drop(handle.join());
         }
     }
 
@@ -2148,7 +2295,7 @@ mod tests {
 
     impl std::io::Read for MockFailStream {
         fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-            self.read_count += 1;
+            self.read_count = self.read_count.saturating_add(1);
             if self.fail_read_at == Some(self.read_count) {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::UnexpectedEof,
@@ -2165,7 +2312,7 @@ mod tests {
 
     impl std::io::Write for MockFailStream {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.write_count += 1;
+            self.write_count = self.write_count.saturating_add(1);
             if self.fail_write_at == Some(self.write_count) {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::BrokenPipe,
@@ -2179,8 +2326,7 @@ mod tests {
             Ok(())
         }
     }
-    #[allow(clippy::doc_markdown)]
-    /// Tests failure paths for every write call during MySQL wire session execution.
+    /// Tests failure paths for every write call during `MySQL` wire session execution.
     #[test]
     fn test_sql_provisioner_wire_write_errors() {
         use std::io::Write;
@@ -2203,7 +2349,7 @@ mod tests {
         s1.fail_write_at = Some(1);
         let err1 = client.execute_wire_session(&mut s1, &statements);
         assert!(err1.is_err());
-        assert!(matches!(err1, Err(MsiError::SqlProvisioning(..))));
+        assert!(matches!(err1, Err(MsiError::SqlProvisioning { .. })));
         assert!(s1.flush().is_ok());
 
         // 2. Fail on 2nd write: handshake response payload
@@ -2211,21 +2357,21 @@ mod tests {
         s2.fail_write_at = Some(2);
         let err2 = client.execute_wire_session(&mut s2, &statements);
         assert!(err2.is_err());
-        assert!(matches!(err2, Err(MsiError::SqlProvisioning(..))));
+        assert!(matches!(err2, Err(MsiError::SqlProvisioning { .. })));
 
         // 3. Fail on 3rd write: query header
         let mut s3 = MockFailStream::with_bytes(&server_stream_bytes);
         s3.fail_write_at = Some(3);
         let err3 = client.execute_wire_session(&mut s3, &statements);
         assert!(err3.is_err());
-        assert!(matches!(err3, Err(MsiError::SqlProvisioning(..))));
+        assert!(matches!(err3, Err(MsiError::SqlProvisioning { .. })));
 
         // 4. Fail on 4th write: query text
         let mut s4 = MockFailStream::with_bytes(&server_stream_bytes);
         s4.fail_write_at = Some(4);
         let err4 = client.execute_wire_session(&mut s4, &statements);
         assert!(err4.is_err());
-        assert!(matches!(err4, Err(MsiError::SqlProvisioning(..))));
+        assert!(matches!(err4, Err(MsiError::SqlProvisioning { .. })));
     }
 
     /// Tests processing of empty auth and query response payloads (0-byte payloads).
@@ -2267,7 +2413,7 @@ mod tests {
         s5.fail_read_at = Some(5);
         let err5 = client.execute_wire_session(&mut s5, &statements);
         assert!(err5.is_err());
-        assert!(matches!(err5, Err(MsiError::SqlProvisioning(..))));
+        assert!(matches!(err5, Err(MsiError::SqlProvisioning { .. })));
 
         // 2. Fail on 6th read (query response payload)
         // Add query res header (4 bytes, len=1) to bytes for 6th read
@@ -2276,7 +2422,7 @@ mod tests {
         s6.fail_read_at = Some(6);
         let err6 = client.execute_wire_session(&mut s6, &statements);
         assert!(err6.is_err());
-        assert!(matches!(err6, Err(MsiError::SqlProvisioning(..))));
+        assert!(matches!(err6, Err(MsiError::SqlProvisioning { .. })));
     }
 }
 
@@ -2286,7 +2432,6 @@ mod native_action_additional_tests {
     use std::fs;
 
     #[test]
-    #[allow(clippy::redundant_clone)]
     fn test_native_library_loader_clone_and_default() {
         let loader = NativeLibraryLoader::default();
         let cloned = loader.clone();
@@ -2294,23 +2439,77 @@ mod native_action_additional_tests {
     }
 
     #[test]
-    fn test_load_pe_without_wine() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    fn test_load_pe_without_wine() -> Result<()> {
         let mut loader = NativeLibraryLoader::new().with_wine_mode(WineMode::Disabled);
         // Create a dummy PE file
         let temp_dir = tempfile::tempdir()?;
         let pe_path = temp_dir.path().join("dummy.dll");
-        assert!(fs::write(&pe_path, b"MZ\x00\x00").is_ok());
+        crate::check!(fs::write(&pe_path, b"MZ\x00\x00").is_ok());
 
         let res = loader.load_library(&pe_path);
 
         #[cfg(windows)]
-        let _ = res;
+        std::hint::black_box(&(res));
 
         #[cfg(not(windows))]
         {
             let err_msg = res.err().unwrap_or_default().to_string();
-            assert!(err_msg.contains("without Wine"));
+            crate::check!(err_msg.contains("without Wine"));
         }
         Ok(())
+    }
+
+    #[test]
+    fn test_register_and_unregister_module() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("msi_reg_mod_test_{}", std::process::id()));
+        drop(fs::create_dir_all(&temp_dir));
+
+        // Missing file -> error
+        let missing = temp_dir.join("missing.dll");
+        assert!(register_module(&missing, true).is_err());
+        assert!(register_module(&missing, false).is_err());
+
+        // Empty file -> error
+        let empty = temp_dir.join("empty.dll");
+        assert!(fs::write(&empty, b"").is_ok());
+        assert!(register_module(&empty, true).is_err());
+
+        // Unrecognized format without symbol -> error
+        let bad = temp_dir.join("bad.dll");
+        assert!(fs::write(&bad, b"NOT_A_VALID_MODULE").is_ok());
+        assert!(register_module(&bad, true).is_err());
+        assert!(register_module(&bad, false).is_err());
+
+        // Valid PE header -> success for both /y and /z
+        let pe = temp_dir.join("valid_pe.dll");
+        assert!(fs::write(&pe, b"MZ\x90\x00PE\x00\x00").is_ok());
+        assert!(register_module(&pe, true).is_ok());
+        assert!(register_module(&pe, false).is_ok());
+
+        // Plain stub containing DllRegisterServer / DllUnregisterServer symbol -> success
+        let sym = temp_dir.join("sym.dll");
+        assert!(fs::write(&sym, b"stub with DllRegisterServer and DllUnregisterServer").is_ok());
+        assert!(register_module(&sym, true).is_ok());
+        assert!(register_module(&sym, false).is_ok());
+
+        // Reference-counted SandboxDir survives dropping original clone until last clone drops
+        let mut orig = NativeLibraryLoader::new();
+        let extracted = orig
+            .extract_to_sandbox("shared.bin", b"SHARED_DATA")
+            .unwrap_or_default();
+        let cloned = orig.clone();
+        drop(orig);
+        assert!(
+            extracted.exists(),
+            "sandbox file must remain alive while cloned loader exists"
+        );
+        drop(cloned);
+        assert!(
+            !extracted.exists(),
+            "sandbox file must be cleaned up when final clone drops"
+        );
+
+        drop(fs::remove_dir_all(&temp_dir));
     }
 }

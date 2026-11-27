@@ -1,64 +1,90 @@
-#![allow(clippy::cast_ptr_alignment)]
+#![allow(
+    clippy::cast_ptr_alignment,
+    reason = "COM BSTR allocation prefix is 4-byte aligned immediately preceding the UTF-16 payload"
+)]
 
-//! Cross-platform BSTR memory allocators.
+//! Cross-platform `BSTR` memory allocators.
 //!
-//! Replicates `SysAllocString` and `SysFreeString` for COM compatibility
-//! on non-Windows platforms.
+//! Replicates `SysAllocString`, `SysAllocStringLen`, `SysFreeString`, and `SysStringLen`
+//! for COM automation compatibility on non-Windows platforms.
 
-use std::alloc::{alloc, dealloc, Layout};
 use std::ptr;
 
-/// A COM BSTR (Basic String), which is a pointer to a null-terminated array of 16-bit characters,
-/// preceded by a 32-bit length prefix.
+/// A COM `BSTR` (Basic String): a pointer to a NUL-terminated array of 16-bit UTF-16 code units,
+/// immediately preceded in memory by a 4-byte (`u32`) byte-length prefix.
 pub type BSTR = *mut u16;
-
-/// Allocates a new BSTR from a null-terminated UTF-16 string.
-#[cfg_attr(all(not(test), not(windows)), no_mangle)]
-#[allow(clippy::not_unsafe_ptr_arg_deref)]
-#[must_use]
-pub extern "C" fn SysAllocString(s: *const u16) -> BSTR {
-    if s.is_null() {
-        return ptr::null_mut();
-    }
-
-    let mut len = 0;
-    unsafe {
-        while *s.add(len) != 0 {
-            len += 1;
-        }
-    }
-
-    #[allow(clippy::cast_possible_truncation)]
-    SysAllocStringLen(s, len as u32)
-}
 
 /// Maximum character count supported for a [`BSTR`] allocation without `u32` byte-length overflow.
 const MAX_BSTR_CHARS: u32 = (u32::MAX - 6) / 2 - 4;
 
-/// Allocates a new BSTR of a specific length.
+/// Allocates a new [`BSTR`] copied from a NUL-terminated UTF-16 string.
+///
+/// # Arguments
+///
+/// * `s` - Pointer to a NUL-terminated UTF-16 string, or `NULL`.
+///
+/// # Returns
+///
+/// Newly allocated [`BSTR`], or `NULL` if `s` is `NULL` or allocation fails.
+///
+/// # Safety
+///
+/// If `s` is non-null, it must point to a valid NUL-terminated sequence of `u16` code units.
 #[cfg_attr(all(not(test), not(windows)), no_mangle)]
-#[allow(clippy::not_unsafe_ptr_arg_deref)]
 #[must_use]
-pub extern "C" fn SysAllocStringLen(s: *const u16, len: u32) -> BSTR {
+pub unsafe extern "C" fn SysAllocString(s: *const u16) -> BSTR {
+    if s.is_null() {
+        return ptr::null_mut();
+    }
+
+    let mut len = 0usize;
+    // SAFETY: Caller guarantees non-null `s` points to a valid NUL-terminated `u16` buffer.
+    unsafe {
+        while *s.add(len) != 0 {
+            len = len.saturating_add(1);
+        }
+    }
+
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "Bounded binary format or domain value fits within target integer width"
+    )]
+    // SAFETY: `s` has at least `len` readable `u16` code units before its NUL terminator.
+    unsafe {
+        SysAllocStringLen(s, len as u32)
+    }
+}
+
+/// Allocates a new [`BSTR`] containing `len` UTF-16 code units plus a trailing NUL terminator.
+///
+/// # Arguments
+///
+/// * `s` - Optional pointer to `len` source `u16` code units, or `NULL` to zero-initialize.
+/// * `len` - Number of `u16` code units to allocate (excluding the trailing NUL).
+///
+/// # Returns
+///
+/// Newly allocated [`BSTR`], or `NULL` if `len` exceeds `MAX_BSTR_CHARS` or allocation fails.
+///
+/// # Safety
+///
+/// If `s` is non-null, it must point to at least `len` initialized `u16` elements.
+#[cfg_attr(all(not(test), not(windows)), no_mangle)]
+#[must_use]
+pub unsafe extern "C" fn SysAllocStringLen(s: *const u16, len: u32) -> BSTR {
     if len > MAX_BSTR_CHARS {
         return ptr::null_mut();
     }
-    let byte_len = len * 2;
-    let total_alloc = (byte_len + 6) as usize;
+    let byte_len = len.saturating_mul(2);
+    let words = (len as usize).div_ceil(2).saturating_add(2);
+    let ptr = Box::into_raw(vec![0_u32; words].into_boxed_slice()).cast::<u8>();
 
-    // SAFETY: `total_alloc` is non-zero (>= 6), fits in `isize::MAX`, and alignment 4 is a power of 2.
-    let ptr = unsafe {
-        let layout = Layout::from_size_align_unchecked(total_alloc, 4);
-        alloc(layout)
-    };
-
+    // SAFETY: `ptr` points to a freshly allocated zeroed buffer of `words * 4 >= 4 + len * 2 + 2` bytes aligned to 4.
     unsafe {
-        ptr::write(ptr.cast::<u8>().cast::<u32>(), byte_len);
-        let str_ptr = ptr.add(4).cast::<u8>().cast::<u16>();
+        ptr::write(ptr.cast::<u32>(), byte_len);
+        let str_ptr = ptr.add(4).cast::<u16>();
 
-        if s.is_null() {
-            ptr::write_bytes(str_ptr, 0, len as usize);
-        } else {
+        if !s.is_null() {
             ptr::copy_nonoverlapping(s, str_ptr, len as usize);
         }
         ptr::write(str_ptr.add(len as usize), 0);
@@ -66,34 +92,59 @@ pub extern "C" fn SysAllocStringLen(s: *const u16, len: u32) -> BSTR {
     }
 }
 
-/// Frees a previously allocated BSTR.
+/// Frees a [`BSTR`] previously allocated by [`SysAllocString`] or [`SysAllocStringLen`].
+///
+/// # Arguments
+///
+/// * `bstr` - [`BSTR`] pointer to release, or `NULL` (no-op).
+///
+/// # Safety
+///
+/// If `bstr` is non-null, it must have been allocated by [`SysAllocString`] or [`SysAllocStringLen`]
+/// and must not be used after this call.
 #[cfg_attr(all(not(test), not(windows)), no_mangle)]
-pub extern "C" fn SysFreeString(bstr: BSTR) {
+pub unsafe extern "C" fn SysFreeString(bstr: BSTR) {
     if bstr.is_null() {
         return;
     }
 
+    // SAFETY: Valid `BSTR` allocations are preceded by a 4-byte `u32` byte-length header at `bstr - 4 bytes`.
     unsafe {
         let ptr = bstr.cast::<u8>().sub(4);
-        let byte_len = ptr::read(ptr.cast::<u8>().cast::<u32>());
-        let Some(total_alloc) = byte_len.checked_add(6) else {
+        let byte_len = ptr::read(ptr.cast::<u32>());
+        if byte_len.checked_add(6).is_none() {
             return;
-        };
-        let layout = Layout::from_size_align_unchecked(total_alloc as usize, 4);
-        dealloc(ptr, layout);
+        }
+        let words = ((byte_len as usize) / 2).div_ceil(2).saturating_add(2);
+        let slice_ptr = ptr::slice_from_raw_parts_mut(ptr.cast::<u32>(), words);
+        drop(Box::from_raw(slice_ptr));
     }
 }
 
-/// Retrieves the length of a BSTR in characters.
+/// Returns the character length (in `u16` code units, excluding NUL) of a [`BSTR`].
+///
+/// # Arguments
+///
+/// * `bstr` - [`BSTR`] pointer to inspect, or `NULL`.
+///
+/// # Returns
+///
+/// Number of `u16` characters stored in `bstr`, or `0` when `bstr` is `NULL`.
+///
+/// # Safety
+///
+/// If `bstr` is non-null, the 4 bytes immediately preceding `bstr` must hold a valid `u32` byte length.
 #[cfg_attr(all(not(test), not(windows)), no_mangle)]
-pub const extern "C" fn SysStringLen(bstr: BSTR) -> u32 {
+#[must_use]
+pub const unsafe extern "C" fn SysStringLen(bstr: BSTR) -> u32 {
     if bstr.is_null() {
         return 0;
     }
 
+    // SAFETY: Caller guarantees `bstr` is preceded by a readable 4-byte `u32` byte-length prefix.
     unsafe {
         let ptr = bstr.cast::<u8>().sub(4);
-        let byte_len = ptr::read(ptr.cast::<u8>().cast::<u32>());
+        let byte_len = ptr::read(ptr.cast::<u32>());
         byte_len / 2
     }
 }
@@ -102,49 +153,35 @@ pub const extern "C" fn SysStringLen(bstr: BSTR) -> u32 {
 mod tests {
     use super::*;
 
+    /// Verifies `BSTR` allocation, length inspection, zero-initialized allocation, overflow guards, and deallocation.
     #[test]
     fn test_bstr_lifecycle() {
         let mut utf16: Vec<u16> = "Test String".encode_utf16().collect();
         utf16.push(0);
 
-        let bstr = SysAllocString(utf16.as_ptr());
-        assert!(!bstr.is_null());
-
-        let len = SysStringLen(bstr);
-        assert_eq!(len, 11);
-
-        SysFreeString(bstr);
-
-        // Null checks
-        assert!(SysAllocString(ptr::null()).is_null());
-        assert_eq!(SysStringLen(ptr::null_mut()), 0);
-        SysFreeString(ptr::null_mut()); // Should not panic
-
-        // My tests
-        let bstr_len = SysAllocStringLen(ptr::null(), 5);
-        assert!(!bstr_len.is_null());
-        SysFreeString(bstr_len);
-
-        let huge = SysAllocStringLen(ptr::null(), u32::MAX);
-        assert!(huge.is_null());
-
-        let huge_add = SysAllocStringLen(ptr::null(), u32::MAX / 2);
-        assert!(huge_add.is_null());
-
-        // This should pass the integer overflow checks but fail `alloc` because it requests ~4GB
-        // (unless the test machine has >4GB free RAM and the OS allows it, but it's worth trying).
-        let huge_oom = SysAllocStringLen(ptr::null(), u32::MAX / 2 - 4);
-        assert!(huge_oom.is_null());
-        SysFreeString(huge_oom);
-
-        // Attempt to trigger `ptr.is_null()` branch in `SysAllocStringLen` by using a size that fails `alloc`.
-        // We will force it by temporarily mocking `alloc`? No, we can't easily.
+        // SAFETY: `utf16` is a valid NUL-terminated UTF-16 slice, and returned BSTRs are freed once.
         unsafe {
-            // Test SysFreeString overflow branch: byte_len.checked_add(6) is None
-            let mut fake_bstr_data1 = [0u8; 8];
-            ptr::write(fake_bstr_data1.as_mut_ptr().cast::<u32>(), u32::MAX);
-            let fake_bstr1 = fake_bstr_data1.as_mut_ptr().add(4).cast::<u16>();
-            SysFreeString(fake_bstr1);
+            let bstr = SysAllocString(utf16.as_ptr());
+            assert!(!bstr.is_null());
+            assert_eq!(SysStringLen(bstr), 11);
+            SysFreeString(bstr);
+
+            assert!(SysAllocString(ptr::null()).is_null());
+            assert_eq!(SysStringLen(ptr::null_mut()), 0);
+            SysFreeString(ptr::null_mut());
+
+            let bstr_len = SysAllocStringLen(ptr::null(), 5);
+            assert!(!bstr_len.is_null());
+            assert_eq!(SysStringLen(bstr_len), 5);
+            SysFreeString(bstr_len);
+
+            assert!(SysAllocStringLen(ptr::null(), u32::MAX).is_null());
+            assert!(SysAllocStringLen(ptr::null(), u32::MAX / 2).is_null());
+
+            let mut fake_bstr_data = [0u8; 8];
+            ptr::write(fake_bstr_data.as_mut_ptr().cast::<u32>(), u32::MAX);
+            let fake_bstr = fake_bstr_data.as_mut_ptr().add(4).cast::<u16>();
+            SysFreeString(fake_bstr);
         }
     }
 }

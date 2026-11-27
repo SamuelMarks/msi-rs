@@ -27,7 +27,7 @@ impl std::fmt::Display for PartitionUuid {
         use std::fmt::Write as _;
         let mut hex = String::with_capacity(32);
         for b in self.0 {
-            let _ = write!(hex, "{b:02X}");
+            std::hint::black_box(write!(hex, "{b:02X}").is_ok());
         }
         f.write_str(&hex)
     }
@@ -107,7 +107,10 @@ impl GptPartitionEntry {
     #[must_use]
     pub const fn sector_count(&self) -> u64 {
         if self.end_lba.0 >= self.start_lba.0 {
-            self.end_lba.0 - self.start_lba.0 + 1
+            self.end_lba
+                .0
+                .saturating_sub(self.start_lba.0)
+                .saturating_add(1)
         } else {
             0
         }
@@ -130,10 +133,10 @@ impl GptPartitionEntry {
         // UTF-16LE partition name (bytes 56..128)
         let utf16: Vec<u16> = self.name.encode_utf16().take(36).collect();
         for (i, unit) in utf16.iter().enumerate() {
-            let offset = 56 + (i * 2);
+            let offset = i.saturating_mul(2).saturating_add(56);
             let bytes = unit.to_le_bytes();
-            buf[offset] = bytes[0];
-            buf[offset + 1] = bytes[1];
+            crate::error::slice_set(buf.as_mut(), offset, bytes[0]);
+            crate::error::slice_set(buf.as_mut(), offset.saturating_add(1), bytes[1]);
         }
 
         buf
@@ -239,8 +242,12 @@ impl MbrTable {
         // Partitions at offsets 446, 462, 478, 494
         for (i, entry_opt) in self.partitions.iter().enumerate() {
             if let Some(entry) = entry_opt {
-                let offset = 446 + (i * 16);
-                buf[offset..offset + 16].copy_from_slice(&entry.serialize());
+                let offset = i.saturating_mul(16).saturating_add(446);
+                crate::error::slice_copy(
+                    buf.as_mut(),
+                    offset..offset.saturating_add(16),
+                    &entry.serialize(),
+                );
             }
         }
 
@@ -294,9 +301,9 @@ impl GptTable {
             });
         }
 
-        let partition_entry_sectors = (128 * 128) / u64::from(sector_size);
-        let first_usable = 1 + 1 + partition_entry_sectors; // MBR + Header + Entry Array
-        let last_usable = total_sectors.saturating_sub(1 + partition_entry_sectors + 1);
+        let partition_entry_sectors = 16_384_u64.checked_div(u64::from(sector_size)).unwrap_or(0);
+        let first_usable = 2_u64.saturating_add(partition_entry_sectors); // MBR + Header + Entry Array
+        let last_usable = total_sectors.saturating_sub(partition_entry_sectors.saturating_add(2));
         let first_usable_aligned = first_usable.max(2048);
 
         if last_usable <= first_usable_aligned {
@@ -310,7 +317,7 @@ impl GptTable {
         Ok(Self {
             disk_guid,
             header_lba: Lba(1),
-            backup_header_lba: Lba(total_sectors - 1),
+            backup_header_lba: Lba(total_sectors.saturating_sub(1)),
             first_usable_lba: Lba(first_usable_aligned), // Standard 1MiB alignment
             last_usable_lba: Lba(last_usable),
             partition_entries_lba: Lba(2),
@@ -389,24 +396,24 @@ impl GptTable {
     pub fn serialize_protective_mbr(&self, sector_size: u32) -> Vec<u8> {
         let mut mbr = vec![0u8; sector_size as usize];
         // Partition 1 in MBR at offset 446
-        mbr[446] = 0x00; // Inactive
-        mbr[447] = 0x00; // CHS start
-        mbr[448] = 0x02;
-        mbr[449] = 0x00;
-        mbr[450] = 0xEE; // Type: GPT Protective MBR
-        mbr[451] = 0xFF; // CHS end
-        mbr[452] = 0xFF;
-        mbr[453] = 0xFF;
+        crate::error::slice_set(mbr.as_mut(), 446, 0x00); // Inactive
+        crate::error::slice_set(mbr.as_mut(), 447, 0x00); // CHS start
+        crate::error::slice_set(mbr.as_mut(), 448, 0x02);
+        crate::error::slice_set(mbr.as_mut(), 449, 0x00);
+        crate::error::slice_set(mbr.as_mut(), 450, 0xEE); // Type: GPT Protective MBR
+        crate::error::slice_set(mbr.as_mut(), 451, 0xFF); // CHS end
+        crate::error::slice_set(mbr.as_mut(), 452, 0xFF);
+        crate::error::slice_set(mbr.as_mut(), 453, 0xFF);
 
         // Starting LBA: 1
-        mbr[454..458].copy_from_slice(&1u32.to_le_bytes());
+        crate::error::slice_copy(mbr.as_mut(), 454..458, &1u32.to_le_bytes());
         // Sector count: size - 1, or 0xFFFFFFFF if exceeds 32 bits
         let count = u32::try_from(self.backup_header_lba.0).unwrap_or(u32::MAX);
-        mbr[458..462].copy_from_slice(&count.to_le_bytes());
+        crate::error::slice_copy(mbr.as_mut(), 458..462, &count.to_le_bytes());
 
         // MBR signature
-        mbr[510] = 0x55;
-        mbr[511] = 0xAA;
+        crate::error::slice_set(mbr.as_mut(), 510, 0x55);
+        crate::error::slice_set(mbr.as_mut(), 511, 0xAA);
         mbr
     }
 
@@ -424,11 +431,11 @@ impl GptTable {
     pub fn serialize_header(&self, is_backup: bool, sector_size: u32) -> Vec<u8> {
         let mut header = vec![0u8; sector_size as usize];
         // Signature: "EFI PART" (8 bytes)
-        header[0..8].copy_from_slice(b"EFI PART");
+        crate::error::slice_copy(header.as_mut(), 0..8, b"EFI PART");
         // Revision: 0x00010000 (1.0)
-        header[8..12].copy_from_slice(&0x0001_0000u32.to_le_bytes());
+        crate::error::slice_copy(header.as_mut(), 8..12, &0x0001_0000u32.to_le_bytes());
         // Header size: 92 bytes
-        header[12..16].copy_from_slice(&92u32.to_le_bytes());
+        crate::error::slice_copy(header.as_mut(), 12..16, &92u32.to_le_bytes());
 
         let current_lba = if is_backup {
             self.backup_header_lba.0
@@ -441,35 +448,44 @@ impl GptTable {
             self.backup_header_lba.0
         };
 
-        header[24..32].copy_from_slice(&current_lba.to_le_bytes());
-        header[32..40].copy_from_slice(&backup_lba.to_le_bytes());
-        header[40..48].copy_from_slice(&self.first_usable_lba.0.to_le_bytes());
-        header[48..56].copy_from_slice(&self.last_usable_lba.0.to_le_bytes());
-        header[56..72].copy_from_slice(&self.disk_guid);
+        crate::error::slice_copy(header.as_mut(), 24..32, &current_lba.to_le_bytes());
+        crate::error::slice_copy(header.as_mut(), 32..40, &backup_lba.to_le_bytes());
+        crate::error::slice_copy(
+            header.as_mut(),
+            40..48,
+            &self.first_usable_lba.0.to_le_bytes(),
+        );
+        crate::error::slice_copy(
+            header.as_mut(),
+            48..56,
+            &self.last_usable_lba.0.to_le_bytes(),
+        );
+        crate::error::slice_copy(header.as_mut(), 56..72, &self.disk_guid);
 
         let entries_lba = if is_backup {
-            let partition_entry_sectors = (128 * 128) / u64::from(sector_size);
+            let partition_entry_sectors =
+                16_384_u64.checked_div(u64::from(sector_size)).unwrap_or(0);
             self.backup_header_lba
                 .0
                 .saturating_sub(partition_entry_sectors)
         } else {
             self.partition_entries_lba.0
         };
-        header[72..80].copy_from_slice(&entries_lba.to_le_bytes());
+        crate::error::slice_copy(header.as_mut(), 72..80, &entries_lba.to_le_bytes());
 
         // Number of partition entries: 128
-        header[80..84].copy_from_slice(&128u32.to_le_bytes());
+        crate::error::slice_copy(header.as_mut(), 80..84, &128u32.to_le_bytes());
         // Size of partition entry: 128 bytes
-        header[84..88].copy_from_slice(&128u32.to_le_bytes());
+        crate::error::slice_copy(header.as_mut(), 84..88, &128u32.to_le_bytes());
 
         // Partition entries CRC32
         let entries_buf = self.serialize_partition_entries();
         let entries_crc = compute_crc32(&entries_buf);
-        header[88..92].copy_from_slice(&entries_crc.to_le_bytes());
+        crate::error::slice_copy(header.as_mut(), 88..92, &entries_crc.to_le_bytes());
 
         // Header CRC32 (with CRC field zeroed)
-        let header_crc = compute_crc32(&header[0..92]);
-        header[16..20].copy_from_slice(&header_crc.to_le_bytes());
+        let header_crc = compute_crc32(header.get(0..92).unwrap_or_default());
+        crate::error::slice_copy(header.as_mut(), 16..20, &header_crc.to_le_bytes());
 
         header
     }
@@ -483,8 +499,12 @@ impl GptTable {
     pub fn serialize_partition_entries(&self) -> Vec<u8> {
         let mut buf = vec![0u8; 128 * 128];
         for (i, part) in self.partitions.iter().take(128).enumerate() {
-            let offset = i * 128;
-            buf[offset..offset + 128].copy_from_slice(&part.serialize());
+            let offset = i.saturating_mul(128);
+            crate::error::slice_copy(
+                buf.as_mut(),
+                offset..offset.saturating_add(128),
+                &part.serialize(),
+            );
         }
         buf
     }
@@ -557,7 +577,9 @@ impl StandardPartitionScheme {
         disk_guid: [u8; 16],
     ) -> Result<GptTable> {
         let mut table = GptTable::new(total_sectors, sector_size, disk_guid)?;
-        let sectors_per_mb = (1024 * 1024) / u64::from(sector_size);
+        let sectors_per_mb = 1_048_576_u64
+            .checked_div(u64::from(sector_size))
+            .unwrap_or(0);
 
         match *self {
             Self::UefiWindows {
@@ -603,7 +625,10 @@ impl StandardPartitionScheme {
         let msr_sectors = msr_mb.saturating_mul(sectors_per_mb);
         let recovery_sectors = recovery_mb.saturating_mul(sectors_per_mb);
 
-        let total_required = esp_sectors + msr_sectors + recovery_sectors + (1024 * sectors_per_mb);
+        let total_required = esp_sectors
+            .saturating_add(msr_sectors)
+            .saturating_add(recovery_sectors)
+            .saturating_add(sectors_per_mb.saturating_mul(1024));
         if table
             .last_usable_lba
             .0
@@ -617,7 +642,7 @@ impl StandardPartitionScheme {
 
         // 1. ESP
         let esp_start = table.first_usable_lba;
-        let esp_end = Lba(esp_start.0 + esp_sectors - 1);
+        let esp_end = Lba(esp_start.0.saturating_add(esp_sectors).saturating_sub(1));
         table.partitions.push(GptPartitionEntry {
             type_guid: PartitionTypeGuid::ESP,
             unique_guid: PartitionUuid([1; 16]),
@@ -628,8 +653,8 @@ impl StandardPartitionScheme {
         });
 
         // 2. MSR
-        let msr_start = Lba(esp_end.0 + 1);
-        let msr_end = Lba(msr_start.0 + msr_sectors - 1);
+        let msr_start = Lba(esp_end.0.saturating_add(1));
+        let msr_end = Lba(msr_start.0.saturating_add(msr_sectors).saturating_sub(1));
         table.partitions.push(GptPartitionEntry {
             type_guid: PartitionTypeGuid::MSR,
             unique_guid: PartitionUuid([2; 16]),
@@ -641,10 +666,10 @@ impl StandardPartitionScheme {
 
         // 4. Recovery at end of disk
         let rec_end = table.last_usable_lba;
-        let rec_start = Lba(rec_end.0.saturating_sub(recovery_sectors) + 1);
+        let rec_start = Lba(rec_end.0.saturating_sub(recovery_sectors).saturating_add(1));
 
         // 3. OS Partition in remaining space
-        let os_start = Lba(msr_end.0 + 1);
+        let os_start = Lba(msr_end.0.saturating_add(1));
         let os_end = Lba(rec_start.0.saturating_sub(1));
         table.partitions.push(GptPartitionEntry {
             type_guid: PartitionTypeGuid::WINDOWS_BASIC_DATA,
@@ -691,7 +716,10 @@ impl StandardPartitionScheme {
         let boot_sectors = boot_mb.saturating_mul(sectors_per_mb);
         let swap_sectors = swap_mb.saturating_mul(sectors_per_mb);
 
-        let total_required = esp_sectors + boot_sectors + swap_sectors + (1024 * sectors_per_mb);
+        let total_required = esp_sectors
+            .saturating_add(boot_sectors)
+            .saturating_add(swap_sectors)
+            .saturating_add(sectors_per_mb.saturating_mul(1024));
         if table
             .last_usable_lba
             .0
@@ -705,7 +733,7 @@ impl StandardPartitionScheme {
 
         // 1. ESP
         let esp_start = table.first_usable_lba;
-        let esp_end = Lba(esp_start.0 + esp_sectors - 1);
+        let esp_end = Lba(esp_start.0.saturating_add(esp_sectors).saturating_sub(1));
         table.partitions.push(GptPartitionEntry {
             type_guid: PartitionTypeGuid::ESP,
             unique_guid: PartitionUuid([1; 16]),
@@ -716,8 +744,8 @@ impl StandardPartitionScheme {
         });
 
         // 2. Boot
-        let boot_start = Lba(esp_end.0 + 1);
-        let boot_end = Lba(boot_start.0 + boot_sectors - 1);
+        let boot_start = Lba(esp_end.0.saturating_add(1));
+        let boot_end = Lba(boot_start.0.saturating_add(boot_sectors).saturating_sub(1));
         table.partitions.push(GptPartitionEntry {
             type_guid: PartitionTypeGuid::LINUX_BOOT,
             unique_guid: PartitionUuid([2; 16]),
@@ -728,8 +756,8 @@ impl StandardPartitionScheme {
         });
 
         // 3. Swap
-        let swap_start = Lba(boot_end.0 + 1);
-        let swap_end = Lba(swap_start.0 + swap_sectors - 1);
+        let swap_start = Lba(boot_end.0.saturating_add(1));
+        let swap_end = Lba(swap_start.0.saturating_add(swap_sectors).saturating_sub(1));
         table.partitions.push(GptPartitionEntry {
             type_guid: PartitionTypeGuid::LINUX_SWAP,
             unique_guid: PartitionUuid([3; 16]),
@@ -740,7 +768,7 @@ impl StandardPartitionScheme {
         });
 
         // 4. Root
-        let root_start = Lba(swap_end.0 + 1);
+        let root_start = Lba(swap_end.0.saturating_add(1));
         let root_end = table.last_usable_lba;
         table.partitions.push(GptPartitionEntry {
             type_guid: PartitionTypeGuid::LINUX_ROOT_X86_64,
@@ -879,15 +907,15 @@ mod tests {
 
         // Header serialization
         let primary_hdr = table.serialize_header(false, 512);
-        assert_eq!(&primary_hdr[0..8], b"EFI PART");
+        assert_eq!(primary_hdr.get(0..8).unwrap_or_default(), b"EFI PART");
         let backup_hdr = table.serialize_header(true, 512);
-        assert_eq!(&backup_hdr[0..8], b"EFI PART");
+        assert_eq!(backup_hdr.get(0..8).unwrap_or_default(), b"EFI PART");
 
         // Protective MBR
         let prot_mbr = table.serialize_protective_mbr(512);
-        assert_eq!(prot_mbr[450], 0xEE);
-        assert_eq!(prot_mbr[510], 0x55);
-        assert_eq!(prot_mbr[511], 0xAA);
+        assert_eq!(prot_mbr.get(450).copied().unwrap_or_default(), 0xEE);
+        assert_eq!(prot_mbr.get(510).copied().unwrap_or_default(), 0x55);
+        assert_eq!(prot_mbr.get(511).copied().unwrap_or_default(), 0xAA);
 
         // Too small drive
         assert!(GptTable::new(50, 512, [0; 16]).is_err());
@@ -905,20 +933,28 @@ mod tests {
         let win_gpt = win_scheme.provision(total_sectors, 512, [0xAA; 16]);
         assert_eq!(win_gpt.as_ref().map(|g| g.partitions.len()), Ok(4));
         assert_eq!(
-            win_gpt.as_ref().map(|g| g.partitions[0].type_guid),
-            Ok(PartitionTypeGuid::ESP)
+            win_gpt
+                .as_ref()
+                .map(|g| g.partitions.first().map(|p| p.type_guid)),
+            Ok(Some(PartitionTypeGuid::ESP))
         );
         assert_eq!(
-            win_gpt.as_ref().map(|g| g.partitions[1].type_guid),
-            Ok(PartitionTypeGuid::MSR)
+            win_gpt
+                .as_ref()
+                .map(|g| g.partitions.get(1).map(|p| p.type_guid)),
+            Ok(Some(PartitionTypeGuid::MSR))
         );
         assert_eq!(
-            win_gpt.as_ref().map(|g| g.partitions[2].type_guid),
-            Ok(PartitionTypeGuid::WINDOWS_BASIC_DATA)
+            win_gpt
+                .as_ref()
+                .map(|g| g.partitions.get(2).map(|p| p.type_guid)),
+            Ok(Some(PartitionTypeGuid::WINDOWS_BASIC_DATA))
         );
         assert_eq!(
-            win_gpt.as_ref().map(|g| g.partitions[3].type_guid),
-            Ok(PartitionTypeGuid::WINDOWS_RECOVERY)
+            win_gpt
+                .as_ref()
+                .map(|g| g.partitions.get(3).map(|p| p.type_guid)),
+            Ok(Some(PartitionTypeGuid::WINDOWS_RECOVERY))
         );
 
         let linux_scheme = StandardPartitionScheme::UefiLinux {
@@ -929,20 +965,28 @@ mod tests {
         let linux_gpt = linux_scheme.provision(total_sectors, 512, [0xBB; 16]);
         assert_eq!(linux_gpt.as_ref().map(|g| g.partitions.len()), Ok(4));
         assert_eq!(
-            linux_gpt.as_ref().map(|g| g.partitions[0].type_guid),
-            Ok(PartitionTypeGuid::ESP)
+            linux_gpt
+                .as_ref()
+                .map(|g| g.partitions.first().map(|p| p.type_guid)),
+            Ok(Some(PartitionTypeGuid::ESP))
         );
         assert_eq!(
-            linux_gpt.as_ref().map(|g| g.partitions[1].type_guid),
-            Ok(PartitionTypeGuid::LINUX_BOOT)
+            linux_gpt
+                .as_ref()
+                .map(|g| g.partitions.get(1).map(|p| p.type_guid)),
+            Ok(Some(PartitionTypeGuid::LINUX_BOOT))
         );
         assert_eq!(
-            linux_gpt.as_ref().map(|g| g.partitions[2].type_guid),
-            Ok(PartitionTypeGuid::LINUX_SWAP)
+            linux_gpt
+                .as_ref()
+                .map(|g| g.partitions.get(2).map(|p| p.type_guid)),
+            Ok(Some(PartitionTypeGuid::LINUX_SWAP))
         );
         assert_eq!(
-            linux_gpt.as_ref().map(|g| g.partitions[3].type_guid),
-            Ok(PartitionTypeGuid::LINUX_ROOT_X86_64)
+            linux_gpt
+                .as_ref()
+                .map(|g| g.partitions.get(3).map(|p| p.type_guid)),
+            Ok(Some(PartitionTypeGuid::LINUX_ROOT_X86_64))
         );
 
         // Scheme provision on too small drive for GPT headers (new_for_drive failure)

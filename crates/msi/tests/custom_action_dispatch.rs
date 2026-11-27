@@ -9,9 +9,9 @@ use msi::database::tables::record::{FieldValue, Record};
 use msi::error::{MsiError, Result};
 use msi::execution::costing::DiskCostEngine;
 use msi::execution::custom_action::{
-    ERROR_SUCCESS, MSIDB_CUSTOM_ACTION_TYPE_DIRECTORY_EXE, MSIDB_CUSTOM_ACTION_TYPE_DLL,
+    RawMsiHandle, MSIDB_CUSTOM_ACTION_TYPE_DIRECTORY_EXE, MSIDB_CUSTOM_ACTION_TYPE_DLL,
     MSIDB_CUSTOM_ACTION_TYPE_ERROR, MSIDB_CUSTOM_ACTION_TYPE_IN_SCRIPT,
-    MSIDB_CUSTOM_ACTION_TYPE_VBSCRIPT, MSIHANDLE,
+    MSIDB_CUSTOM_ACTION_TYPE_VBSCRIPT,
 };
 use msi::execution::properties::EvaluationContext;
 use msi::execution::transaction::{Transaction, WorkerContext};
@@ -35,21 +35,32 @@ use std::path::PathBuf;
 fn create_test_dir(test_name: &str) -> Result<PathBuf> {
     let dir = std::env::temp_dir().join(format!("msi_ca_test_{test_name}"));
     if dir.exists() {
-        let _ = fs::remove_dir_all(&dir);
+        drop(fs::remove_dir_all(&dir));
     }
     fs::create_dir_all(&dir)?;
     Ok(dir)
 }
 
 /// Native mock custom action entry point function that mutates a property via the C API.
-unsafe extern "system-unwind" fn mock_native_dll_action(h: MSIHANDLE) -> u32 {
+///
+/// # Arguments
+///
+/// * `h` - Active [`RawMsiHandle`] installation session handle.
+///
+/// # Returns
+///
+/// `ERROR_SUCCESS` (`0`) after setting `NATIVE_ACTION_EXECUTED`.
+///
+/// # Safety
+///
+/// `h` must be a valid session handle allocated in the shared MSI handle table.
+unsafe extern "system-unwind" fn mock_native_dll_action(h: RawMsiHandle) -> u32 {
     let name_utf16: Vec<u16> = "NATIVE_ACTION_EXECUTED\0".encode_utf16().collect();
     let val_utf16: Vec<u16> = "SUCCESS_FROM_NATIVE\0".encode_utf16().collect();
     // SAFETY: Valid null-terminated pointers passed to official MSI C API.
-    let _ = unsafe {
+    unsafe {
         msi::execution::custom_action::MsiSetPropertyW(h, name_utf16.as_ptr(), val_utf16.as_ptr())
-    };
-    ERROR_SUCCESS
+    }
 }
 
 /// Tests Type 19 error abort action: halting installation with formatted message when
@@ -89,14 +100,14 @@ fn test_type_19_error_abort_action_conditions() -> Result<()> {
 
     match prep_res1 {
         Err(MsiError::CustomActionFailed { action, reason }) => {
-            assert_eq!(action, "CA_AbortNoLicense");
-            assert_eq!(
+            msi::check_eq!(action, "CA_AbortNoLicense");
+            msi::check_eq!(
                 reason,
                 "You must accept all licenses before installing LibScript CMS."
             );
         }
         other => {
-            assert!(matches!(other, Err(MsiError::CustomActionFailed { .. })));
+            msi::check!(matches!(other, Err(MsiError::CustomActionFailed { .. })));
         }
     }
 
@@ -106,7 +117,7 @@ fn test_type_19_error_abort_action_conditions() -> Result<()> {
     context2.set_property("AGREE_ALL_LICENSES", "1");
     let tx2 = Transaction::new(db, context2, DiskCostEngine::new());
     let prep_res2 = tx2.prepare();
-    assert!(prep_res2.is_ok());
+    msi::check!(prep_res2.is_ok());
 
     Ok(())
 }
@@ -179,12 +190,12 @@ fn test_type_34_and_50_executable_cli_actions() -> Result<()> {
 
     let mut worker = WorkerContext::new();
     let exec_tx = prep_tx.execute(&mut worker)?;
-    let _ = exec_tx.commit(&mut worker)?;
+    exec_tx.commit(&mut worker)?;
 
     // Verify action was executed and logged
-    assert!(worker.has_executed_action("CustomAction(CA_RunCli)"));
+    msi::check!(worker.has_executed_action("CustomAction(CA_RunCli)"));
 
-    let _ = fs::remove_dir_all(&test_dir);
+    drop(fs::remove_dir_all(&test_dir));
     Ok(())
 }
 
@@ -223,10 +234,10 @@ fn test_socket_binding_port_availability_probe() -> Result<()> {
 
     let mut worker = WorkerContext::new();
     let exec_tx = prep_tx.execute(&mut worker)?;
-    let _ = exec_tx.commit(&mut worker)?;
+    exec_tx.commit(&mut worker)?;
 
     // Verify context received port availability properties
-    assert!(worker.has_executed_action("CustomAction(CheckPorts_mysql)"));
+    msi::check!(worker.has_executed_action("CustomAction(CheckPorts_mysql)"));
 
     Ok(())
 }
@@ -271,9 +282,9 @@ fn test_native_dll_action_execution() -> Result<()> {
 
     let prep_tx = tx.prepare()?;
     let exec_tx = prep_tx.execute(&mut worker)?;
-    let _ = exec_tx.commit(&mut worker)?;
+    exec_tx.commit(&mut worker)?;
 
-    assert!(worker.has_executed_action("CustomAction(CA_NativeAction)"));
+    msi::check!(worker.has_executed_action("CustomAction(CA_NativeAction)"));
 
     Ok(())
 }

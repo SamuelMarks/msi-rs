@@ -24,16 +24,20 @@ pub const TCOMP_SHIFT_WINDOW: u16 = 8;
 pub const TCOMP_MASK_WINDOW: u16 = 0x1F00;
 
 /// Compression algorithm and parameters for a Cabinet folder.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, derive_more::Display)]
 pub enum CompressionType {
     /// Uncompressed data.
     #[default]
+    #[display("NONE")]
     None,
     /// MSZIP (Deflate with 2-byte magic frame).
+    #[display("MSZIP")]
     Mszip,
     /// Quantum compression (historical).
+    #[display("Quantum")]
     Quantum,
     /// LZX compression with sliding window size in bits (15 to 21, representing 32KB to 2MB).
+    #[display("LZX:{window_bits}")]
     Lzx {
         /// Window size in bits ($2^{\text{window\_bits}}$ bytes, 15 to 21).
         window_bits: u8,
@@ -149,7 +153,7 @@ impl CfFolder {
     ///
     /// Returns [`MsiError::InvalidCabData`] if the slice is truncated or compression type is invalid.
     pub fn parse(bytes: &[u8], folder_reserve_len: usize) -> Result<(Self, usize)> {
-        let expected_len = 8 + folder_reserve_len;
+        let expected_len = folder_reserve_len.saturating_add(8);
         if bytes.len() < expected_len {
             return Err(MsiError::InvalidCabData {
                 reason: format!(
@@ -159,13 +163,16 @@ impl CfFolder {
             });
         }
 
-        let data_offset = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-        let data_count = u16::from_le_bytes([bytes[4], bytes[5]]);
-        let raw_comp = u16::from_le_bytes([bytes[6], bytes[7]]);
+        let data_offset = crate::error::read_u32_le(bytes, 0);
+        let data_count = crate::error::read_u16_le(bytes, 4);
+        let raw_comp = crate::error::read_u16_le(bytes, 6);
         let compression_type = CompressionType::from_u16(raw_comp)?;
 
         let reserve_data = if folder_reserve_len > 0 {
-            bytes[8..8 + folder_reserve_len].to_vec()
+            bytes
+                .get(8..folder_reserve_len.saturating_add(8))
+                .unwrap_or_default()
+                .to_vec()
         } else {
             Vec::new()
         };
@@ -188,7 +195,7 @@ impl CfFolder {
     /// Byte vector containing the serialized folder.
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(8 + self.reserve_data.len());
+        let mut buf = Vec::with_capacity(self.reserve_data.len().saturating_add(8));
         buf.extend_from_slice(&self.data_offset.to_le_bytes());
         buf.extend_from_slice(&self.data_count.to_le_bytes());
         buf.extend_from_slice(&self.compression_type.to_u16().to_le_bytes());
@@ -210,18 +217,21 @@ mod tests {
             Ok(CompressionType::None)
         );
         assert_eq!(CompressionType::None.to_u16(), TCOMP_TYPE_NONE);
+        assert_eq!(CompressionType::None.to_string(), "NONE");
 
         assert_eq!(
             CompressionType::from_u16(TCOMP_TYPE_MSZIP),
             Ok(CompressionType::Mszip)
         );
         assert_eq!(CompressionType::Mszip.to_u16(), TCOMP_TYPE_MSZIP);
+        assert_eq!(CompressionType::Mszip.to_string(), "MSZIP");
 
         assert_eq!(
             CompressionType::from_u16(TCOMP_TYPE_QUANTUM),
             Ok(CompressionType::Quantum)
         );
         assert_eq!(CompressionType::Quantum.to_u16(), TCOMP_TYPE_QUANTUM);
+        assert_eq!(CompressionType::Quantum.to_string(), "Quantum");
 
         // LZX with 15..=21 bits
         for window in 15..=21 {
@@ -231,6 +241,7 @@ mod tests {
             };
             assert_eq!(expected.to_u16(), raw);
             assert_eq!(CompressionType::from_u16(raw), Ok(expected));
+            assert_eq!(expected.to_string(), format!("LZX:{window}"));
         }
 
         // Invalid LZX window (14 or 22)
@@ -257,11 +268,11 @@ mod tests {
         assert_eq!(parsed_res, Ok((folder, 10)));
 
         // Truncated error
-        assert!(CfFolder::parse(&bytes[0..7], 2).is_err());
+        assert!(CfFolder::parse(bytes.get(0..7).unwrap_or_default(), 2).is_err());
 
         // Invalid compression type error
         let mut bad_comp_bytes = bytes;
-        bad_comp_bytes[6..8].copy_from_slice(&0x000Fu16.to_le_bytes());
+        crate::error::slice_copy(bad_comp_bytes.as_mut(), 6..8, &0x000Fu16.to_le_bytes());
         assert!(CfFolder::parse(&bad_comp_bytes, 2).is_err());
     }
 }

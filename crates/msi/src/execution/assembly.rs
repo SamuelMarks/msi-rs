@@ -23,9 +23,10 @@ impl PublicKeyToken {
     /// Normalized lowercase [`PublicKeyToken`].
     pub fn parse(token: &str) -> Result<Self> {
         if token.len() != 16 || !token.chars().all(|c| c.is_ascii_hexdigit()) {
-            return Err(MsiError::AssemblyError(format!(
-                "Invalid PublicKeyToken: {token}"
-            )));
+            return Err(MsiError::Assembly {
+                assembly: token.to_string(),
+                reason: format!("Invalid PublicKeyToken: {token}"),
+            });
         }
         Ok(Self(token.to_lowercase()))
     }
@@ -94,8 +95,7 @@ impl AssemblyManifest {
     ///
     /// Parsed [`AssemblyManifest`].
     pub fn from_file(path: &std::path::Path) -> Result<Self> {
-        let content = std::fs::read_to_string(path)
-            .map_err(|e| MsiError::Io(crate::error::IoContext::from_string(e.to_string())))?;
+        let content = std::fs::read_to_string(path)?;
         let identity = ManifestXML::parse(&content)?;
         Ok(Self {
             identity,
@@ -122,10 +122,20 @@ impl AssemblyManifest {
         )
     }
 
-    /// Extracts and parses an assembly manifest using a custom extraction function.
+    /// Extracts and parses an assembly manifest from a PE binary using a custom extraction callback.
+    ///
+    /// # Arguments
+    ///
+    /// * `pe_path` - Filesystem path to the Portable Executable (`.dll` or `.exe`) file.
+    /// * `extractor` - Callback invoked on `pe_path` to extract the embedded XML manifest string.
+    ///
+    /// # Returns
+    ///
+    /// Parsed [`AssemblyManifest`] combining the decoded [`ManifestXML`] identity and `pe_path`.
     ///
     /// # Errors
-    /// Returns an error if the manifest extraction or parsing fails.
+    ///
+    /// Returns [`MsiError`] if `extractor` fails to read the manifest resource or [`ManifestXML::parse`] rejects the XML payload.
     pub fn from_pe_file_with_extractor(
         pe_path: &std::path::Path,
         extractor: fn(&std::path::Path) -> Result<String>,
@@ -170,8 +180,9 @@ impl ManifestXML {
         let identity_start = xml_content
             .find("<assemblyIdentity")
             .or_else(|| xml_content.find(":assemblyIdentity"))
-            .ok_or_else(|| {
-                MsiError::SxSError("Manifest missing assemblyIdentity element".to_string())
+            .ok_or_else(|| MsiError::SxS {
+                assembly: "<manifest>".to_string(),
+                reason: "Manifest missing assemblyIdentity element".to_string(),
             })?;
 
         // Adjust start back to the opening bracket if it was a namespaced match
@@ -184,19 +195,23 @@ impl ManifestXML {
         };
 
         let identity_block = &xml_content[bracket_start..];
-        let identity_end = identity_block
-            .find('>')
-            .ok_or_else(|| MsiError::SxSError("Malformed assemblyIdentity element".to_string()))?;
+        let identity_end = identity_block.find('>').ok_or_else(|| MsiError::SxS {
+            assembly: "<manifest>".to_string(),
+            reason: "Malformed assemblyIdentity element".to_string(),
+        })?;
 
         let identity_str = &identity_block[..=identity_end];
 
-        let name = Self::extract_attribute(identity_str, "name").ok_or_else(|| {
-            MsiError::SxSError("assemblyIdentity missing 'name' attribute".to_string())
+        let name = Self::extract_attribute(identity_str, "name").ok_or_else(|| MsiError::SxS {
+            assembly: "<manifest>".to_string(),
+            reason: "assemblyIdentity missing 'name' attribute".to_string(),
         })?;
 
-        let version = Self::extract_attribute(identity_str, "version").ok_or_else(|| {
-            MsiError::SxSError("assemblyIdentity missing 'version' attribute".to_string())
-        })?;
+        let version =
+            Self::extract_attribute(identity_str, "version").ok_or_else(|| MsiError::SxS {
+                assembly: name.clone(),
+                reason: "assemblyIdentity missing 'version' attribute".to_string(),
+            })?;
 
         let public_key_token = Self::extract_attribute(identity_str, "publicKeyToken")
             .and_then(|t| PublicKeyToken::parse(&t).ok());
@@ -226,9 +241,9 @@ impl ManifestXML {
     #[must_use]
     fn extract_attribute(xml: &str, attr: &str) -> Option<String> {
         let pattern = format!("{attr}=\"");
-        let start = xml.find(&pattern)? + pattern.len();
+        let start = xml.find(&pattern)?.saturating_add(pattern.len());
         let end = xml[start..].find('"')?;
-        Some(xml[start..start + end].to_string())
+        Some(xml[start..start.saturating_add(end)].to_string())
     }
 }
 
@@ -261,29 +276,29 @@ pub mod windows_impl {
     pub struct GacBridge;
 
     impl GacBridge {
-        /// Installs a .NET assembly into the GAC using native Fusion APIs.
-        ///
-        /// # Errors
-        /// Returns an `MsiError` if the operation fails.
+        /// Installs a .NET assembly into the GAC using native Fusion (`fusion.dll`) APIs.
         ///
         /// # Arguments
         ///
-        /// * `assembly_path` - The path to the assembly to install.
-        /// * `manifest_path` - Optional manifest path.
+        /// * `assembly_path` - Filesystem path to the `.dll` assembly file to install.
+        /// * `manifest_path` - Optional path to an accompanying `.manifest` XML file validated before installation.
         ///
         /// # Returns
         ///
-        /// Result indicating success or failure.
+        /// `Ok(())` when the assembly is validated and committed to the GAC.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`MsiError::FileNotFound`] if `assembly_path` does not exist, or [`MsiError`] if manifest validation or `IAssemblyCache::InstallAssembly` fails.
         pub fn install_assembly(
             &self,
             assembly_path: &Path,
             manifest_path: Option<&Path>,
         ) -> Result<()> {
             if !assembly_path.exists() {
-                return Err(MsiError::Io(crate::error::IoContext::from_string(format!(
-                    "Assembly file not found: {}",
-                    assembly_path.display()
-                ))));
+                return Err(MsiError::FileNotFound {
+                    path: assembly_path.display().to_string(),
+                });
             }
 
             // Validate manifest if provided
@@ -319,15 +334,18 @@ pub mod windows_impl {
                                 )
                                 .is_ok()
                             {
-                                let _ = FreeLibrary(module);
-                                return Err(MsiError::AssemblyError(format!(
-                                    "IAssemblyCache::InstallAssembly failed: {hr_install:?}"
-                                )));
+                                std::hint::black_box(&(FreeLibrary(module)));
+                                return Err(MsiError::Assembly {
+                                    assembly: assembly_path.display().to_string(),
+                                    reason: format!(
+                                        "IAssemblyCache::InstallAssembly failed: {hr_install:?}"
+                                    ),
+                                });
                             }
                         }
                     }
 
-                    let _ = FreeLibrary(module);
+                    std::hint::black_box(&(FreeLibrary(module)));
                 }
             }
 
@@ -366,15 +384,17 @@ pub mod windows_impl {
                             let asm_cache: IAssemblyCache = std::mem::transmute(asm_cache_ptr);
                             let mut name_u16: Vec<u16> = assembly_name.encode_utf16().collect();
                             name_u16.push(0);
-                            let _ = asm_cache.UninstallAssembly(
-                                0,
-                                PCWSTR::from_raw(name_u16.as_ptr()),
-                                std::ptr::null_mut(),
-                                std::ptr::null_mut(),
+                            std::hint::black_box(
+                                &(asm_cache.UninstallAssembly(
+                                    0,
+                                    PCWSTR::from_raw(name_u16.as_ptr()),
+                                    std::ptr::null_mut(),
+                                    std::ptr::null_mut(),
+                                )),
                             );
                         }
                     }
-                    let _ = FreeLibrary(module);
+                    std::hint::black_box(&(FreeLibrary(module)));
                 }
             }
             Ok(())
@@ -400,10 +420,9 @@ pub mod windows_impl {
         /// Result indicating success or failure.
         pub fn register_manifest(&self, manifest_path: &Path) -> Result<()> {
             if !manifest_path.exists() {
-                return Err(MsiError::Io(crate::error::IoContext::from_string(format!(
-                    "Manifest file not found: {}",
-                    manifest_path.display()
-                ))));
+                return Err(MsiError::FileNotFound {
+                    path: manifest_path.display().to_string(),
+                });
             }
             let _manifest = super::AssemblyManifest::from_file(manifest_path)?;
 
@@ -416,7 +435,7 @@ pub mod windows_impl {
                         // and not in windows-rs, a full integration would define the struct and call it.
                         // We gracefully return success if loaded.
                     }
-                    let _ = FreeLibrary(module);
+                    std::hint::black_box(&(FreeLibrary(module)));
                 }
             }
             Ok(())
@@ -458,29 +477,29 @@ pub mod posix_mock {
     pub struct GacBridge;
 
     impl GacBridge {
-        /// Virtuallizes GAC installation by deploying to `/usr/local/lib/mono/gac`.
-        ///
-        /// # Errors
-        /// Returns an `MsiError` if the operation fails.
+        /// Virtualizes GAC installation by staging the assembly for `/usr/local/lib/mono/gac`.
         ///
         /// # Arguments
         ///
-        /// * `assembly_path` - Path to the `.dll` assembly file on disk.
-        /// * `_manifest_path` - Optional path to the accompanying `.manifest` file.
+        /// * `assembly_path` - Filesystem path to the `.dll` assembly file on disk.
+        /// * `manifest_path` - Optional path to an accompanying `.manifest` XML file validated before staging.
         ///
         /// # Returns
         ///
-        /// `Ok(())` when the assembly is verified and staged.
+        /// `Ok(())` when the assembly and optional manifest are verified and staged.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`MsiError::FileNotFound`] if `assembly_path` does not exist, or [`MsiError`] if `manifest_path` fails manifest parsing.
         pub fn install_assembly(
             &self,
             assembly_path: &Path,
             manifest_path: Option<&Path>,
         ) -> Result<()> {
             if !assembly_path.exists() {
-                return Err(MsiError::Io(crate::error::IoContext::from_string(format!(
-                    "Assembly file not found: {}",
-                    assembly_path.display()
-                ))));
+                return Err(MsiError::FileNotFound {
+                    path: assembly_path.display().to_string(),
+                });
             }
             if let Some(mp) = manifest_path {
                 let _manifest = super::AssemblyManifest::from_file(mp)?;
@@ -531,10 +550,9 @@ pub mod posix_mock {
         /// `Ok(())` when the manifest is validated.
         pub fn register_manifest(&self, manifest_path: &Path) -> Result<()> {
             if !manifest_path.exists() {
-                return Err(MsiError::Io(crate::error::IoContext::from_string(format!(
-                    "Manifest file not found: {}",
-                    manifest_path.display()
-                ))));
+                return Err(MsiError::FileNotFound {
+                    path: manifest_path.display().to_string(),
+                });
             }
             // Ensure manifest is valid before gracefully skipping
             let _manifest = super::AssemblyManifest::from_file(manifest_path)?;
@@ -572,28 +590,28 @@ mod tests {
     use std::path::Path;
 
     #[test]
-    fn test_public_key_token() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    fn test_public_key_token() -> Result<()> {
         let valid = PublicKeyToken::parse("b77a5c561934e089")?;
-        assert_eq!(valid.as_str(), "b77a5c561934e089");
+        crate::check_eq!(valid.as_str(), "b77a5c561934e089");
 
         let invalid_len = PublicKeyToken::parse("12345678");
-        assert!(invalid_len.is_err());
+        crate::check!(invalid_len.is_err());
 
         let invalid_chars = PublicKeyToken::parse("zzzzzzzzzzzzzzzz");
-        assert!(invalid_chars.is_err());
+        crate::check!(invalid_chars.is_err());
         Ok(())
     }
 
     #[test]
-    fn test_from_pe_file_mocked() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    fn test_from_pe_file_mocked() -> Result<()> {
         let valid_path = Path::new("mock_valid_pe.dll");
         let extract_ok =
             |_: &Path| Ok("<assemblyIdentity name=\"App\" version=\"1.0\" />".to_string());
         let asm = AssemblyManifest::from_pe_file_with_extractor(valid_path, extract_ok)?;
-        assert_eq!(asm.identity.name, "App");
+        crate::check_eq!(asm.identity.name, "App");
 
         let invalid_xml_path = Path::new("mock_invalid_xml.dll");
-        assert!(
+        crate::check!(
             AssemblyManifest::from_pe_file_with_extractor(invalid_xml_path, |_| {
                 Ok("<assemblyIdentity name=\"App\"".to_string())
             })
@@ -601,9 +619,12 @@ mod tests {
         );
 
         let extract_err_path = Path::new("mock_err.dll");
-        assert!(
+        crate::check!(
             AssemblyManifest::from_pe_file_with_extractor(extract_err_path, |_| {
-                Err(MsiError::SxSError("Mock extraction error".to_string()))
+                Err(MsiError::SxS {
+                    assembly: "mock_err.dll".to_string(),
+                    reason: "Mock extraction error".to_string(),
+                })
             })
             .is_err()
         );
@@ -618,7 +639,9 @@ mod tests {
 
     #[test]
     fn test_assembly_manifest_from_file() -> Result<()> {
-        assert!(AssemblyManifest::from_file(Path::new("does_not_exist_file_123.txt")).is_err());
+        crate::check!(
+            AssemblyManifest::from_file(Path::new("does_not_exist_file_123.txt")).is_err()
+        );
 
         let temp_dir = tempfile::tempdir()?;
         let valid_manifest = temp_dir.path().join("valid.manifest");
@@ -629,18 +652,18 @@ mod tests {
         fs::write(&valid_manifest, xml.as_bytes())?;
 
         let manifest = AssemblyManifest::from_file(&valid_manifest)?;
-        assert_eq!(manifest.identity.name, "App");
-        assert_eq!(
+        crate::check_eq!(manifest.identity.name, "App");
+        crate::check_eq!(
             manifest.identity.processor_architecture,
             crate::execution::assembly_types::ProcessorArchitecture::Amd64
         );
-        assert_eq!(manifest.path, valid_manifest);
+        crate::check_eq!(manifest.path, valid_manifest);
 
-        assert!(AssemblyManifest::from_file(Path::new("non_existent.manifest")).is_err());
+        crate::check!(AssemblyManifest::from_file(Path::new("non_existent.manifest")).is_err());
 
         let invalid_manifest = temp_dir.path().join("invalid.manifest");
         fs::write(&invalid_manifest, b"INVALID_XML")?;
-        assert!(AssemblyManifest::from_file(&invalid_manifest).is_err());
+        crate::check!(AssemblyManifest::from_file(&invalid_manifest).is_err());
 
         Ok(())
     }
@@ -653,16 +676,16 @@ mod tests {
         </assembly>"#;
 
         let manifest = ManifestXML::parse(valid_xml)?;
-        assert_eq!(manifest.name, "MyAssembly");
-        assert_eq!(manifest.version, "1.0.0.0");
-        assert_eq!(
+        crate::check_eq!(manifest.name, "MyAssembly");
+        crate::check_eq!(manifest.version, "1.0.0.0");
+        crate::check_eq!(
             manifest
                 .public_key_token
                 .as_ref()
                 .map(PublicKeyToken::as_str),
             Some("b77a5c561934e089")
         );
-        assert_eq!(
+        crate::check_eq!(
             manifest.processor_architecture,
             crate::execution::assembly_types::ProcessorArchitecture::Amd64
         );
@@ -678,16 +701,16 @@ mod tests {
         </assembly>"#;
 
         let manifest = ManifestXML::parse(msft_xml)?;
-        assert_eq!(manifest.name, "Microsoft.Windows.Common-Controls");
-        assert_eq!(manifest.version, "6.0.0.0");
-        assert_eq!(
+        crate::check_eq!(manifest.name, "Microsoft.Windows.Common-Controls");
+        crate::check_eq!(manifest.version, "6.0.0.0");
+        crate::check_eq!(
             manifest
                 .public_key_token
                 .as_ref()
                 .map(PublicKeyToken::as_str),
             Some("6595b64144ccf1df")
         );
-        assert_eq!(
+        crate::check_eq!(
             manifest.processor_architecture,
             crate::execution::assembly_types::ProcessorArchitecture::Neutral
         );
@@ -698,8 +721,8 @@ mod tests {
         </ns:assembly>"#;
 
         let manifest2 = ManifestXML::parse(msft_xml_ns2)?;
-        assert_eq!(manifest2.name, "App");
-        assert_eq!(manifest2.version, "1.0");
+        crate::check_eq!(manifest2.name, "App");
+        crate::check_eq!(manifest2.version, "1.0");
 
         Ok(())
     }
@@ -733,13 +756,13 @@ mod tests {
         fs::write(&valid_asm, b"DLLDATA")?;
 
         let bridge = GacBridge;
-        assert!(bridge.install_assembly(&valid_asm, None).is_ok());
-        assert!(bridge.uninstall_assembly("valid, Version=1.0").is_ok());
+        crate::check!(bridge.install_assembly(&valid_asm, None).is_ok());
+        crate::check!(bridge.uninstall_assembly("valid, Version=1.0").is_ok());
 
-        assert!(bridge
+        crate::check!(bridge
             .install_assembly(Path::new("non_existent.dll"), None)
             .is_err());
-        assert!(bridge.uninstall_assembly("").is_err());
+        crate::check!(bridge.uninstall_assembly("").is_err());
         Ok(())
     }
 
@@ -751,25 +774,25 @@ mod tests {
         fs::write(&valid_manifest, xml.as_bytes())?;
 
         let bridge = SxSBridge;
-        assert!(bridge.register_manifest(&valid_manifest).is_ok());
-        assert!(bridge.unregister_manifest("valid.manifest").is_ok());
+        crate::check!(bridge.register_manifest(&valid_manifest).is_ok());
+        crate::check!(bridge.unregister_manifest("valid.manifest").is_ok());
 
-        assert!(bridge
+        crate::check!(bridge
             .register_manifest(Path::new("non_existent.manifest"))
             .is_err());
-        assert!(bridge.unregister_manifest("").is_err());
+        crate::check!(bridge.unregister_manifest("").is_err());
 
         let invalid_manifest = temp_dir.path().join("bad.manifest");
         fs::write(&invalid_manifest, b"INVALID")?;
-        assert!(bridge.register_manifest(&invalid_manifest).is_err());
+        crate::check!(bridge.register_manifest(&invalid_manifest).is_err());
 
         let valid_asm = temp_dir.path().join("valid.dll");
         fs::write(&valid_asm, b"DLLDATA")?;
         let gac = GacBridge;
-        assert!(gac
+        crate::check!(gac
             .install_assembly(&valid_asm, Some(&valid_manifest))
             .is_ok());
-        assert!(gac
+        crate::check!(gac
             .install_assembly(&valid_asm, Some(&invalid_manifest))
             .is_err());
         Ok(())
@@ -782,10 +805,10 @@ mod tests {
         fs::write(&path, b"not a PE file")?;
 
         let res = AssemblyManifest::from_pe_file(&path);
-        assert!(res.is_err());
+        crate::check!(res.is_err());
 
         let missing = AssemblyManifest::from_pe_file(Path::new("not_found.dll"));
-        assert!(missing.is_err());
+        crate::check!(missing.is_err());
         Ok(())
     }
 }

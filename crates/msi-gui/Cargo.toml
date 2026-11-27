@@ -20,3 +20,6 @@ workspace = true
 [dependencies]
 clap = { workspace = true }
 msi = { workspace = true }
+
+[dev-dependencies]
+tempfile = { version = "3.27", default-features = false }

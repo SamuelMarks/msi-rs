@@ -5,14 +5,13 @@
 //! - Standard control definitions, attributes, and runtime states (`controls`).
 //! - Control events, condition dispatching, and event mappings (`events`).
 //! - Pure headless UI state machine engine (`engine`).
-//! - Immediate-mode GUI layout mapping and software rasterizer (`renderer`).
-//! - Wizard styling themes and accessibility metadata (`theme`).
-//! - Alternative terminal TUI interactive wizard (`tui`).
+//! - Immediate-mode DLU-to-pixel layout mapper and pure-Rust RGBA software rasterizer (`renderer`).
+//! - Native desktop windowing runtime, semantic accessibility tree, and X11 presenter (`window`).
+//! - Wizard styling themes and contrast metadata (`theme`).
+//! - Interactive ANSI/VT100 terminal TUI wizard (`tui`) and bare-metal consoles (`console`, `wizard`).
 
 pub mod console;
 pub mod controls;
-pub mod native_dialogs;
-pub use native_dialogs::*;
 pub mod engine;
 pub mod events;
 pub mod font_rasterizer;
@@ -49,21 +48,21 @@ pub use font_rasterizer::{
 pub use layout::{
     DluRect, FontMetrics, PixelRect, DEFAULT_AVERAGE_CHAR_WIDTH, DEFAULT_FONT_HEIGHT,
 };
-pub use renderer::{DisplayBackendType, DrawCommand, EguiLayoutMapper, SoftwareBuffer, UiWidget};
+pub use renderer::{
+    DisplayBackendType, DrawCommand, ImmediateLayoutMapper, SoftwareBuffer, UiWidget,
+};
 pub use theme::{AccessibilityInfo, Color32, WizardStyle, WizardTheme};
 pub use tui::{
     TerminalBuffer, TerminalController, TerminalEvent, TerminalSafetyGuard, TerminalWizard, TuiKey,
 };
 pub use window::{
-    AccessKitBridge, AccessibleNode, AccessibleRole, BackgroundTransactionWorker,
-    GuiDesktopRuntime, GuiHardwareBackend, GuiInputEvent, TransactionProgressTick,
-    TransactionWorkerCommand, WindowConfig, WindowLifecycleEvent,
+    connect_x11_display, AccessibilityTree, AccessibleNode, AccessibleRole,
+    BackgroundTransactionWorker, GuiDesktopRuntime, GuiInputEvent, TransactionProgressTick,
+    TransactionWorkerCommand, WindowConfig, WindowLifecycleEvent, X11DisplaySpec, X11Session,
+    X11Transport,
 };
 pub use wizard::{
     BareMetalInstallationWizard, DiagnosticsLogConsole, DiskSelectionDialog,
     InstallationCompleteDialog, InstallationProgressDialog, LocaleFocusField, LocaleKeyboardDialog,
     PartitionConfirmationDialog, WizardStep,
 };
-pub mod native_controls;
-pub mod native_wrappers;
-pub use native_controls::{DialogMetrics, DialogUnitConverter, NativeControl};

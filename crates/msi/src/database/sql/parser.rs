@@ -73,11 +73,9 @@ impl Parser {
     ///
     /// Parsed SQL AST node, token, or `Ok(())` on match.
     fn next_token(&mut self) -> Option<Token> {
-        (self.pos < self.tokens.len()).then(|| {
-            let tok = self.tokens[self.pos].clone();
-            self.pos += 1;
-            tok
-        })
+        let tok = self.tokens.get(self.pos).cloned()?;
+        self.pos = self.pos.saturating_add(1);
+        Some(tok)
     }
 
     /// Verifies and consumes the expected token.
@@ -166,7 +164,6 @@ impl Parser {
             self.next_token();
             joins.push(crate::database::sql::ast::TableName(self.expect_ident()?));
         }
-        #[allow(clippy::if_then_some_else_none)]
         let where_clause = if matches!(self.peek(), Some(Token::Where)) {
             self.next_token();
             Some(self.parse_expression()?)
@@ -280,7 +277,6 @@ impl Parser {
                 break;
             }
         }
-        #[allow(clippy::if_then_some_else_none)]
         let where_clause = if matches!(self.peek(), Some(Token::Where)) {
             self.next_token();
             Some(self.parse_expression()?)
@@ -304,7 +300,6 @@ impl Parser {
         self.expect(&Token::Delete)?;
         self.expect(&Token::From)?;
         let table = self.expect_ident()?;
-        #[allow(clippy::if_then_some_else_none)]
         let where_clause = if matches!(self.peek(), Some(Token::Where)) {
             self.next_token();
             Some(self.parse_expression()?)
@@ -761,9 +756,12 @@ mod tests {
         let sql_drop = "DROP TABLE T";
         assert!(parse_query(sql_drop).is_ok());
     }
-    #[allow(clippy::cognitive_complexity)]
+
     #[test]
-    #[allow(clippy::similar_names)]
+    #[allow(
+        clippy::similar_names,
+        reason = "Paired domain identifiers (such as ANSI/Wide, source/target, or x/y coordinates) intentionally mirror each other"
+    )]
     fn test_parser_errors() {
         // Empty / leading token error
         assert!(parse_query("").is_err());
@@ -870,7 +868,6 @@ mod tests {
         assert!(format!("{dir:?}").contains("Ascending"), "format check");
 
         let val = SqlValue::Null;
-        #[allow(clippy::redundant_clone)]
         let cloned_val = val.clone();
         assert_eq!(val, cloned_val);
         assert_ne!(val, SqlValue::Parameter);
@@ -885,7 +882,6 @@ mod tests {
             column: crate::database::sql::ast::ColumnName("Col1".to_string()),
             direction: OrderDirection::Ascending,
         };
-        #[allow(clippy::redundant_clone)]
         let cloned_term = term.clone();
         assert_eq!(term, cloned_term);
         assert!(format!("{term:?}").contains("Col1"), "format check");
@@ -898,7 +894,6 @@ mod tests {
             primary_key: true,
             localizable: false,
         };
-        #[allow(clippy::redundant_clone)]
         let cloned_col = col_def.clone();
         assert_eq!(col_def, cloned_col);
         assert!(format!("{col_def:?}").contains("Col1"), "format check");
@@ -907,7 +902,6 @@ mod tests {
             column: crate::database::sql::ast::ColumnName("Col1".to_string()),
             negated: false,
         };
-        #[allow(clippy::redundant_clone)]
         let cloned_expr = expr.clone();
         assert_eq!(expr, cloned_expr);
         assert!(format!("{expr:?}").contains("IsNull"), "format check");
@@ -915,7 +909,6 @@ mod tests {
         let stmt = Statement::DropTable {
             table: crate::database::sql::ast::TableName("T".to_string()),
         };
-        #[allow(clippy::redundant_clone)]
         let cloned_stmt = stmt.clone();
         assert_eq!(stmt, cloned_stmt);
         assert!(format!("{stmt:?}").contains("DropTable"), "format check");

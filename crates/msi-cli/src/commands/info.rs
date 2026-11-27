@@ -33,20 +33,21 @@ pub struct InfoArgs {
     pub path: String,
 }
 
-/// Handles the `create` command.
+/// Handles the `create` command using default package architecture and installer version.
 ///
 /// Builds a new package in memory and writes it to disk as `{args.name}.msi`.
 ///
-/// # Errors
-/// Returns an [`MsiError`] if package creation or disk writing fails.
-///
 /// # Arguments
 ///
-/// * `args` - Command-line or invocation arguments slice.
+/// * `args` - Parsed [`CreateArgs`] (`name`, `manufacturer`, `version`, `product_code`).
 ///
 /// # Returns
 ///
-/// `Ok` containing the formatted or resolved string, or an error on failure.
+/// Summary message naming the created product, version, manufacturer, and output `.msi` path.
+///
+/// # Errors
+///
+/// Returns [`MsiError`] if version parsing, package construction, or disk persistence fails.
 pub fn handle_create(args: &CreateArgs) -> Result<String, MsiError> {
     handle_create_with_arch(args, None, None)
 }
@@ -98,30 +99,31 @@ pub fn handle_create_with_arch(
     ))
 }
 
-/// Handles the `info` command.
+/// Handles the `info` command, reporting package metadata, template, and Authenticode status.
 ///
 /// # Arguments
 ///
-/// * `args` - Command-line or invocation arguments slice.
-///
-/// # Errors
-///
-/// Returns an [`MsiError`] if the path is empty or the package file does not exist.
+/// * `args` - Parsed [`InfoArgs`] containing the target `.msi` file path.
 ///
 /// # Returns
 ///
-/// `Ok` containing the formatted or resolved string, or an error on failure.
+/// Multi-line package summary string including product metadata and Authenticode verification state.
+///
+/// # Errors
+///
+/// Returns [`MsiError::CliUsage`] if `args.path` is empty or does not exist on disk.
 pub fn handle_info(args: &InfoArgs) -> Result<String, MsiError> {
     if args.path.trim().is_empty() {
-        return Err(MsiError::CommandLineError(
-            "Path cannot be empty".to_string(),
-        ));
+        return Err(MsiError::CliUsage {
+            tool: "msi info",
+            reason: "Path cannot be empty".to_string(),
+        });
     }
     if !Path::new(&args.path).exists() {
-        return Err(MsiError::CommandLineError(format!(
-            "File not found: {}",
-            args.path
-        )));
+        return Err(MsiError::CliUsage {
+            tool: "msi info",
+            reason: format!("File not found: {}", args.path),
+        });
     }
     if let Ok(pkg) = Package::open(&args.path) {
         let tmpl = pkg.summary_info().template_summary();
@@ -134,6 +136,13 @@ pub fn handle_info(args: &InfoArgs) -> Result<String, MsiError> {
             .as_deref()
             .unwrap_or("Intel;1033");
         let inst_ver = pkg.summary_info().page_count.unwrap_or(200);
+        let sig_status =
+            match crate::commands::sign::inspect_package_signatures(Path::new(&args.path)) {
+                Ok(rep) if rep.authenticode_signed => "Verified",
+                Ok(_) => "Unsigned",
+                Err(_) => "Invalid",
+            };
+        let cert_rows = crate::commands::sign::count_package_certificates(&pkg);
         return Ok(format!(
             "Package: {}
 Version: {}
@@ -141,7 +150,9 @@ Manufacturer: {}
 ProductCode: {}
 Architecture: {} ({})
 Template: {}
-InstallerVersion: {}",
+InstallerVersion: {}
+Authenticode: {}
+DigitalCertificates: {}",
             pkg.metadata().product_name(),
             pkg.metadata().version(),
             pkg.metadata().manufacturer(),
@@ -149,24 +160,106 @@ InstallerVersion: {}",
             arch.as_wix_str(),
             arch.bitness(),
             template_str,
-            inst_ver
+            inst_ver,
+            sig_status,
+            cert_rows
         ));
     }
     Ok(format!("Inspecting package: {}", args.path))
 }
 
-/// Converts an [`msi::MsiError`] into an error message [`String`].
+/// Formats an [`msi::MsiError`] as its human-readable [`Display`](std::fmt::Display) string.
 ///
 /// # Arguments
 ///
-/// * `err` - The err value.
+/// * `err` - Error instance produced by an MSI CLI command handler.
 ///
 /// # Returns
 ///
-/// The resolved or formatted string value.
+/// Formatted diagnostic message string for `err`.
 #[must_use]
 pub fn err_to_string(err: MsiError) -> String {
     let s = err.to_string();
     drop(err);
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use msi::database::sql::execute_sql;
+    use msi::execution::signature::{
+        build_self_signed_x509_der, sign_cfb_authenticode, DigestAlgorithm, SigningKey,
+    };
+
+    /// Verifies `handle_info` reports `Verified`, `Unsigned`, and `Invalid` Authenticode states.
+    #[test]
+    fn test_handle_info_signature_states() -> msi::Result<()> {
+        let dir = std::env::temp_dir().join(format!("msi_cli_info_sig_{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+
+        let mut pkg = Package::builder()
+            .product_name("InfoSigPkg")
+            .manufacturer("Contoso")
+            .version(ProductVersion::new(1, 2, 0))
+            .product_code("{12345678-1234-1234-1234-1234567890AB}")
+            .build()?;
+        let base_path = dir.join("base.msi");
+        pkg.save(&base_path)?;
+        let uns_info = handle_info(&InfoArgs {
+            path: base_path.display().to_string(),
+        })?;
+        msi::check!(uns_info.contains("Authenticode: Unsigned"));
+
+        let priv_d = [0x22u8; 32];
+        let nonce_k = [0x33u8; 32];
+        let key = SigningKey::EcdsaP256 {
+            private_scalar: &priv_d,
+            nonce_k: &nonce_k,
+        };
+        let cert_der = build_self_signed_x509_der(
+            &[0x09],
+            "Contoso",
+            "Contoso Root",
+            "Contoso Info Signer",
+            DigestAlgorithm::Sha256,
+            &key,
+        )?;
+        let raw_base = std::fs::read(&base_path)?;
+        let signed_bytes = sign_cfb_authenticode(
+            &raw_base,
+            DigestAlgorithm::Sha256,
+            &cert_der,
+            &[0x09],
+            "Contoso",
+            "Contoso Root",
+            &key,
+        )?;
+        let signed_path = dir.join("signed.msi");
+        std::fs::write(&signed_path, &signed_bytes)?;
+        let ver_info = handle_info(&InfoArgs {
+            path: signed_path.display().to_string(),
+        })?;
+        msi::check!(ver_info.contains("Authenticode: Verified"));
+
+        execute_sql(
+            pkg.database_mut(),
+            "CREATE TABLE `MsiDigitalSignature` (`Table` CHAR(32) NOT NULL, `SignObject` CHAR(72) NOT NULL, `DigitalCertificate_` CHAR(72) NOT NULL, `Hash` OBJECT, PRIMARY KEY (`Table`, `SignObject`))",
+            &[],
+        )?;
+        execute_sql(
+            pkg.database_mut(),
+            "INSERT INTO `MsiDigitalSignature` (`Table`, `SignObject`, `DigitalCertificate_`, `Hash`) VALUES ('Media', '1', 'Missing', NULL)",
+            &[],
+        )?;
+        let invalid_path = dir.join("invalid_sig.msi");
+        pkg.save(&invalid_path)?;
+        let inv_info = handle_info(&InfoArgs {
+            path: invalid_path.display().to_string(),
+        })?;
+        msi::check!(inv_info.contains("Authenticode: Invalid"));
+
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
 }

@@ -309,7 +309,7 @@ impl InitScriptBuilder {
     ///
     /// # Returns
     ///
-    /// The resolved or formatted string value.
+    /// Early userspace PID 1 init shell script content.
     fn render_pid_one(&self) -> String {
         let mut s = String::from("#!/bin/sh\n");
         s.push_str("# msi-rs bare-metal early userspace init (PID 1)\n");
@@ -321,14 +321,16 @@ impl InitScriptBuilder {
         s.push_str("mount -t efivarfs efivarfs /sys/firmware/efi/efivars || true\n\n");
 
         if let Some(ref port) = self.serial_port {
-            let _ = writeln!(s, "stty -F /dev/{port} 115200 raw -echo || true");
-            let _ = writeln!(s, "exec < /dev/{port} > /dev/{port} 2>&1");
+            std::hint::black_box(
+                writeln!(s, "stty -F /dev/{port} 115200 raw -echo || true").is_ok(),
+            );
+            std::hint::black_box(writeln!(s, "exec < /dev/{port} > /dev/{port} 2>&1").is_ok());
         }
 
         s.push_str("echo 'Starting msi-rs Bare-Metal Installer...'\n");
 
         if let Some(ref pkg) = self.package_path {
-            let _ = writeln!(s, "msi-cli install /i \"{pkg}\" --tui || true");
+            std::hint::black_box(writeln!(s, "msi-cli install /i \"{pkg}\" --tui || true").is_ok());
         } else {
             s.push_str("msi-cli --tui || true\n");
         }
@@ -349,7 +351,7 @@ impl InitScriptBuilder {
     ///
     /// # Returns
     ///
-    /// The resolved or formatted string value.
+    /// INI-formatted systemd `.service` unit file content.
     fn render_systemd(&self) -> String {
         let mut s = String::from("[Unit]\n");
         s.push_str("Description=msi-rs Bare-Metal Installer\n");
@@ -364,7 +366,9 @@ impl InitScriptBuilder {
         s.push_str("TTYVHangup=yes\n");
 
         if let Some(ref pkg) = self.package_path {
-            let _ = writeln!(s, "ExecStart=/usr/bin/msi-cli install /i \"{pkg}\" --tui");
+            std::hint::black_box(
+                writeln!(s, "ExecStart=/usr/bin/msi-cli install /i \"{pkg}\" --tui").is_ok(),
+            );
         } else {
             s.push_str("ExecStart=/usr/bin/msi-cli --tui\n");
         }
@@ -382,7 +386,7 @@ impl InitScriptBuilder {
     ///
     /// # Returns
     ///
-    /// The resolved or formatted string value.
+    /// `OpenRC` `openrc-run` service script content.
     fn render_openrc(&self) -> String {
         let mut s = String::from("#!/sbin/openrc-run\n");
         s.push_str("description=\"msi-rs Bare-Metal Installer\"\n\n");
@@ -392,7 +396,9 @@ impl InitScriptBuilder {
         s.push_str("start() {\n");
         s.push_str("    ebegin \"Starting msi-rs installer\"\n");
         if let Some(ref pkg) = self.package_path {
-            let _ = writeln!(s, "    /usr/bin/msi-cli install /i \"{pkg}\" --tui");
+            std::hint::black_box(
+                writeln!(s, "    /usr/bin/msi-cli install /i \"{pkg}\" --tui").is_ok(),
+            );
         } else {
             s.push_str("    /usr/bin/msi-cli --tui\n");
         }
@@ -535,7 +541,7 @@ impl UserlandBundle {
             }
 
             let name_bytes = path.as_bytes();
-            let name_len = name_bytes.len() + 1;
+            let name_len = name_bytes.len().saturating_add(1);
             let file_size = content.len();
 
             let header = format!("070701{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}", 0, 0o100_755, 0, 0, 1, 0, file_size, 0, 0, 0, 0, name_len, 0);
@@ -544,12 +550,12 @@ impl UserlandBundle {
             archive.extend_from_slice(name_bytes);
             archive.push(0);
 
-            let pad_header = (4 - ((110 + name_len) % 4)) % 4;
+            let pad_header = 4_usize.saturating_sub(name_len.saturating_add(110) % 4) % 4;
             archive.extend(std::iter::repeat_n(0, pad_header));
 
             archive.extend_from_slice(content);
 
-            let pad_data = (4 - (file_size % 4)) % 4;
+            let pad_data = 4_usize.saturating_sub(file_size % 4) % 4;
             archive.extend(std::iter::repeat_n(0, pad_data));
         }
 
@@ -561,10 +567,10 @@ impl UserlandBundle {
         );
         archive.extend_from_slice(trailer_header.as_bytes());
         archive.extend_from_slice(trailer_name);
-        let trailer_pad = (4 - ((110 + trailer_name_len) % 4)) % 4;
+        let trailer_pad = 4_usize.saturating_sub(trailer_name_len.saturating_add(110) % 4) % 4;
         archive.extend(std::iter::repeat_n(0, trailer_pad));
 
-        let pad_block = (512 - (archive.len() % 512)) % 512;
+        let pad_block = 512_usize.saturating_sub(archive.len() % 512) % 512;
         archive.extend(std::iter::repeat_n(0, pad_block));
 
         Ok(archive)
@@ -603,6 +609,91 @@ impl UkiPackager {
         Self::package_full(stub, kernel, initramfs, cmdline, os_release, "Linux")
     }
 
+    /// Populates the 1024-byte DOS, COFF, and PE32+ optional headers for a UKI EFI binary.
+    ///
+    /// # Arguments
+    ///
+    /// * `image` - Mutable header byte buffer (`>= 1024` bytes).
+    /// * `num_sections` - Number of PE sections in the UKI image.
+    /// * `header_size` - Aligned PE header size in bytes.
+    fn write_uki_pe_headers(image: &mut [u8], num_sections: u16, header_size: u32) {
+        crate::error::slice_set(image, 0, 0x4D);
+        crate::error::slice_set(image, 1, 0x5A);
+        crate::error::slice_set(image, 0x3C, 0x80);
+
+        let pe_offset: usize = 0x80;
+        crate::error::slice_copy(image, pe_offset..pe_offset.saturating_add(4), b"PE\0\0");
+
+        let coff_offset: usize = pe_offset.saturating_add(4);
+        crate::error::slice_copy(
+            image,
+            coff_offset..coff_offset.saturating_add(2),
+            &0x8664u16.to_le_bytes(),
+        );
+        crate::error::slice_copy(
+            image,
+            coff_offset.saturating_add(2)..coff_offset.saturating_add(4),
+            &num_sections.to_le_bytes(),
+        );
+        crate::error::slice_copy(
+            image,
+            coff_offset.saturating_add(16)..coff_offset.saturating_add(18),
+            &240u16.to_le_bytes(),
+        );
+        crate::error::slice_copy(
+            image,
+            coff_offset.saturating_add(18)..coff_offset.saturating_add(20),
+            &0x022Eu16.to_le_bytes(),
+        );
+
+        let opt_offset: usize = coff_offset.saturating_add(20);
+        crate::error::slice_copy(
+            image,
+            opt_offset..opt_offset.saturating_add(2),
+            &0x020Bu16.to_le_bytes(),
+        );
+        crate::error::slice_copy(
+            image,
+            opt_offset.saturating_add(16)..opt_offset.saturating_add(20),
+            &0x1000u32.to_le_bytes(),
+        );
+        crate::error::slice_copy(
+            image,
+            opt_offset.saturating_add(20)..opt_offset.saturating_add(24),
+            &0x1000u32.to_le_bytes(),
+        );
+        crate::error::slice_copy(
+            image,
+            opt_offset.saturating_add(24)..opt_offset.saturating_add(32),
+            &0x0040_0000u64.to_le_bytes(),
+        );
+        crate::error::slice_copy(
+            image,
+            opt_offset.saturating_add(32)..opt_offset.saturating_add(36),
+            &4096u32.to_le_bytes(),
+        );
+        crate::error::slice_copy(
+            image,
+            opt_offset.saturating_add(36)..opt_offset.saturating_add(40),
+            &512u32.to_le_bytes(),
+        );
+        crate::error::slice_copy(
+            image,
+            opt_offset.saturating_add(60)..opt_offset.saturating_add(64),
+            &header_size.to_le_bytes(),
+        );
+        crate::error::slice_copy(
+            image,
+            opt_offset.saturating_add(68)..opt_offset.saturating_add(70),
+            &10u16.to_le_bytes(),
+        );
+        crate::error::slice_copy(
+            image,
+            opt_offset.saturating_add(108)..opt_offset.saturating_add(112),
+            &16u32.to_le_bytes(),
+        );
+    }
+
     /// Packages a Unified Kernel Image with full section specifications including `.uname`.
     ///
     /// Synthesizes a valid PE32+ binary with DOS stub, PE header, and queryable section headers
@@ -624,7 +715,10 @@ impl UkiPackager {
     /// # Errors
     ///
     /// Returns [`MsiError::UkiPackageError`] if critical input components are empty.
-    #[allow(clippy::cast_possible_truncation)]
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "Bounded binary format or domain value fits within target integer width"
+    )]
     pub fn package_full(
         stub: &[u8],
         kernel: &[u8],
@@ -657,76 +751,76 @@ impl UkiPackager {
             (b".uname\0\0", uname.as_bytes()),
         ];
 
-        // 512-byte aligned header size (1024 bytes to accommodate DOS + PE + 5 section headers)
         let num_sections: u16 = 5;
         let header_size: u32 = 1024;
-
         let mut image = vec![0u8; header_size as usize];
+        Self::write_uki_pe_headers(&mut image, num_sections, header_size);
 
-        // 1. DOS Header
-        image[0] = 0x4D; // 'M'
-        image[1] = 0x5A; // 'Z'
-        image[0x3C] = 0x80; // e_lfanew -> offset 0x80 for PE signature
-
-        // 2. PE Signature
-        let pe_offset = 0x80;
-        image[pe_offset..pe_offset + 4].copy_from_slice(b"PE\0\0");
-
-        // 3. COFF File Header (20 bytes)
-        let coff_offset = pe_offset + 4;
-        image[coff_offset..coff_offset + 2].copy_from_slice(&0x8664u16.to_le_bytes()); // Machine: AMD64
-        image[coff_offset + 2..coff_offset + 4].copy_from_slice(&num_sections.to_le_bytes());
-        image[coff_offset + 16..coff_offset + 18].copy_from_slice(&240u16.to_le_bytes()); // SizeOfOptionalHeader (PE32+)
-        image[coff_offset + 18..coff_offset + 20].copy_from_slice(&0x022Eu16.to_le_bytes()); // Characteristics
-
-        // 4. Optional Header PE32+ (240 bytes)
-        let opt_offset = coff_offset + 20;
-        image[opt_offset..opt_offset + 2].copy_from_slice(&0x020Bu16.to_le_bytes()); // Magic: PE32+
-        image[opt_offset + 16..opt_offset + 20].copy_from_slice(&0x1000u32.to_le_bytes()); // AddressOfEntryPoint
-        image[opt_offset + 20..opt_offset + 24].copy_from_slice(&0x1000u32.to_le_bytes()); // BaseOfCode
-        image[opt_offset + 24..opt_offset + 32].copy_from_slice(&0x0040_0000u64.to_le_bytes()); // ImageBase
-        image[opt_offset + 32..opt_offset + 36].copy_from_slice(&4096u32.to_le_bytes()); // SectionAlignment
-        image[opt_offset + 36..opt_offset + 40].copy_from_slice(&512u32.to_le_bytes()); // FileAlignment
-        image[opt_offset + 60..opt_offset + 64].copy_from_slice(&header_size.to_le_bytes()); // SizeOfHeaders
-        image[opt_offset + 68..opt_offset + 70].copy_from_slice(&10u16.to_le_bytes()); // Subsystem: EFI_APPLICATION
-        image[opt_offset + 108..opt_offset + 112].copy_from_slice(&16u32.to_le_bytes()); // NumberOfRvaAndSizes
-
-        // 5. Section Table (5 * 40 bytes)
-        let sec_table_offset = opt_offset + 240;
+        let sec_table_offset: usize = 0x80 + 4 + 20 + 240;
         let mut current_rva: u32 = 4096;
         let mut current_raw_offset: u32 = header_size;
         let mut section_payloads = Vec::new();
 
         for (idx, (name, data)) in sections.iter().enumerate() {
-            let sec_entry = sec_table_offset + (idx * 40);
-            image[sec_entry..sec_entry + 8].copy_from_slice(*name);
+            let sec_entry = sec_table_offset.saturating_add(idx.saturating_mul(40));
+            crate::error::slice_copy(
+                image.as_mut(),
+                sec_entry..sec_entry.saturating_add(8),
+                *name,
+            );
 
             let virt_size = data.len() as u32;
-            let raw_size = virt_size.div_ceil(512) * 512;
+            let raw_size = virt_size.div_ceil(512).saturating_mul(512);
 
-            image[sec_entry + 8..sec_entry + 12].copy_from_slice(&virt_size.to_le_bytes());
-            image[sec_entry + 12..sec_entry + 16].copy_from_slice(&current_rva.to_le_bytes());
-            image[sec_entry + 16..sec_entry + 20].copy_from_slice(&raw_size.to_le_bytes());
-            image[sec_entry + 20..sec_entry + 24]
-                .copy_from_slice(&current_raw_offset.to_le_bytes());
+            crate::error::slice_copy(
+                image.as_mut(),
+                sec_entry.saturating_add(8)..sec_entry.saturating_add(12),
+                &virt_size.to_le_bytes(),
+            );
+            crate::error::slice_copy(
+                image.as_mut(),
+                sec_entry.saturating_add(12)..sec_entry.saturating_add(16),
+                &current_rva.to_le_bytes(),
+            );
+            crate::error::slice_copy(
+                image.as_mut(),
+                sec_entry.saturating_add(16)..sec_entry.saturating_add(20),
+                &raw_size.to_le_bytes(),
+            );
+            crate::error::slice_copy(
+                image.as_mut(),
+                sec_entry.saturating_add(20)..sec_entry.saturating_add(24),
+                &current_raw_offset.to_le_bytes(),
+            );
             // Characteristics: IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ (0x40000040)
-            image[sec_entry + 36..sec_entry + 40].copy_from_slice(&0x4000_0040u32.to_le_bytes());
+            crate::error::slice_copy(
+                image.as_mut(),
+                sec_entry.saturating_add(36)..sec_entry.saturating_add(40),
+                &0x4000_0040u32.to_le_bytes(),
+            );
 
             section_payloads.push((current_raw_offset as usize, *data, raw_size as usize));
 
-            let aligned_rva_span = virt_size.div_ceil(4096) * 4096;
-            current_rva += aligned_rva_span.max(4096);
-            current_raw_offset += raw_size;
+            let aligned_rva_span = virt_size.div_ceil(4096).saturating_mul(4096);
+            current_rva = current_rva.saturating_add(aligned_rva_span.max(4096));
+            current_raw_offset = current_raw_offset.saturating_add(raw_size);
         }
 
-        // Update SizeOfImage in Optional Header
-        image[opt_offset + 56..opt_offset + 60].copy_from_slice(&current_rva.to_le_bytes());
+        // Update SizeOfImage in Optional Header (opt_offset = 0x80 + 24 = 152)
+        crate::error::slice_copy(image.as_mut(), 208..212, &current_rva.to_le_bytes());
 
         // Append padded payloads
         image.resize(current_raw_offset as usize, 0);
         for (offset, data, raw_size) in section_payloads {
-            image[offset..offset + data.len()].copy_from_slice(data);
-            for p in &mut image[offset + data.len()..offset + raw_size] {
+            crate::error::slice_copy(
+                image.as_mut(),
+                offset..offset.saturating_add(data.len()),
+                data,
+            );
+            for p in image
+                .get_mut(offset.saturating_add(data.len())..offset.saturating_add(raw_size))
+                .unwrap_or_default()
+            {
                 *p = 0;
             }
         }
@@ -748,61 +842,108 @@ impl UkiPackager {
     ///
     /// Returns [`MsiError::UkiPackageError`] if the binary is not a valid PE image.
     pub fn query_sections(uki_bytes: &[u8]) -> Result<Vec<(String, u32, u32, u32)>> {
-        if uki_bytes.len() < 0x40 || uki_bytes[0] != 0x4D || uki_bytes[1] != 0x5A {
+        if uki_bytes.len() < 0x40
+            || uki_bytes.first().copied().unwrap_or_default() != 0x4D
+            || uki_bytes.get(1).copied().unwrap_or_default() != 0x5A
+        {
             return Err(MsiError::UkiPackageError {
                 reason: "not a valid DOS/PE executable".to_string(),
             });
         }
 
         let e_lfanew = u32::from_le_bytes([
-            uki_bytes[0x3C],
-            uki_bytes[0x3D],
-            uki_bytes[0x3E],
-            uki_bytes[0x3F],
+            uki_bytes.get(0x3C).copied().unwrap_or_default(),
+            uki_bytes.get(0x3D).copied().unwrap_or_default(),
+            uki_bytes.get(0x3E).copied().unwrap_or_default(),
+            uki_bytes.get(0x3F).copied().unwrap_or_default(),
         ]) as usize;
 
-        if uki_bytes.len() < e_lfanew + 24 || &uki_bytes[e_lfanew..e_lfanew + 4] != b"PE\0\0" {
+        if uki_bytes.len() < e_lfanew + 24
+            || uki_bytes.get(e_lfanew..e_lfanew + 4).unwrap_or_default() != b"PE\0\0"
+        {
             return Err(MsiError::UkiPackageError {
                 reason: "corrupt PE signature".to_string(),
             });
         }
 
-        let num_sections =
-            u16::from_le_bytes([uki_bytes[e_lfanew + 6], uki_bytes[e_lfanew + 7]]) as usize;
+        let num_sections = u16::from_le_bytes([
+            uki_bytes.get(e_lfanew + 6).copied().unwrap_or_default(),
+            uki_bytes.get(e_lfanew + 7).copied().unwrap_or_default(),
+        ]) as usize;
 
-        let opt_size =
-            u16::from_le_bytes([uki_bytes[e_lfanew + 20], uki_bytes[e_lfanew + 21]]) as usize;
+        let opt_size = u16::from_le_bytes([
+            uki_bytes.get(e_lfanew + 20).copied().unwrap_or_default(),
+            uki_bytes.get(e_lfanew + 21).copied().unwrap_or_default(),
+        ]) as usize;
 
-        let sec_start = e_lfanew + 24 + opt_size;
+        let sec_start = (e_lfanew + 24).saturating_add(opt_size);
         let mut results = Vec::new();
 
         for i in 0..num_sections {
-            let offset = sec_start + (i * 40);
-            if offset + 40 > uki_bytes.len() {
+            let offset = sec_start.saturating_add(i.saturating_mul(40));
+            if offset.saturating_add(40) > uki_bytes.len() {
                 break;
             }
 
-            let name_bytes = &uki_bytes[offset..offset + 8];
+            let name_bytes = uki_bytes
+                .get(offset..offset.saturating_add(8))
+                .unwrap_or_default();
             let name = String::from_utf8_lossy(name_bytes)
                 .trim_end_matches('\0')
                 .to_string();
             let va = u32::from_le_bytes([
-                uki_bytes[offset + 12],
-                uki_bytes[offset + 13],
-                uki_bytes[offset + 14],
-                uki_bytes[offset + 15],
+                uki_bytes
+                    .get(offset.saturating_add(12))
+                    .copied()
+                    .unwrap_or_default(),
+                uki_bytes
+                    .get(offset.saturating_add(13))
+                    .copied()
+                    .unwrap_or_default(),
+                uki_bytes
+                    .get(offset.saturating_add(14))
+                    .copied()
+                    .unwrap_or_default(),
+                uki_bytes
+                    .get(offset.saturating_add(15))
+                    .copied()
+                    .unwrap_or_default(),
             ]);
             let raw_size = u32::from_le_bytes([
-                uki_bytes[offset + 16],
-                uki_bytes[offset + 17],
-                uki_bytes[offset + 18],
-                uki_bytes[offset + 19],
+                uki_bytes
+                    .get(offset.saturating_add(16))
+                    .copied()
+                    .unwrap_or_default(),
+                uki_bytes
+                    .get(offset.saturating_add(17))
+                    .copied()
+                    .unwrap_or_default(),
+                uki_bytes
+                    .get(offset.saturating_add(18))
+                    .copied()
+                    .unwrap_or_default(),
+                uki_bytes
+                    .get(offset.saturating_add(19))
+                    .copied()
+                    .unwrap_or_default(),
             ]);
             let charact = u32::from_le_bytes([
-                uki_bytes[offset + 36],
-                uki_bytes[offset + 37],
-                uki_bytes[offset + 38],
-                uki_bytes[offset + 39],
+                uki_bytes
+                    .get(offset.saturating_add(36))
+                    .copied()
+                    .unwrap_or_default(),
+                uki_bytes
+                    .get(offset.saturating_add(37))
+                    .copied()
+                    .unwrap_or_default(),
+                uki_bytes
+                    .get(offset.saturating_add(38))
+                    .copied()
+                    .unwrap_or_default(),
+                uki_bytes
+                    .get(offset.saturating_add(39))
+                    .copied()
+                    .unwrap_or_default(),
             ]);
 
             results.push((name, va, raw_size, charact));
@@ -897,107 +1038,111 @@ impl LiveMediaGenerator {
 
         // Sector 16: Primary Volume Descriptor
         let mut pvd = vec![0u8; sector_size];
-        pvd[0] = 0x01; // Primary Volume Descriptor
-        pvd[1..6].copy_from_slice(b"CD001");
-        pvd[6] = 0x01; // Version 1
+        crate::error::slice_set(pvd.as_mut(), 0, 0x01); // Primary Volume Descriptor
+        crate::error::slice_copy(pvd.as_mut(), 1..6, b"CD001");
+        crate::error::slice_set(pvd.as_mut(), 6, 0x01); // Version 1
 
         let label_bytes = self.volume_label.as_bytes();
         let copy_len = label_bytes.len().min(32);
-        pvd[40..40 + copy_len].copy_from_slice(&label_bytes[..copy_len]);
+        crate::error::slice_copy(
+            pvd.as_mut(),
+            40..copy_len.saturating_add(40),
+            label_bytes.get(..copy_len).unwrap_or_default(),
+        );
 
         // Volume Space Size: 32 sectors total
-        pvd[80..84].copy_from_slice(&32u32.to_le_bytes());
-        pvd[84..88].copy_from_slice(&32u32.to_be_bytes());
+        crate::error::slice_copy(pvd.as_mut(), 80..84, &32u32.to_le_bytes());
+        crate::error::slice_copy(pvd.as_mut(), 84..88, &32u32.to_be_bytes());
 
         // Type L Path Table Location: Sector 19
-        pvd[140..144].copy_from_slice(&19u32.to_le_bytes());
+        crate::error::slice_copy(pvd.as_mut(), 140..144, &19u32.to_le_bytes());
 
         // Root Directory Record at offset 156 (34 bytes)
-        pvd[156] = 34; // Length of directory record
-        pvd[158..162].copy_from_slice(&20u32.to_le_bytes()); // Extent location: Sector 20
-        pvd[162..166].copy_from_slice(&20u32.to_be_bytes());
-        pvd[166..170].copy_from_slice(&2048u32.to_le_bytes()); // Data length
-        pvd[170..174].copy_from_slice(&2048u32.to_be_bytes());
-        pvd[181] = 0x02; // Directory flag
-        pvd[188] = 1; // File identifier length
-        pvd[189] = 0; // Root identifier (\0)
+        crate::error::slice_set(pvd.as_mut(), 156, 34); // Length of directory record
+        crate::error::slice_copy(pvd.as_mut(), 158..162, &20u32.to_le_bytes()); // Extent location: Sector 20
+        crate::error::slice_copy(pvd.as_mut(), 162..166, &20u32.to_be_bytes());
+        crate::error::slice_copy(pvd.as_mut(), 166..170, &2048u32.to_le_bytes()); // Data length
+        crate::error::slice_copy(pvd.as_mut(), 170..174, &2048u32.to_be_bytes());
+        crate::error::slice_set(pvd.as_mut(), 181, 0x02); // Directory flag
+        crate::error::slice_set(pvd.as_mut(), 188, 1); // File identifier length
+        crate::error::slice_set(pvd.as_mut(), 189, 0); // Root identifier (\0)
         image.extend_from_slice(&pvd);
 
         // Sector 17: El Torito Boot Record
         let mut el_torito_vd = vec![0u8; sector_size];
-        el_torito_vd[0] = 0x00; // Boot Record Indicator
-        el_torito_vd[1..6].copy_from_slice(b"CD001");
-        el_torito_vd[6] = 0x01; // Version 1
-        el_torito_vd[7..30].copy_from_slice(b"EL TORITO SPECIFICATION");
-        el_torito_vd[71..75].copy_from_slice(&22u32.to_le_bytes()); // Boot Catalog LBA: Sector 22
+        crate::error::slice_set(el_torito_vd.as_mut(), 0, 0x00); // Boot Record Indicator
+        crate::error::slice_copy(el_torito_vd.as_mut(), 1..6, b"CD001");
+        crate::error::slice_set(el_torito_vd.as_mut(), 6, 0x01); // Version 1
+        crate::error::slice_copy(el_torito_vd.as_mut(), 7..30, b"EL TORITO SPECIFICATION");
+        crate::error::slice_copy(el_torito_vd.as_mut(), 71..75, &22u32.to_le_bytes()); // Boot Catalog LBA: Sector 22
         image.extend_from_slice(&el_torito_vd);
 
         // Sector 18: Volume Descriptor Set Terminator
         let mut term = vec![0u8; sector_size];
-        term[0] = 0xFF; // Terminator
-        term[1..6].copy_from_slice(b"CD001");
-        term[6] = 0x01;
+        crate::error::slice_set(term.as_mut(), 0, 0xFF); // Terminator
+        crate::error::slice_copy(term.as_mut(), 1..6, b"CD001");
+        crate::error::slice_set(term.as_mut(), 6, 0x01);
         image.extend_from_slice(&term);
 
         // Sector 19: Path Table (Root /, /EFI, /EFI/BOOT)
         let mut path_table = vec![0u8; sector_size];
         // Record 1: Root
-        path_table[0] = 1; // Len
-        path_table[2..6].copy_from_slice(&20u32.to_le_bytes()); // LBA 20
-        path_table[6..8].copy_from_slice(&1u16.to_le_bytes()); // Parent record 1
-        path_table[8] = 0;
+        crate::error::slice_set(path_table.as_mut(), 0, 1); // Len
+        crate::error::slice_copy(path_table.as_mut(), 2..6, &20u32.to_le_bytes()); // LBA 20
+        crate::error::slice_copy(path_table.as_mut(), 6..8, &1u16.to_le_bytes()); // Parent record 1
+        crate::error::slice_set(path_table.as_mut(), 8, 0);
         // Record 2: EFI
         let pt2 = 10;
-        path_table[pt2] = 3; // Len
-        path_table[pt2 + 2..pt2 + 6].copy_from_slice(&21u32.to_le_bytes()); // LBA 21
-        path_table[pt2 + 6..pt2 + 8].copy_from_slice(&1u16.to_le_bytes()); // Parent 1
-        path_table[pt2 + 8..pt2 + 11].copy_from_slice(b"EFI");
+        crate::error::slice_set(path_table.as_mut(), pt2, 3); // Len
+        crate::error::slice_copy(path_table.as_mut(), pt2 + 2..pt2 + 6, &21u32.to_le_bytes()); // LBA 21
+        crate::error::slice_copy(path_table.as_mut(), pt2 + 6..pt2 + 8, &1u16.to_le_bytes()); // Parent 1
+        crate::error::slice_copy(path_table.as_mut(), pt2 + 8..pt2 + 11, b"EFI");
         image.extend_from_slice(&path_table);
 
         // Sector 20: Root Directory Sector
         let mut root_dir = vec![0u8; sector_size];
         // Entry 1: .
-        root_dir[0] = 34;
-        root_dir[2..6].copy_from_slice(&20u32.to_le_bytes());
-        root_dir[10..14].copy_from_slice(&2048u32.to_le_bytes());
-        root_dir[25] = 0x02;
-        root_dir[32] = 1;
-        root_dir[33] = 0;
+        crate::error::slice_set(root_dir.as_mut(), 0, 34);
+        crate::error::slice_copy(root_dir.as_mut(), 2..6, &20u32.to_le_bytes());
+        crate::error::slice_copy(root_dir.as_mut(), 10..14, &2048u32.to_le_bytes());
+        crate::error::slice_set(root_dir.as_mut(), 25, 0x02);
+        crate::error::slice_set(root_dir.as_mut(), 32, 1);
+        crate::error::slice_set(root_dir.as_mut(), 33, 0);
         // Entry 2: ..
-        root_dir[34] = 34;
-        root_dir[36..40].copy_from_slice(&20u32.to_le_bytes());
-        root_dir[44..48].copy_from_slice(&2048u32.to_le_bytes());
-        root_dir[59] = 0x02;
-        root_dir[66] = 1;
-        root_dir[67] = 1;
+        crate::error::slice_set(root_dir.as_mut(), 34, 34);
+        crate::error::slice_copy(root_dir.as_mut(), 36..40, &20u32.to_le_bytes());
+        crate::error::slice_copy(root_dir.as_mut(), 44..48, &2048u32.to_le_bytes());
+        crate::error::slice_set(root_dir.as_mut(), 59, 0x02);
+        crate::error::slice_set(root_dir.as_mut(), 66, 1);
+        crate::error::slice_set(root_dir.as_mut(), 67, 1);
         // Entry 3: EFI directory
-        root_dir[68] = 36;
-        root_dir[70..74].copy_from_slice(&21u32.to_le_bytes()); // LBA 21
-        root_dir[78..82].copy_from_slice(&2048u32.to_le_bytes());
-        root_dir[93] = 0x02;
-        root_dir[100] = 3;
-        root_dir[101..104].copy_from_slice(b"EFI");
+        crate::error::slice_set(root_dir.as_mut(), 68, 36);
+        crate::error::slice_copy(root_dir.as_mut(), 70..74, &21u32.to_le_bytes()); // LBA 21
+        crate::error::slice_copy(root_dir.as_mut(), 78..82, &2048u32.to_le_bytes());
+        crate::error::slice_set(root_dir.as_mut(), 93, 0x02);
+        crate::error::slice_set(root_dir.as_mut(), 100, 3);
+        crate::error::slice_copy(root_dir.as_mut(), 101..104, b"EFI");
         image.extend_from_slice(&root_dir);
 
         // Sector 21: EFI Directory Sector
         let mut efi_dir = vec![0u8; sector_size];
-        efi_dir[0] = 34;
-        efi_dir[2..6].copy_from_slice(&21u32.to_le_bytes());
-        efi_dir[25] = 0x02;
+        crate::error::slice_set(efi_dir.as_mut(), 0, 34);
+        crate::error::slice_copy(efi_dir.as_mut(), 2..6, &21u32.to_le_bytes());
+        crate::error::slice_set(efi_dir.as_mut(), 25, 0x02);
         image.extend_from_slice(&efi_dir);
 
         // Sector 22: El Torito Boot Catalog
         let mut catalog = vec![0u8; sector_size];
         // Validation Entry
-        catalog[0] = 0x01; // Header ID
-        catalog[1] = 0xEF; // Platform ID: EFI
-        catalog[0x1E] = 0x55;
-        catalog[0x1F] = 0xAA;
+        crate::error::slice_set(catalog.as_mut(), 0, 0x01); // Header ID
+        crate::error::slice_set(catalog.as_mut(), 1, 0xEF); // Platform ID: EFI
+        crate::error::slice_set(catalog.as_mut(), 0x1E, 0x55);
+        crate::error::slice_set(catalog.as_mut(), 0x1F, 0xAA);
         // Initial/Default Entry
-        catalog[0x20] = 0x88; // Bootable
-        catalog[0x21] = 0x00; // No emulation
-        catalog[0x26] = 0x01; // Sector count
-        catalog[0x28] = 24; // Load LBA: Sector 24
+        crate::error::slice_set(catalog.as_mut(), 0x20, 0x88); // Bootable
+        crate::error::slice_set(catalog.as_mut(), 0x21, 0x00); // No emulation
+        crate::error::slice_set(catalog.as_mut(), 0x26, 0x01); // Sector count
+        crate::error::slice_set(catalog.as_mut(), 0x28, 24); // Load LBA: Sector 24
         image.extend_from_slice(&catalog);
 
         // Sector 23: Padding/Reserved
@@ -1005,7 +1150,7 @@ impl LiveMediaGenerator {
 
         // Sector 24+: Bootloader Payload
         let mut boot_payload = self.bootloader_efi.clone();
-        let padding = (sector_size - (boot_payload.len() % sector_size)) % sector_size;
+        let padding = sector_size.saturating_sub(boot_payload.len() % sector_size) % sector_size;
         boot_payload.extend(std::iter::repeat_n(0, padding));
         image.extend_from_slice(&boot_payload);
 
@@ -1017,40 +1162,53 @@ impl LiveMediaGenerator {
     /// # Returns
     ///
     /// Vector of `u8` items.
-    #[allow(clippy::cast_possible_truncation)]
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "Bounded binary format or domain value fits within target integer width"
+    )]
     fn generate_raw_usb(&self) -> Vec<u8> {
         let sector_size = 512;
         let total_sectors = 4096u64; // 2 MiB disk image
         let mut image = vec![0u8; (total_sectors * sector_size) as usize];
 
         // Sector 0: Protective MBR
-        image[446] = 0x00; // Non-bootable in legacy MBR (UEFI boot)
-        image[447] = 0x00; // Starting head
-        image[448] = 0x02; // Starting sector
-        image[449] = 0x00; // Starting cylinder
-        image[450] = 0xEE; // Partition Type: GPT Protective MBR
-        image[454..458].copy_from_slice(&1u32.to_le_bytes()); // Starting LBA: 1
-        image[458..462].copy_from_slice(&((total_sectors as u32) - 1).to_le_bytes()); // Sector count
-        image[510] = 0x55;
-        image[511] = 0xAA;
+        crate::error::slice_set(image.as_mut(), 446, 0x00); // Non-bootable in legacy MBR (UEFI boot)
+        crate::error::slice_set(image.as_mut(), 447, 0x00); // Starting head
+        crate::error::slice_set(image.as_mut(), 448, 0x02); // Starting sector
+        crate::error::slice_set(image.as_mut(), 449, 0x00); // Starting cylinder
+        crate::error::slice_set(image.as_mut(), 450, 0xEE); // Partition Type: GPT Protective MBR
+        crate::error::slice_copy(image.as_mut(), 454..458, &1u32.to_le_bytes()); // Starting LBA: 1
+        crate::error::slice_copy(
+            image.as_mut(),
+            458..462,
+            &(total_sectors as u32).saturating_sub(1).to_le_bytes(),
+        ); // Sector count
+        crate::error::slice_set(image.as_mut(), 510, 0x55);
+        crate::error::slice_set(image.as_mut(), 511, 0xAA);
 
-        // Sector 1: Primary GPT Header
-        let gpt_offset = sector_size as usize;
-        image[gpt_offset..gpt_offset + 8].copy_from_slice(b"EFI PART");
-        image[gpt_offset + 8..gpt_offset + 12].copy_from_slice(&0x0001_0000u32.to_le_bytes()); // Revision 1.0
-        image[gpt_offset + 12..gpt_offset + 16].copy_from_slice(&92u32.to_le_bytes()); // Header size 92
-        image[gpt_offset + 24..gpt_offset + 32].copy_from_slice(&1u64.to_le_bytes()); // MyLBA
-        image[gpt_offset + 32..gpt_offset + 40].copy_from_slice(&(total_sectors - 1).to_le_bytes()); // AlternateLBA
-        image[gpt_offset + 40..gpt_offset + 48].copy_from_slice(&34u64.to_le_bytes()); // FirstUsableLBA
-        image[gpt_offset + 48..gpt_offset + 56]
-            .copy_from_slice(&(total_sectors - 34).to_le_bytes()); // LastUsableLBA
-        image[gpt_offset + 56..gpt_offset + 72].copy_from_slice(&[0x77; 16]); // Disk GUID
-        image[gpt_offset + 72..gpt_offset + 80].copy_from_slice(&2u64.to_le_bytes()); // PartitionEntryLBA
-        image[gpt_offset + 80..gpt_offset + 84].copy_from_slice(&128u32.to_le_bytes()); // NumberOfPartitionEntries
-        image[gpt_offset + 84..gpt_offset + 88].copy_from_slice(&128u32.to_le_bytes()); // SizeOfPartitionEntry
+        // Sector 1 (offset 512): Primary GPT Header
+        crate::error::slice_copy(image.as_mut(), 512..520, b"EFI PART");
+        crate::error::slice_copy(image.as_mut(), 520..524, &0x0001_0000u32.to_le_bytes());
+        crate::error::slice_copy(image.as_mut(), 524..528, &92u32.to_le_bytes());
+        crate::error::slice_copy(image.as_mut(), 536..544, &1u64.to_le_bytes());
+        crate::error::slice_copy(
+            image.as_mut(),
+            544..552,
+            &total_sectors.saturating_sub(1).to_le_bytes(),
+        );
+        crate::error::slice_copy(image.as_mut(), 552..560, &34u64.to_le_bytes());
+        crate::error::slice_copy(
+            image.as_mut(),
+            560..568,
+            &total_sectors.saturating_sub(34).to_le_bytes(),
+        );
+        crate::error::slice_copy(image.as_mut(), 568..584, &[0x77; 16]);
+        crate::error::slice_copy(image.as_mut(), 584..592, &2u64.to_le_bytes());
+        crate::error::slice_copy(image.as_mut(), 592..596, &128u32.to_le_bytes());
+        crate::error::slice_copy(image.as_mut(), 596..600, &128u32.to_le_bytes());
 
         // Sectors 2..33: GPT Partition Entries (Entry 0 = ESP, Entry 1 = Payload)
-        let pe_offset = 2 * (sector_size as usize);
+        let pe_offset = (sector_size as usize).saturating_mul(2);
 
         // Entry 0: ESP
         let esp_entry = GptPartitionEntry {
@@ -1061,7 +1219,11 @@ impl LiveMediaGenerator {
             attributes: 0,
             name: "EFI System Partition".to_string(),
         };
-        image[pe_offset..pe_offset + 128].copy_from_slice(&esp_entry.serialize());
+        crate::error::slice_copy(
+            image.as_mut(),
+            pe_offset..pe_offset.saturating_add(128),
+            &esp_entry.serialize(),
+        );
 
         // Entry 1: Payload
         let payload_entry = GptPartitionEntry {
@@ -1072,13 +1234,20 @@ impl LiveMediaGenerator {
             attributes: 0,
             name: "Installer Payload".to_string(),
         };
-        image[pe_offset + 128..pe_offset + 256].copy_from_slice(&payload_entry.serialize());
+        crate::error::slice_copy(
+            image.as_mut(),
+            pe_offset.saturating_add(128)..pe_offset.saturating_add(256),
+            &payload_entry.serialize(),
+        );
 
         // Write bootloader payload at ESP sector (LBA 2048)
-        let esp_data_offset = 2048 * (sector_size as usize);
+        let esp_data_offset = (sector_size as usize).saturating_mul(2048);
         let copy_len = self.bootloader_efi.len().min(512 * 512);
-        image[esp_data_offset..esp_data_offset + copy_len]
-            .copy_from_slice(&self.bootloader_efi[..copy_len]);
+        crate::error::slice_copy(
+            image.as_mut(),
+            esp_data_offset..esp_data_offset.saturating_add(copy_len),
+            self.bootloader_efi.get(..copy_len).unwrap_or_default(),
+        );
 
         image
     }
@@ -1108,7 +1277,9 @@ impl WinPeHarness {
         if additional_args.is_empty() {
             s.push_str("X:\\msi\\msi-cli.exe --tui\r\n");
         } else {
-            let _ = writeln!(s, "X:\\msi\\msi-cli.exe --tui {additional_args}");
+            std::hint::black_box(
+                writeln!(s, "X:\\msi\\msi-cli.exe --tui {additional_args}").is_ok(),
+            );
         }
         s.push_str("\r\nif errorlevel 1 (\r\n");
         s.push_str("    echo Installer exited with an error. Spawning recovery shell...\r\n");
@@ -1139,9 +1310,9 @@ impl WinPeHarness {
     ) -> String {
         let mut s = String::from("# Automates injection of msi-cli into WinPE boot.wim\n");
         s.push_str("$ErrorActionPreference = \"Stop\"\n\n");
-        let _ = writeln!(s, "$WimPath = \"{wim_path}\"");
-        let _ = writeln!(s, "$CliPath = \"{cli_binary_path}\"");
-        let _ = writeln!(s, "$MountDir = \"{mount_dir}\"");
+        std::hint::black_box(writeln!(s, "$WimPath = \"{wim_path}\"").is_ok());
+        std::hint::black_box(writeln!(s, "$CliPath = \"{cli_binary_path}\"").is_ok());
+        std::hint::black_box(writeln!(s, "$MountDir = \"{mount_dir}\"").is_ok());
         s.push_str("\nNew-Item -ItemType Directory -Force -Path $MountDir | Out-Null\n");
         s.push_str("Write-Host \"Mounting WinPE image...\"\n");
         s.push_str("dism /Mount-Wim /WimFile:$WimPath /Index:1 /MountDir:$MountDir\n\n");
@@ -1316,11 +1487,11 @@ mod tests {
         assert!(sections.is_ok());
         let sec_list = sections.unwrap_or_default();
         assert_eq!(sec_list.len(), 5);
-        assert_eq!(sec_list[0].0, ".cmdline");
-        assert_eq!(sec_list[1].0, ".osrel");
-        assert_eq!(sec_list[2].0, ".initrd");
-        assert_eq!(sec_list[3].0, ".linux");
-        assert_eq!(sec_list[4].0, ".uname");
+        assert_eq!(sec_list.first().cloned().unwrap_or_default().0, ".cmdline");
+        assert_eq!(sec_list.get(1).cloned().unwrap_or_default().0, ".osrel");
+        assert_eq!(sec_list.get(2).cloned().unwrap_or_default().0, ".initrd");
+        assert_eq!(sec_list.get(3).cloned().unwrap_or_default().0, ".linux");
+        assert_eq!(sec_list.get(4).cloned().unwrap_or_default().0, ".uname");
         for sec in &sec_list {
             assert_eq!(sec.3, 0x4000_0040);
         }
@@ -1342,16 +1513,17 @@ mod tests {
         bad_magic2.resize(100, 0);
         assert!(UkiPackager::query_sections(&bad_magic2).is_err());
         let mut bad_pe = uki_bytes.clone();
-        bad_pe[0x80] = 0;
+        crate::error::slice_set(bad_pe.as_mut(), 0x80, 0);
         assert!(UkiPackager::query_sections(&bad_pe).is_err());
         let mut truncated_pe = uki_bytes.clone();
-        truncated_pe[0x3C..0x40].copy_from_slice(&100_000u32.to_le_bytes());
+        crate::error::slice_copy(truncated_pe.as_mut(), 0x3C..0x40, &100_000u32.to_le_bytes());
         assert!(UkiPackager::query_sections(&truncated_pe).is_err());
 
         // Test section table bounds overflow triggering loop break
         let mut overflow_sec_pe = uki_bytes;
-        overflow_sec_pe[0x80 + 6] = 250;
-        let query_overflow = UkiPackager::query_sections(&overflow_sec_pe[..1100]);
+        crate::error::slice_set(overflow_sec_pe.as_mut(), 0x80 + 6, 250);
+        let query_overflow =
+            UkiPackager::query_sections(overflow_sec_pe.get(..1100).unwrap_or_default());
         assert!(query_overflow.is_ok());
     }
 
@@ -1370,30 +1542,49 @@ mod tests {
 
         // 1. Traverse ISO-9660 PVD at sector 16
         let pvd_offset = 16 * 2048;
-        assert_eq!(&iso[pvd_offset + 1..pvd_offset + 6], b"CD001");
-        assert!(
-            String::from_utf8_lossy(&iso[pvd_offset + 40..pvd_offset + 72]).contains("MSI_INSTALL")
+        assert_eq!(
+            iso.get(pvd_offset + 1..pvd_offset + 6).unwrap_or_default(),
+            b"CD001"
         );
+        assert!(String::from_utf8_lossy(
+            iso.get(pvd_offset + 40..pvd_offset + 72)
+                .unwrap_or_default()
+        )
+        .contains("MSI_INSTALL"));
         // Root directory record at offset 156
-        let root_rec = &iso[pvd_offset + 156..pvd_offset + 190];
-        assert_eq!(root_rec[0], 34); // record length
-        assert_eq!(root_rec[25], 0x02); // directory flag
+        let root_rec = iso
+            .get(pvd_offset + 156..pvd_offset + 190)
+            .unwrap_or_default();
+        assert_eq!(root_rec.first().copied().unwrap_or_default(), 34); // record length
+        assert_eq!(root_rec.get(25).copied().unwrap_or_default(), 0x02); // directory flag
 
         // 2. Traverse El Torito Boot Record at sector 17
         let el_offset = 17 * 2048;
-        assert_eq!(&iso[el_offset + 1..el_offset + 6], b"CD001");
         assert_eq!(
-            &iso[el_offset + 7..el_offset + 30],
+            iso.get(el_offset + 1..el_offset + 6).unwrap_or_default(),
+            b"CD001"
+        );
+        assert_eq!(
+            iso.get(el_offset + 7..el_offset + 30).unwrap_or_default(),
             b"EL TORITO SPECIFICATION"
         );
 
         // 3. Traverse Boot Catalog at sector 22
         let cat_offset = 22 * 2048;
-        assert_eq!(iso[cat_offset], 0x01); // Header ID
-        assert_eq!(iso[cat_offset + 1], 0xEF); // Platform EFI
-        assert_eq!(iso[cat_offset + 0x1E], 0x55);
-        assert_eq!(iso[cat_offset + 0x1F], 0xAA);
-        assert_eq!(iso[cat_offset + 0x20], 0x88); // Bootable
+        assert_eq!(iso.get(cat_offset).copied().unwrap_or_default(), 0x01); // Header ID
+        assert_eq!(iso.get(cat_offset + 1).copied().unwrap_or_default(), 0xEF); // Platform EFI
+        assert_eq!(
+            iso.get(cat_offset + 0x1E).copied().unwrap_or_default(),
+            0x55
+        );
+        assert_eq!(
+            iso.get(cat_offset + 0x1F).copied().unwrap_or_default(),
+            0xAA
+        );
+        assert_eq!(
+            iso.get(cat_offset + 0x20).copied().unwrap_or_default(),
+            0x88
+        ); // Bootable
 
         // 4. Test USB generation and GPT parsing
         let gen_usb =
@@ -1403,25 +1594,31 @@ mod tests {
         let usb = usb_bytes.unwrap_or_default();
 
         // Check MBR (Sector 0)
-        assert_eq!(usb[450], 0xEE); // GPT protective MBR type
-        assert_eq!(usb[510], 0x55);
-        assert_eq!(usb[511], 0xAA);
+        assert_eq!(usb.get(450).copied().unwrap_or_default(), 0xEE); // GPT protective MBR type
+        assert_eq!(usb.get(510).copied().unwrap_or_default(), 0x55);
+        assert_eq!(usb.get(511).copied().unwrap_or_default(), 0xAA);
 
         // Check GPT Header (Sector 1)
         let gpt_header_offset = 512;
-        assert_eq!(&usb[gpt_header_offset..gpt_header_offset + 8], b"EFI PART");
+        assert_eq!(
+            usb.get(gpt_header_offset..gpt_header_offset + 8)
+                .unwrap_or_default(),
+            b"EFI PART"
+        );
 
         // Check GPT Partition Entry 0 (ESP) at Sector 2
         let esp_pe_offset = 2 * 512;
         assert_eq!(
-            &usb[esp_pe_offset..esp_pe_offset + 16],
+            usb.get(esp_pe_offset..esp_pe_offset + 16)
+                .unwrap_or_default(),
             &PartitionTypeGuid::ESP.0
         );
 
         // Check GPT Partition Entry 1 (Payload)
         let payload_pe_offset = (2 * 512) + 128;
         assert_eq!(
-            &usb[payload_pe_offset..payload_pe_offset + 16],
+            usb.get(payload_pe_offset..payload_pe_offset + 16)
+                .unwrap_or_default(),
             &PartitionTypeGuid::LINUX_ROOT_X86_64.0
         );
 

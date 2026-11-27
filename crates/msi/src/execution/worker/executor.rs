@@ -67,7 +67,7 @@ impl LiveWorkerExecutor {
     ///
     /// # Returns
     ///
-    /// Computed `&Path` value.
+    /// Filesystem path to the session's rollback quarantine directory.
     #[must_use]
     pub fn quarantine_dir(&self) -> &Path {
         &self.quarantine_dir
@@ -96,10 +96,10 @@ impl LiveWorkerExecutor {
             if let Some(mode) = mode_octal {
                 use std::os::unix::fs::PermissionsExt;
                 let perm = fs::Permissions::from_mode(mode);
-                let _ = fs::set_permissions(path, perm);
+                drop(fs::set_permissions(path, perm));
             }
             #[cfg(not(unix))]
-            let _ = mode_octal;
+            std::hint::black_box(&(mode_octal));
         }
         Ok(())
     }
@@ -140,7 +140,7 @@ impl LiveWorkerExecutor {
             if !self.quarantine_dir.exists() {
                 fs::create_dir_all(&self.quarantine_dir)?;
             }
-            self.counter += 1;
+            self.counter = self.counter.saturating_add(1);
             let rbf_name = format!("file_{}_{}.rbf", self.session_id, self.counter);
             let quarantine_rbf = self.quarantine_dir.join(rbf_name);
 
@@ -161,7 +161,7 @@ impl LiveWorkerExecutor {
         }
 
         // Write to temp file then rename
-        self.counter += 1;
+        self.counter = self.counter.saturating_add(1);
         let tmp_name = format!(
             "{}.tmp.{}.{}",
             target_path
@@ -179,13 +179,13 @@ impl LiveWorkerExecutor {
         if let Some(mode) = mode_octal {
             use std::os::unix::fs::PermissionsExt;
             let perm = fs::Permissions::from_mode(mode);
-            let _ = fs::set_permissions(&tmp_path, perm);
+            drop(fs::set_permissions(&tmp_path, perm));
         }
         #[cfg(not(unix))]
-        let _ = mode_octal;
+        std::hint::black_box(&(mode_octal));
 
         if let Err(e) = fs::rename(&tmp_path, target_path) {
-            let _ = fs::remove_file(&tmp_path);
+            drop(fs::remove_file(&tmp_path));
             return Err(e.into());
         }
 
@@ -250,7 +250,7 @@ impl LiveWorkerExecutor {
                                 target_path.display()
                             ));
                         }
-                        let _ = fs::remove_file(quarantine_rbf);
+                        drop(fs::remove_file(quarantine_rbf));
                     }
                 }
             }
@@ -325,34 +325,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_live_worker_executor_atomic_write_and_commit(
-    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    fn test_live_worker_executor_atomic_write_and_commit() -> Result<()> {
         let temp_dir = std::env::temp_dir().join(format!("msi_test_commit_{}", std::process::id()));
         let quarantine = temp_dir.join("quarantine");
         let target_file = temp_dir.join("app").join("config.txt");
 
         let mut executor = LiveWorkerExecutor::new(&quarantine, "sess1");
-        assert_eq!(executor.quarantine_dir(), quarantine.as_path());
+        crate::check_eq!(executor.quarantine_dir(), quarantine.as_path());
 
         // Write first version
         let res1 = executor.write_file_atomic(&target_file, b"version 1.0", Some(0o644));
-        assert!(res1.is_ok());
-        assert_eq!(fs::read(&target_file)?, b"version 1.0");
+        crate::check!(res1.is_ok());
+        crate::check_eq!(fs::read(&target_file)?, b"version 1.0");
 
         // Write second version (should quarantine v1)
         let res2 = executor.write_file_atomic(&target_file, b"version 2.0", Some(0o644));
-        assert!(res2.is_ok());
-        assert_eq!(fs::read(&target_file)?, b"version 2.0");
-        assert!(quarantine.exists());
+        crate::check!(res2.is_ok());
+        crate::check_eq!(fs::read(&target_file)?, b"version 2.0");
+        crate::check!(quarantine.exists());
 
         // Commit transaction
         let res_commit = executor.commit();
-        assert!(res_commit.is_ok());
-        assert!(!quarantine.exists());
-        assert_eq!(fs::read(&target_file)?, b"version 2.0");
+        crate::check!(res_commit.is_ok());
+        crate::check!(!quarantine.exists());
+        crate::check_eq!(fs::read(&target_file)?, b"version 2.0");
 
         // Cleanup
-        let _ = fs::remove_dir_all(&temp_dir);
+        drop(fs::remove_dir_all(&temp_dir));
         Ok(())
     }
 
@@ -361,13 +360,13 @@ mod tests {
     fn test_live_worker_executor_error_paths() {
         let temp_dir =
             std::env::temp_dir().join(format!("msi_test_exec_err_{}", std::process::id()));
-        let _ = fs::create_dir_all(&temp_dir);
+        drop(fs::create_dir_all(&temp_dir));
 
         // 1. Error creating quarantine_dir when target_path exists (quarantine_dir blocked by regular file)
         let blocked_file = temp_dir.join("blocked_file");
-        let _ = fs::write(&blocked_file, b"content");
+        drop(fs::write(&blocked_file, b"content"));
         let existing_target = temp_dir.join("existing_target.txt");
-        let _ = fs::write(&existing_target, b"original");
+        drop(fs::write(&existing_target, b"original"));
 
         let mut exec_quar_err = LiveWorkerExecutor::new(&blocked_file.join("sub"), "s1");
         assert!(exec_quar_err
@@ -376,10 +375,10 @@ mod tests {
 
         // 2. Error copying target_path to quarantine_rbf (quarantine_rbf pre-exists as directory)
         let quarantine_dir = temp_dir.join("quar2");
-        let _ = fs::create_dir_all(&quarantine_dir);
+        drop(fs::create_dir_all(&quarantine_dir));
         let mut exec_copy_err = LiveWorkerExecutor::new(&quarantine_dir, "s2");
         let rbf_dir = quarantine_dir.join("file_s2_1.rbf");
-        let _ = fs::create_dir_all(&rbf_dir);
+        drop(fs::create_dir_all(&rbf_dir));
         assert!(exec_copy_err
             .write_file_atomic(&existing_target, b"new", None)
             .is_err());
@@ -388,23 +387,22 @@ mod tests {
         let new_target = temp_dir.join("new_file.txt");
         let mut exec_tmp_err = LiveWorkerExecutor::new(&quarantine_dir, "s3");
         let pre_existing_dir = temp_dir.join("new_file.txt.tmp.s3.1");
-        let _ = fs::create_dir_all(&pre_existing_dir);
+        drop(fs::create_dir_all(&pre_existing_dir));
         assert!(exec_tmp_err
             .write_file_atomic(&new_target, b"new", None)
             .is_err());
 
         // 4. Error in commit when quarantine_dir cannot be deleted (quarantine_dir is a regular file)
         let unremovable_quar = temp_dir.join("unremovable_quar");
-        let _ = fs::write(&unremovable_quar, b"not_a_directory");
+        drop(fs::write(&unremovable_quar, b"not_a_directory"));
         let mut exec_commit_err = LiveWorkerExecutor::new(&unremovable_quar, "s4");
         assert!(exec_commit_err.commit().is_err());
 
-        let _ = fs::remove_dir_all(&temp_dir);
+        drop(fs::remove_dir_all(&temp_dir));
     }
 
     #[test]
-    fn test_live_worker_executor_rollback_restoration(
-    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    fn test_live_worker_executor_rollback_restoration() -> Result<()> {
         let temp_dir =
             std::env::temp_dir().join(format!("msi_test_rollback_{}", std::process::id()));
         let quarantine = temp_dir.join("quarantine");
@@ -412,33 +410,33 @@ mod tests {
         let new_file = temp_dir.join("app").join("extra.dat");
 
         // Pre-create existing file
-        assert!(fs::create_dir_all(temp_dir.join("app")).is_ok());
-        assert!(fs::write(&target_file, b"pristine data").is_ok());
+        crate::check!(fs::create_dir_all(temp_dir.join("app")).is_ok());
+        crate::check!(fs::write(&target_file, b"pristine data").is_ok());
 
         let mut executor = LiveWorkerExecutor::new(&quarantine, "sess2");
 
         // Overwrite existing file and write newly created file
-        assert!(executor
+        crate::check!(executor
             .write_file_atomic(&target_file, b"corrupted data", None)
             .is_ok());
-        assert!(executor
+        crate::check!(executor
             .write_file_atomic(&new_file, b"new extra data", None)
             .is_ok());
 
-        assert_eq!(fs::read(&target_file)?, b"corrupted data");
-        assert!(new_file.exists());
+        crate::check_eq!(fs::read(&target_file)?, b"corrupted data");
+        crate::check!(new_file.exists());
 
         // Rollback
         let res_rollback = executor.rollback();
-        assert!(res_rollback.is_ok());
+        crate::check!(res_rollback.is_ok());
 
         // Verify original file restored and new file removed
-        assert_eq!(fs::read(&target_file)?, b"pristine data");
-        assert!(!new_file.exists());
-        assert!(!quarantine.exists());
+        crate::check_eq!(fs::read(&target_file)?, b"pristine data");
+        crate::check!(!new_file.exists());
+        crate::check!(!quarantine.exists());
 
         // Cleanup
-        let _ = fs::remove_dir_all(&temp_dir);
+        drop(fs::remove_dir_all(&temp_dir));
         Ok(())
     }
 
@@ -475,14 +473,14 @@ mod tests {
         // Find quarantine rbf and remove it
         for record in executor.installed_files.values() {
             if let InstalledFileRecord::Overwritten { quarantine_rbf, .. } = record {
-                let _ = fs::remove_file(quarantine_rbf);
+                drop(fs::remove_file(quarantine_rbf));
             }
         }
 
         // Test rollback where created directory was already removed
         let sub_dir = temp_dir.join("sub_to_delete");
         assert!(executor.create_directory(&sub_dir, None).is_ok());
-        let _ = fs::remove_dir(&sub_dir); // dir.exists() becomes false
+        drop(fs::remove_dir(&sub_dir)); // dir.exists() becomes false
 
         // Test writing a file when quarantine_dir already exists
         assert!(fs::create_dir_all(&quarantine).is_ok());
@@ -512,7 +510,7 @@ mod tests {
                 .is_err());
         }
 
-        let _ = fs::remove_dir_all(&temp_dir);
+        drop(fs::remove_dir_all(&temp_dir));
     }
 }
 
@@ -521,18 +519,18 @@ mod worker_executor_additional_tests {
     use super::*;
 
     #[test]
-    fn test_executor_rollback_failure() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    fn test_executor_rollback_failure() -> Result<()> {
         let temp_dir = tempfile::tempdir()?;
         let q_dir = temp_dir.path().join("quarantine");
-        assert!(fs::create_dir_all(&q_dir).is_ok());
+        crate::check!(fs::create_dir_all(&q_dir).is_ok());
         // 4. remove_dir_all fails on quarantine_dir when quarantine_dir is a regular file
         let q_file = temp_dir.path().join("quarantine_file");
-        assert!(fs::write(&q_file, b"not_a_dir").is_ok());
+        crate::check!(fs::write(&q_file, b"not_a_dir").is_ok());
         let mut exec = LiveWorkerExecutor::new(&q_file, "test");
 
         // 1. NewlyCreated fails (try to remove_file on a directory)
         let dir_as_file = temp_dir.path().join("dir_as_file");
-        assert!(fs::create_dir_all(&dir_as_file).is_ok());
+        crate::check!(fs::create_dir_all(&dir_as_file).is_ok());
         exec.installed_files.insert(
             dir_as_file.clone(),
             InstalledFileRecord::NewlyCreated(dir_as_file),
@@ -540,9 +538,9 @@ mod worker_executor_additional_tests {
 
         // 2. Overwritten restore fails (try to copy a file over an existing directory)
         let rbf_file = q_dir.join("test.rbf");
-        assert!(fs::write(&rbf_file, "data").is_ok());
+        crate::check!(fs::write(&rbf_file, "data").is_ok());
         let dir_target = temp_dir.path().join("dir_target");
-        assert!(fs::create_dir_all(&dir_target).is_ok());
+        crate::check!(fs::create_dir_all(&dir_target).is_ok());
         exec.installed_files.insert(
             dir_target.clone(),
             InstalledFileRecord::Overwritten {
@@ -553,18 +551,18 @@ mod worker_executor_additional_tests {
 
         // 3. remove_dir fails (try to read_dir on a file)
         let dir_in_q = q_dir.join("empty_dir");
-        assert!(fs::write(&dir_in_q, "data").is_ok());
+        crate::check!(fs::write(&dir_in_q, "data").is_ok());
         exec.created_directories.push(dir_in_q);
 
         // 3.b non-empty directory (will skip removing)
         let non_empty_dir = q_dir.join("non_empty_dir");
-        assert!(fs::create_dir_all(&non_empty_dir).is_ok());
-        assert!(fs::write(non_empty_dir.join("file"), "data").is_ok());
+        crate::check!(fs::create_dir_all(&non_empty_dir).is_ok());
+        crate::check!(fs::write(non_empty_dir.join("file"), "data").is_ok());
         exec.created_directories.push(non_empty_dir);
 
         // 3.c remove_dir fails on empty directory
         let unremovable_child = q_dir.join("unremovable_child");
-        assert!(fs::create_dir_all(&unremovable_child).is_ok());
+        crate::check!(fs::create_dir_all(&unremovable_child).is_ok());
         #[cfg(windows)]
         let prev_cwd = std::env::current_dir()?;
         #[cfg(windows)]
@@ -576,32 +574,31 @@ mod worker_executor_additional_tests {
 
         let res = exec.rollback();
         #[cfg(windows)]
-        let _ = std::env::set_current_dir(prev_cwd);
-        assert!(res.is_err());
+        std::hint::black_box(&(std::env::set_current_dir(prev_cwd)));
+        crate::check!(res.is_err());
         let err_msg = res.err().unwrap_or_default().to_string();
-        assert!(err_msg.contains("remove newly created file"));
-        assert!(err_msg.contains("restore quarantined file"));
-        assert!(err_msg.contains("remove created directory"));
-        assert!(err_msg.contains("purge quarantine directory"));
+        crate::check!(err_msg.contains("remove newly created file"));
+        crate::check!(err_msg.contains("restore quarantined file"));
+        crate::check!(err_msg.contains("remove created directory"));
+        crate::check!(err_msg.contains("purge quarantine directory"));
         Ok(())
     }
 
     #[test]
-    fn test_recover_interrupted_transaction() -> std::result::Result<(), Box<dyn std::error::Error>>
-    {
+    fn test_recover_interrupted_transaction() -> Result<()> {
         let temp_dir = tempfile::tempdir()?;
         let q_dir = temp_dir.path().join("quarantine");
-        assert!(fs::create_dir_all(&q_dir).is_ok());
+        crate::check!(fs::create_dir_all(&q_dir).is_ok());
 
         // No rbs file
-        assert!(LiveWorkerExecutor::recover_interrupted_transaction(&q_dir).is_ok());
+        crate::check!(LiveWorkerExecutor::recover_interrupted_transaction(&q_dir).is_ok());
 
         // Write empty rbs file
         let rbs_path = q_dir.join("rollback.rbs");
         let script = crate::execution::script::RollbackScript::new();
-        assert!(fs::write(&rbs_path, script.serialize()).is_ok());
+        crate::check!(fs::write(&rbs_path, script.serialize()).is_ok());
 
-        assert!(LiveWorkerExecutor::recover_interrupted_transaction(&q_dir).is_ok());
+        crate::check!(LiveWorkerExecutor::recover_interrupted_transaction(&q_dir).is_ok());
         Ok(())
     }
 
@@ -625,7 +622,6 @@ mod worker_executor_additional_tests {
         assert!(format!("{rec4:?}").contains("target_path"), "format check");
 
         let exec = LiveWorkerExecutor::default();
-        #[allow(clippy::redundant_clone)]
         let exec_clone = exec.clone();
         let exec_dbg = format!("{exec:?}");
         let exec_clone_dbg = format!("{exec_clone:?}");

@@ -39,10 +39,10 @@ pub trait HostSystem {
     ///
     /// # Arguments
     ///
-    /// * `file` - Target file path or identifier.
-    /// * `section` - Intermediate object section receiving symbols and table rows.
-    /// * `key` - Registry key path or lookup identifier.
-    /// * `field` - The field value.
+    /// * `file` - Target INI filename or path.
+    /// * `section` - INI section header name.
+    /// * `key` - INI key name within `section`.
+    /// * `field` - Optional 1-based comma-delimited field index within the INI value (`0` or `None` for the entire value).
     ///
     /// # Returns
     ///
@@ -90,8 +90,8 @@ pub trait HostSystem {
     ///
     /// # Arguments
     ///
-    /// * `path` - Filesystem path to the target file or directory.
-    /// * `sig` - The sig value.
+    /// * `path` - Filesystem path to the candidate file or directory.
+    /// * `sig` - File version, size, date, and language [`Signature`] constraints to verify.
     ///
     /// # Returns
     ///
@@ -228,7 +228,7 @@ impl<'a, H: HostSystem> AppSearch<'a, H> {
     /// # Arguments
     ///
     /// * `db` - In-memory linked MSI database to inspect or mutate.
-    /// * `host` - The host value.
+    /// * `host` - Platform [`HostSystem`] provider used to query registry keys, INI files, and directories.
     ///
     /// # Returns
     ///
@@ -245,7 +245,7 @@ impl<'a, H: HostSystem> AppSearch<'a, H> {
     ///
     /// # Returns
     ///
-    /// `Ok(HashMap<String)` on success, or an error if the operation fails.
+    /// Mapping of `AppSearch` property identifiers to their resolved paths or values.
     pub fn execute(&self) -> Result<HashMap<String, String>> {
         let mut results = HashMap::new();
         // Parse the AppSearch table
@@ -369,11 +369,11 @@ impl<'a, H: HostSystem> AppSearch<'a, H> {
     ///
     /// # Arguments
     ///
-    /// * `locator_type` - The locator type value.
+    /// * `locator_type` - `msidbLocatorType*` bitmask (`0` = directory, `1` = file name, `2` = raw value).
     ///
     /// # Returns
     ///
-    /// `true` if the check succeeds or state matches, `false` otherwise.
+    /// `true` when `locator_type` designates a directory (`0`) or file path (`1`).
     const fn is_file_or_dir_locator(locator_type: u32) -> bool {
         locator_type == 0 || locator_type == 1
     }
@@ -551,7 +551,7 @@ impl HostSystem for DefaultHostSystem {
         if !path.exists() {
             return Ok(None);
         }
-        let content = std::fs::read_to_string(path).unwrap_or_default();
+        let content = std::fs::read_to_string(path)?;
         let parsed = crate::platform::odbc::OdbcManager::parse_ini(&content)?;
         let Some(val) = parsed.get(section).and_then(|sec| sec.get(key)) else {
             return Ok(None);
@@ -559,7 +559,7 @@ impl HostSystem for DefaultHostSystem {
         if let Some(idx) = field.filter(|&f| f > 0) {
             let part = val
                 .split(',')
-                .nth((idx - 1) as usize)
+                .nth(idx.saturating_sub(1) as usize)
                 .map_or(val.as_str(), str::trim);
             return Ok(Some(part.to_string()));
         }
@@ -662,17 +662,17 @@ mod tests {
     }
 
     #[test]
-    fn test_appsearch_empty() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    fn test_appsearch_empty() -> crate::Result<()> {
         let db = LinkedDatabase::new()?;
         let host = MockHost::default();
         let app_search = AppSearch::new(&db, host);
         let res = app_search.execute()?;
-        assert!(res.is_empty());
+        crate::check!(res.is_empty());
         Ok(())
     }
 
     #[test]
-    fn test_appsearch_reglocator_raw() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    fn test_appsearch_reglocator_raw() -> crate::Result<()> {
         let mut db = LinkedDatabase::new()?;
         db.add_record(
             "AppSearch",
@@ -743,12 +743,12 @@ mod tests {
 
         let app_search = AppSearch::new(&db, host);
         let res = app_search.execute()?;
-        assert_eq!(&res["MYPROP"], "C:\\Acme");
+        crate::check_eq!(crate::error::map_get(&res, "MYPROP")?, "C:\\Acme");
         Ok(())
     }
 
     #[test]
-    fn test_appsearch_reglocator_file_sig() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    fn test_appsearch_reglocator_file_sig() -> crate::Result<()> {
         let mut db = LinkedDatabase::new()?;
         db.add_record(
             "AppSearch",
@@ -831,12 +831,12 @@ mod tests {
 
         let app_search = AppSearch::new(&db, host);
         let res = app_search.execute()?;
-        assert_eq!(&res["MYPROP"], "C:\\Acme\\acme.exe");
+        crate::check_eq!(crate::error::map_get(&res, "MYPROP")?, "C:\\Acme\\acme.exe");
         Ok(())
     }
 
     #[test]
-    fn test_appsearch_inilocator() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    fn test_appsearch_inilocator() -> crate::Result<()> {
         let mut db = LinkedDatabase::new()?;
         db.add_record(
             "AppSearch",
@@ -909,12 +909,12 @@ mod tests {
 
         let app_search = AppSearch::new(&db, host);
         let res = app_search.execute()?;
-        assert_eq!(&res["MYINI"], "IniValue");
+        crate::check_eq!(crate::error::map_get(&res, "MYINI")?, "IniValue");
         Ok(())
     }
 
     #[test]
-    fn test_appsearch_drlocator() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    fn test_appsearch_drlocator() -> crate::Result<()> {
         let mut db = LinkedDatabase::new()?;
         db.add_record(
             "AppSearch",
@@ -980,13 +980,15 @@ mod tests {
 
         let app_search = AppSearch::new(&db, host);
         let res = app_search.execute()?;
-        assert_eq!(&res["MYDIR"], "C:\\Program Files\\Acme");
+        crate::check_eq!(
+            crate::error::map_get(&res, "MYDIR")?,
+            "C:\\Program Files\\Acme"
+        );
         Ok(())
     }
 
     #[test]
-    fn test_appsearch_drlocator_with_signature(
-    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    fn test_appsearch_drlocator_with_signature() -> crate::Result<()> {
         let mut db = LinkedDatabase::new()?;
         db.add_record(
             "AppSearch",
@@ -1067,12 +1069,12 @@ mod tests {
 
         let app_search = AppSearch::new(&db, host);
         let res = app_search.execute()?;
-        assert_eq!(&res["MYFILE"], "C:\\App\\app.exe");
+        crate::check_eq!(crate::error::map_get(&res, "MYFILE")?, "C:\\App\\app.exe");
         Ok(())
     }
 
     #[test]
-    fn test_appsearch_complocator() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    fn test_appsearch_complocator() -> crate::Result<()> {
         let mut db = LinkedDatabase::new()?;
         db.add_record(
             "AppSearch",
@@ -1093,7 +1095,7 @@ mod tests {
         let host = MockHost::default();
         let app_search = AppSearch::new(&db, host);
         let res = app_search.execute()?;
-        assert!(res.is_empty());
+        crate::check!(res.is_empty());
 
         let mut host_found = MockHost::default();
         host_found.registry.insert(
@@ -1107,7 +1109,7 @@ mod tests {
         );
         let app_search_found = AppSearch::new(&db, host_found);
         let res_found = app_search_found.execute()?;
-        assert_eq!(
+        crate::check_eq!(
             res_found.get("MYCOMP"),
             Some(&r"C:\App\comp.exe".to_string())
         );
@@ -1115,7 +1117,7 @@ mod tests {
     }
 
     #[test]
-    fn test_appsearch_extra_coverage() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    fn test_appsearch_extra_coverage() -> crate::Result<()> {
         let mut db = LinkedDatabase::new()?;
         // 1) AppSearch empty prop/sig
         db.add_record(
@@ -1213,170 +1215,76 @@ mod tests {
             .insert(r"C:\FailFile.exe".to_string(), false);
         let app_search = AppSearch::new(&db, host);
         let res = app_search.execute()?;
-        assert_eq!(&res["MYINIFILE"], r"C:\IniFile");
+        crate::check_eq!(crate::error::map_get(&res, "MYINIFILE")?, r"C:\IniFile");
         Ok(())
     }
 
-    #[test]
-    #[allow(clippy::too_many_lines)]
-    fn test_appsearch_extra_coverage_pt2() -> std::result::Result<(), Box<dyn std::error::Error>> {
-        let mut db = LinkedDatabase::new()?;
+    /// Populates `AppSearch`, `DrLocator`, `Signature`, `RegLocator`, and `IniLocator` test rows in `db`.
+    fn populate_appsearch_extra_pt2_db(db: &mut LinkedDatabase) {
+        for (prop, sig) in [
+            ("MYDIRPARENT", "SigDirParent"),
+            ("MYDIRBOTH", "SigDirBoth"),
+            ("MYDIRFAIL", "SigDirFail"),
+            ("MYFILEFAIL", "SigFileFail"),
+            ("MYFILEFAIL2", "SigFileFail2"),
+            ("MYREGNONE", "SigRegNone"),
+            ("MYININONE", "SigIniNone"),
+        ] {
+            db.add_record(
+                "AppSearch",
+                Record::with_fields(vec![
+                    FieldValue::String(prop.to_string()),
+                    FieldValue::String(sig.to_string()),
+                ]),
+            );
+        }
 
-        // 5) DrLocator missing path but has parent (line 216), parent resolves to "C:\Parent"
-        db.add_record(
-            "AppSearch",
-            Record::with_fields(vec![
-                FieldValue::String("MYDIRPARENT".to_string()),
-                FieldValue::String("SigDirParent".to_string()),
-            ]),
-        );
-        db.add_record(
-            "DrLocator",
-            Record::with_fields(vec![
-                FieldValue::String("SigDirParent".to_string()),
-                FieldValue::String("SigParentReg".to_string()),
-                FieldValue::Null,
-                FieldValue::Null,
-            ]),
-        );
-        db.add_record(
-            "RegLocator",
-            Record::with_fields(vec![
-                FieldValue::String("SigParentReg".to_string()),
-                FieldValue::Long(2),
-                FieldValue::String("Software\\Parent".to_string()),
-                FieldValue::Null,
-                FieldValue::Long(2),
-            ]),
-        );
+        for (sig, parent, path) in [
+            ("SigDirParent", Some("SigParentReg"), None),
+            ("SigDirBoth", Some("SigParentReg"), Some("Child")),
+            ("SigDirFail", None, Some("C:\\MissingDir")),
+            ("SigFileFail", None, Some("")),
+            ("SigFileFail2", None, Some("C:\\Found")),
+        ] {
+            db.add_record(
+                "DrLocator",
+                Record::with_fields(vec![
+                    FieldValue::String(sig.to_string()),
+                    parent.map_or(FieldValue::Null, |s| FieldValue::String(s.to_string())),
+                    path.map_or(FieldValue::Null, |s| FieldValue::String(s.to_string())),
+                    FieldValue::Null,
+                ]),
+            );
+        }
 
-        // 6) DrLocator with parent and path (line 213)
-        db.add_record(
-            "AppSearch",
-            Record::with_fields(vec![
-                FieldValue::String("MYDIRBOTH".to_string()),
-                FieldValue::String("SigDirBoth".to_string()),
-            ]),
-        );
-        db.add_record(
-            "DrLocator",
-            Record::with_fields(vec![
-                FieldValue::String("SigDirBoth".to_string()),
-                FieldValue::String("SigParentReg".to_string()),
-                FieldValue::String("Child".to_string()),
-                FieldValue::Null,
-            ]),
-        );
+        for (sig, key) in [
+            ("SigParentReg", "Software\\Parent"),
+            ("SigRegNone", "Software\\None"),
+        ] {
+            db.add_record(
+                "RegLocator",
+                Record::with_fields(vec![
+                    FieldValue::String(sig.to_string()),
+                    FieldValue::Long(2),
+                    FieldValue::String(key.to_string()),
+                    FieldValue::Null,
+                    FieldValue::Long(2),
+                ]),
+            );
+        }
 
-        // 7) DrLocator find_dir fails (Line 390)
-        db.add_record(
-            "AppSearch",
-            Record::with_fields(vec![
-                FieldValue::String("MYDIRFAIL".to_string()),
-                FieldValue::String("SigDirFail".to_string()),
-            ]),
-        );
-        db.add_record(
-            "DrLocator",
-            Record::with_fields(vec![
-                FieldValue::String("SigDirFail".to_string()),
-                FieldValue::Null,
-                FieldValue::String("C:\\MissingDir".to_string()),
-                FieldValue::Null,
-            ]),
-        );
+        for (sig, file_name) in [
+            ("SigFileFail", "missing.exe"),
+            ("SigFileFail2", "found_bad_sig.exe"),
+        ] {
+            let mut fields = vec![
+                FieldValue::String(sig.to_string()),
+                FieldValue::String(file_name.to_string()),
+            ];
+            fields.extend(std::iter::repeat_n(FieldValue::Null, 7));
+            db.add_record("Signature", Record::with_fields(fields));
+        }
 
-        // 8) DrLocator find_file empty path (Line 376) and fails (Line 383, 225)
-        db.add_record(
-            "AppSearch",
-            Record::with_fields(vec![
-                FieldValue::String("MYFILEFAIL".to_string()),
-                FieldValue::String("SigFileFail".to_string()),
-            ]),
-        );
-        db.add_record(
-            "DrLocator",
-            Record::with_fields(vec![
-                FieldValue::String("SigFileFail".to_string()),
-                FieldValue::Null,
-                FieldValue::String(String::new()),
-                FieldValue::Null,
-            ]),
-        );
-        db.add_record(
-            "Signature",
-            Record::with_fields(vec![
-                FieldValue::String("SigFileFail".to_string()),
-                FieldValue::String("missing.exe".to_string()),
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-            ]),
-        );
-
-        // 9) DrLocator check_signature fails (Line 224)
-        db.add_record(
-            "AppSearch",
-            Record::with_fields(vec![
-                FieldValue::String("MYFILEFAIL2".to_string()),
-                FieldValue::String("SigFileFail2".to_string()),
-            ]),
-        );
-        db.add_record(
-            "DrLocator",
-            Record::with_fields(vec![
-                FieldValue::String("SigFileFail2".to_string()),
-                FieldValue::Null,
-                FieldValue::String("C:\\Found".to_string()),
-                FieldValue::Null,
-            ]),
-        );
-        db.add_record(
-            "Signature",
-            Record::with_fields(vec![
-                FieldValue::String("SigFileFail2".to_string()),
-                FieldValue::String("found_bad_sig.exe".to_string()),
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-            ]),
-        );
-
-        // RegLocator value not found
-        db.add_record(
-            "AppSearch",
-            Record::with_fields(vec![
-                FieldValue::String("MYREGNONE".to_string()),
-                FieldValue::String("SigRegNone".to_string()),
-            ]),
-        );
-        db.add_record(
-            "RegLocator",
-            Record::with_fields(vec![
-                FieldValue::String("SigRegNone".to_string()),
-                FieldValue::Long(2),
-                FieldValue::String("Software\\None".to_string()),
-                FieldValue::Null,
-                FieldValue::Long(2),
-            ]),
-        );
-
-        // IniLocator value not found
-        db.add_record(
-            "AppSearch",
-            Record::with_fields(vec![
-                FieldValue::String("MYININONE".to_string()),
-                FieldValue::String("SigIniNone".to_string()),
-            ]),
-        );
         db.add_record(
             "IniLocator",
             Record::with_fields(vec![
@@ -1388,6 +1296,17 @@ mod tests {
                 FieldValue::Long(2),
             ]),
         );
+    }
+
+    /// Tests parent `DrLocator` resolution, missing directory/file fallbacks, and signature rejections.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::error::MsiError`] if database initialization or `AppSearch::execute` fails.
+    #[test]
+    fn test_appsearch_extra_coverage_pt2() -> crate::Result<()> {
+        let mut db = LinkedDatabase::new()?;
+        populate_appsearch_extra_pt2_db(&mut db);
 
         let mut host = MockHost::default();
         host.ini.insert(
@@ -1405,7 +1324,6 @@ mod tests {
         );
         host.signatures
             .insert("C:\\FailFile.exe".to_string(), false);
-
         host.registry.insert(
             (2, "Software\\Parent".to_string(), None),
             "C:\\Parent".to_string(),
@@ -1416,7 +1334,6 @@ mod tests {
             "C:\\Parent\\Child".to_string(),
             "C:\\Parent\\Child".to_string(),
         );
-
         host.files.insert(
             "C:\\Found\\found_bad_sig.exe".to_string(),
             "C:\\Found\\found_bad_sig.exe".to_string(),
@@ -1427,14 +1344,16 @@ mod tests {
         let app_search = AppSearch::new(&db, host);
         let res = app_search.execute()?;
 
-        assert_eq!(&res["MYDIRPARENT"], "C:\\Parent");
-        assert_eq!(&res["MYDIRBOTH"], "C:\\Parent\\Child");
+        crate::check_eq!(crate::error::map_get(&res, "MYDIRPARENT")?, "C:\\Parent");
+        crate::check_eq!(
+            crate::error::map_get(&res, "MYDIRBOTH")?,
+            "C:\\Parent\\Child"
+        );
         Ok(())
     }
 
     #[test]
-    fn test_appsearch_locator_type_unsupported(
-    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    fn test_appsearch_locator_type_unsupported() -> crate::Result<()> {
         let mut db = LinkedDatabase::new()?;
         db.add_record(
             "AppSearch",
@@ -1527,12 +1446,12 @@ mod tests {
 
         let app_search = AppSearch::new(&db, host);
         let res = app_search.execute()?;
-        assert!(res.is_empty());
+        crate::check!(res.is_empty());
         Ok(())
     }
 
     #[test]
-    fn test_appsearch_negative_values() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    fn test_appsearch_negative_values() -> crate::Result<()> {
         let mut db = LinkedDatabase::new()?;
         db.add_record(
             "AppSearch",
@@ -1566,12 +1485,12 @@ mod tests {
         );
         let host = MockHost::default();
         let app_search = AppSearch::new(&db, host);
-        let _ = app_search.execute();
+        drop(app_search.execute());
         Ok(())
     }
 
     #[test]
-    fn test_appsearch_errors() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    fn test_appsearch_errors() -> crate::Result<()> {
         let mut db = LinkedDatabase::new()?;
         db.add_record(
             "DrLocator",
@@ -1584,7 +1503,7 @@ mod tests {
         );
         let host = MockHost::default();
         let app_search = AppSearch::new(&db, host);
-        let _ = app_search.execute();
+        drop(app_search.execute());
         Ok(())
     }
 }
@@ -1663,7 +1582,7 @@ mod appsearch_tests_extra {
     }
 
     #[test]
-    fn test_appsearch_extra_coverage() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    fn test_appsearch_extra_coverage() -> crate::Result<()> {
         let mut db = LinkedDatabase::new()?;
         for (prop, sig) in [
             ("", "SigEmpty"),
@@ -1755,9 +1674,9 @@ mod appsearch_tests_extra {
         let app_search = AppSearch::new(&db, host);
         let res = app_search.execute()?;
 
-        assert_eq!(res.get("MYINIFILE"), Some(&"C:\\IniFile".to_string()));
-        assert_eq!(res.get("MYDIRPARENT"), Some(&"C:\\Parent".to_string()));
-        assert_eq!(res.get("MYDIRBOTH"), Some(&"C:\\Parent\\Child".to_string()));
+        crate::check_eq!(res.get("MYINIFILE"), Some(&"C:\\IniFile".to_string()));
+        crate::check_eq!(res.get("MYDIRPARENT"), Some(&"C:\\Parent".to_string()));
+        crate::check_eq!(res.get("MYDIRBOTH"), Some(&"C:\\Parent\\Child".to_string()));
 
         for missing in [
             "PROP_UNRES",
@@ -1767,13 +1686,13 @@ mod appsearch_tests_extra {
             "MYFILEFAIL2",
             "PROP",
         ] {
-            assert!(!res.contains_key(missing));
+            crate::check!(!res.contains_key(missing));
         }
         Ok(())
     }
 
     #[test]
-    fn test_default_host_system() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    fn test_default_host_system() -> crate::Result<()> {
         let mut def_host = DefaultHostSystem::new();
         def_host.registry.set_value(
             crate::platform::registry_store::RegistryRoot::LocalMachine,
@@ -1781,11 +1700,11 @@ mod appsearch_tests_extra {
             Some("Path"),
             crate::platform::registry_store::RegistryValue::Sz("/opt/app".to_string()),
         );
-        assert_eq!(
+        crate::check_eq!(
             def_host.get_registry_value(2, r"Software\App", Some("Path"))?,
             Some("/opt/app".to_string())
         );
-        assert_eq!(
+        crate::check_eq!(
             def_host.get_registry_value(2, r"Software\App", Some("Missing"))?,
             None
         );
@@ -1814,49 +1733,49 @@ mod appsearch_tests_extra {
             ]),
         );
         let comp_search = AppSearch::new(&comp_db, def_host.clone());
-        assert_eq!(
+        crate::check_eq!(
             comp_search.resolve_signature("CompSig"),
             Some("/opt/comp/app.exe".to_string())
         );
-        assert_eq!(comp_search.resolve_signature("MissingCompSig"), None);
+        crate::check_eq!(comp_search.resolve_signature("MissingCompSig"), None);
 
         let tmp_dir = tempfile::tempdir()?;
         let ini_path = tmp_dir.path().join("test.ini");
         std::fs::write(&ini_path, "[Sec]\nKey=a, b, c\n")?;
         let ini_str = ini_path.to_string_lossy().to_string();
-        assert_eq!(
+        crate::check_eq!(
             def_host.get_ini_value(&ini_str, "Sec", "Key", None)?,
             Some("a, b, c".to_string())
         );
-        assert_eq!(
+        crate::check_eq!(
             def_host.get_ini_value(&ini_str, "Sec", "Key", Some(2))?,
             Some("b".to_string())
         );
-        assert_eq!(
+        crate::check_eq!(
             def_host.get_ini_value(&ini_str, "MissingSec", "Key", None)?,
             None
         );
-        assert_eq!(
+        crate::check_eq!(
             def_host.get_ini_value(&ini_str, "Sec", "MissingKey", None)?,
             None
         );
-        assert_eq!(
+        crate::check_eq!(
             def_host.get_ini_value("nonexistent.ini", "Sec", "Key", None)?,
             None
         );
         let bad_ini_path = tmp_dir.path().join("bad.ini");
         std::fs::write(&bad_ini_path, "[Sec\nInvalid\n")?;
         let bad_ini_str = bad_ini_path.to_string_lossy().to_string();
-        assert!(def_host
+        crate::check!(def_host
             .get_ini_value(&bad_ini_str, "Sec", "Key", None)
             .is_err());
 
         let dir_str = tmp_dir.path().to_string_lossy().to_string();
-        assert!(def_host.find_dir(&dir_str, 0)?.is_some());
-        assert!(def_host.find_dir("/nonexistent_dir_xyz", 0)?.is_none());
-        assert!(def_host.find_file(&dir_str, "test.ini", 0)?.is_some());
-        assert!(def_host.find_file("", &ini_str, 0)?.is_some());
-        assert!(def_host.find_file(&dir_str, "missing.ini", 0)?.is_none());
+        crate::check!(def_host.find_dir(&dir_str, 0)?.is_some());
+        crate::check!(def_host.find_dir("/nonexistent_dir_xyz", 0)?.is_none());
+        crate::check!(def_host.find_file(&dir_str, "test.ini", 0)?.is_some());
+        crate::check!(def_host.find_file("", &ini_str, 0)?.is_some());
+        crate::check!(def_host.find_file(&dir_str, "missing.ini", 0)?.is_none());
 
         let dummy_sig = Signature {
             id: "S".to_string(),
@@ -1869,7 +1788,7 @@ mod appsearch_tests_extra {
             max_date: None,
             languages: None,
         };
-        assert!(def_host.check_signature("test.ini", &dummy_sig)?);
+        crate::check!(def_host.check_signature("test.ini", &dummy_sig)?);
         Ok(())
     }
 }

@@ -34,8 +34,9 @@ pub struct DecompileArgs {
 ///
 /// `Ok` containing the formatted or resolved string, or an error on failure.
 pub fn handle_decompile(args: &DecompileArgs) -> Result<String, MsiError> {
-    let pkg = Package::open(&args.package).map_err(|e| {
-        MsiError::CommandLineError(format!("Failed to open package '{}': {e}", args.package))
+    let pkg = Package::open(&args.package).map_err(|e| MsiError::CliUsage {
+        tool: "msi decompile",
+        reason: format!("Failed to open package '{}': {e}", args.package),
     })?;
     let decompiler = msi::wix::MsiDecompiler::new(msi::wix::WixSchemaVersion::V4);
 
@@ -47,8 +48,9 @@ pub fn handle_decompile(args: &DecompileArgs) -> Result<String, MsiError> {
     let xml = decompiler.decompile_package(&pkg)?;
 
     if let Some(ref out_file) = args.output {
-        std::fs::write(out_file, xml.as_bytes()).map_err(|e| {
-            MsiError::CommandLineError(format!("Failed to write output to '{out_file}': {e}"))
+        std::fs::write(out_file, xml.as_bytes()).map_err(|e| MsiError::CliUsage {
+            tool: "msi decompile",
+            reason: format!("Failed to write output to '{out_file}': {e}"),
         })?;
         Ok(format!("Decompiled WiX source written to '{out_file}'"))
     } else {

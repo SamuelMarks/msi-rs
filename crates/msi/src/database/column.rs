@@ -250,8 +250,7 @@ impl fmt::Display for ColumnDef {
 mod tests {
 
     #[test]
-    fn test_column_def_bitmask_stream_and_string_cases(
-    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    fn test_column_def_bitmask_stream_and_string_cases() -> Result<()> {
         // Stream without trailing zeroes >= 8 shouldn't normally happen for a well-formed stream,
         // but if it does, it might fall through. Let's test the string fallbacks.
         // Stream is 0x0100.
@@ -259,32 +258,32 @@ mod tests {
         // String is 0x0C00.
         // 0x0800
         let col1 = ColumnDef::from_bitmask("Col1", 0x0800 | 0x0010)?;
-        assert_eq!(col1.data_type, DataType::String { max_len: 16 });
+        crate::check_eq!(col1.data_type, DataType::String { max_len: 16 });
 
         // 0x0400
         let col2 = ColumnDef::from_bitmask("Col2", 0x0400 | 0x0020)?;
-        assert_eq!(col2.data_type, DataType::String { max_len: 32 });
+        crate::check_eq!(col2.data_type, DataType::String { max_len: 32 });
 
         // 0x0000
         let col3 = ColumnDef::from_bitmask("Col3", 0x0030)?;
-        assert_eq!(col3.data_type, DataType::String { max_len: 48 });
+        crate::check_eq!(col3.data_type, DataType::String { max_len: 48 });
 
         // A stream type 0x0100 where trailing zeros < 8 (e.g., bitmask & 0xFF != 0)
         // should fall through to the Error since it doesn't match string categories either.
         let err = ColumnDef::from_bitmask("BadStream", 0x0100 | 0x0001);
-        assert!(err.is_err());
+        crate::check!(err.is_err());
 
         // Test falling through Short when (bitmask & 0xFF) != 2
         let err_short = ColumnDef::from_bitmask("BadShort", 0x0500 | 0x0003);
-        assert!(err_short.is_err());
+        crate::check!(err_short.is_err());
 
         // Test falling through Long when (bitmask & 0xFF) != 4
         let err_long = ColumnDef::from_bitmask("BadLong", 0x0100 | 0x0005);
-        assert!(err_long.is_err());
+        crate::check!(err_long.is_err());
 
         // Test falling through Stream when trailing zeros < 8
         let err_stream = ColumnDef::from_bitmask("BadStream2", 0x0900 | 0x0001);
-        assert!(err_stream.is_err());
+        crate::check!(err_stream.is_err());
         Ok(())
     }
     use super::*;

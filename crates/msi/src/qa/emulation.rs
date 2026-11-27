@@ -44,7 +44,7 @@ impl MockBlockDevice {
         }
 
         let ss = sector_size as usize;
-        if capacity_bytes % ss != 0 {
+        if capacity_bytes.checked_rem(ss) != Some(0) {
             return Err(MsiError::BlockDeviceError {
                 path: "mock://disk0".to_string(),
                 reason: format!(
@@ -89,7 +89,12 @@ impl MockBlockDevice {
         let len_bytes = (sector_count as usize).saturating_mul(ss);
         let end_byte = start_byte.saturating_add(len_bytes);
 
-        if end_byte > self.capacity_bytes {
+        let slice = if end_byte <= self.capacity_bytes {
+            self.storage.get(start_byte..end_byte)
+        } else {
+            None
+        };
+        let Some(slice) = slice else {
             return Err(MsiError::BlockDeviceError {
                 path: "mock://disk0".to_string(),
                 reason: format!(
@@ -97,9 +102,9 @@ impl MockBlockDevice {
                     start_byte, end_byte, self.capacity_bytes
                 ),
             });
-        }
+        };
 
-        Ok(self.storage[start_byte..end_byte].to_vec())
+        Ok(slice.to_vec())
     }
 
     /// Writes data sectors starting at the designated LBA.
@@ -107,15 +112,16 @@ impl MockBlockDevice {
     /// # Arguments
     ///
     /// * `start_lba` - Starting LBA sector index.
-    /// * `data` - Byte buffer to write (must be multiple of sector size).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`MsiError::BlockDeviceError`] if device is read-only or range exceeds capacity.
+    /// * `data` - Byte buffer to write (must be an exact multiple of `sector_size`).
     ///
     /// # Returns
     ///
-    /// `Ok(())` on success, or an [`MsiError`] if the operation fails.
+    /// `Ok(())` once `data` has been copied into the virtual sector backing store.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MsiError::BlockDeviceError`] if the device is read-only, `data.len()` is not
+    /// sector-aligned, or the target LBA range exceeds virtual disk capacity.
     pub fn write_sectors(&mut self, start_lba: u64, data: &[u8]) -> Result<()> {
         if self.read_only {
             return Err(MsiError::BlockDeviceError {
@@ -125,7 +131,7 @@ impl MockBlockDevice {
         }
 
         let ss = self.sector_size as usize;
-        if data.len() % ss != 0 {
+        if data.len().checked_rem(ss) != Some(0) {
             return Err(MsiError::BlockDeviceError {
                 path: "mock://disk0".to_string(),
                 reason: format!(
@@ -147,7 +153,12 @@ impl MockBlockDevice {
 
         let end_byte = start_byte.saturating_add(data.len());
 
-        if end_byte > self.capacity_bytes {
+        let dest = if end_byte <= self.capacity_bytes {
+            self.storage.get_mut(start_byte..end_byte)
+        } else {
+            None
+        };
+        let Some(dest) = dest else {
             return Err(MsiError::BlockDeviceError {
                 path: "mock://disk0".to_string(),
                 reason: format!(
@@ -155,9 +166,9 @@ impl MockBlockDevice {
                     start_byte, end_byte, self.capacity_bytes
                 ),
             });
-        }
+        };
 
-        self.storage[start_byte..end_byte].copy_from_slice(data);
+        dest.copy_from_slice(data);
         Ok(())
     }
 
@@ -253,6 +264,11 @@ pub struct QemuTestRunner {
 }
 
 impl Default for QemuTestRunner {
+    /// Creates a default 2 GiB / 2 vCPU `x86_64` [`QemuTestRunner`] with a 300-second timeout.
+    ///
+    /// # Returns
+    ///
+    /// Default [`QemuTestRunner`] configuration.
     fn default() -> Self {
         Self {
             qemu_binary: "qemu-system-x86_64".to_string(),
@@ -279,9 +295,10 @@ pub struct QemuProcess {
 }
 
 impl Drop for QemuProcess {
+    /// Terminates and reaps the child VM process if still running when dropped.
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        drop(self.child.kill());
+        drop(self.child.wait());
     }
 }
 
@@ -332,10 +349,10 @@ impl QemuProcess {
                     let mut stdout_buf = Vec::new();
                     let mut stderr_buf = Vec::new();
                     if let Some(ref mut out) = self.child.stdout {
-                        let _ = out.read_to_end(&mut stdout_buf);
+                        drop(out.read_to_end(&mut stdout_buf));
                     }
                     if let Some(ref mut err) = self.child.stderr {
-                        let _ = err.read_to_end(&mut stderr_buf);
+                        drop(err.read_to_end(&mut stderr_buf));
                     }
                     let stdout = String::from_utf8_lossy(&stdout_buf).to_string();
                     let stderr = String::from_utf8_lossy(&stderr_buf).to_string();
@@ -367,8 +384,8 @@ impl QemuProcess {
                 }
                 Ok(None) => {
                     if start.elapsed() > self.timeout {
-                        let _ = self.child.kill();
-                        let _ = self.child.wait();
+                        drop(self.child.kill());
+                        drop(self.child.wait());
                         return Err(MsiError::ExecutionFailed {
                             action: "qemu".to_string(),
                             return_code: 1,
@@ -458,8 +475,10 @@ impl QemuTestRunner {
     /// Returns [`MsiError::ExecutionFailed`] if spawning fails.
     pub fn spawn(&self) -> Result<QemuProcess> {
         let args = self.build_command_args();
-        let program = &args[0];
-        let rest = &args[1..];
+        let program = args
+            .first()
+            .map_or(self.qemu_binary.as_str(), String::as_str);
+        let rest = args.get(1..).unwrap_or(&[]);
         self.spawn_custom(program, rest)
     }
 
@@ -542,56 +561,56 @@ mod tests {
         GptPartitionEntry, GptTable, Lba, PartitionTypeGuid, PartitionUuid,
     };
 
-    /// Tests `MockBlockDevice` read and write operations.
+    /// Tests `MockBlockDevice` read, write, alignment, overflow, and read-only enforcement.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MsiError`] if valid mock device operations fail.
     #[test]
-    fn test_mock_block_device_read_write() {
-        let mut mock = MockBlockDevice::new(1024 * 1024, 512).unwrap_or_default();
-
-        assert_eq!(mock.capacity_bytes, 1024 * 1024);
-        assert_eq!(mock.sector_size, 512);
+    fn test_mock_block_device_read_write() -> Result<()> {
+        let mut mock = MockBlockDevice::new(1024 * 1024, 512)?;
+        crate::check_eq!(mock.capacity_bytes, 1024 * 1024);
+        crate::check_eq!(mock.sector_size, 512);
 
         let data = vec![0xAB; 512];
-        assert!(mock.write_sectors(10, &data).is_ok());
+        mock.write_sectors(10, &data)?;
+        crate::check_eq!(mock.read_sectors(10, 1)?, data);
 
-        let read = mock.read_sectors(10, 1).unwrap_or_default();
-        assert_eq!(read, data);
+        crate::check!(MockBlockDevice::new(1000, 512).is_err());
+        crate::check!(MockBlockDevice::new(1024, 100).is_err());
+        crate::check!(MockBlockDevice::new(1024, 0).is_err());
+        crate::check_eq!(MockBlockDevice::new(4096, 4096)?.sector_size, 4096);
+        crate::check!(mock.read_sectors(10000, 1).is_err());
+        crate::check!(mock.write_sectors(10000, &data).is_err());
+        crate::check!(mock.write_sectors(0, &[1, 2, 3]).is_err());
 
-        // Test invalid alignment/capacity/bounds
-        assert!(MockBlockDevice::new(1000, 512).is_err());
-        assert!(MockBlockDevice::new(1024, 100).is_err());
-        assert!(MockBlockDevice::new(1024, 0).is_err());
-        assert!(MockBlockDevice::new(4096, 4096).is_ok());
-        assert!(mock.read_sectors(10000, 1).is_err());
-        assert!(mock.write_sectors(10000, &data).is_err());
-        assert!(mock.write_sectors(0, &[1, 2, 3]).is_err()); // non-sector aligned data
-
-        // Test slice accessors
-        assert_eq!(mock.as_slice().len(), 1024 * 1024);
+        crate::check_eq!(mock.as_slice().len(), 1024 * 1024);
         let mut_slice = mock.as_mut_slice();
-        mut_slice[0] = 0x42;
-        assert_eq!(mock.as_slice()[0], 0x42);
+        *crate::error::slice_get_mut(mut_slice, 0)? = 0x42;
+        crate::check_eq!(*crate::error::slice_get(mock.as_slice(), 0)?, 0x42);
 
-        // Test usize overflow error branches if start_lba is huge
         let huge_lba = u64::MAX;
-        assert!(mock.read_sectors(huge_lba, 1).is_err());
-        assert!(mock.write_sectors(huge_lba, &data).is_err());
-
-        // Test len_bytes overflow error branch
-        assert!(mock.read_sectors(0, u32::MAX).is_err());
+        crate::check!(mock.read_sectors(huge_lba, 1).is_err());
+        crate::check!(mock.write_sectors(huge_lba, &data).is_err());
+        crate::check!(mock.read_sectors(0, u32::MAX).is_err());
 
         mock.read_only = true;
-        assert!(mock.write_sectors(0, &data).is_err());
+        crate::check!(mock.write_sectors(0, &data).is_err());
+        Ok(())
     }
 
-    /// Tests mock block device partitioning and filesystem formatting integration.
+    /// Tests mock block device GPT partitioning and FAT32 filesystem formatting integration.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MsiError`] if partitioning, sector writes, or FAT32 verification fails.
     #[test]
-    fn test_mock_block_device_partition_and_format() {
+    fn test_mock_block_device_partition_and_format() -> Result<()> {
         let total_sectors_u64 = 10_000u64;
         let capacity = 10_000 * 512;
-        let mut mock = MockBlockDevice::new(capacity, 512).unwrap_or_default();
+        let mut mock = MockBlockDevice::new(capacity, 512)?;
 
-        let mut gpt = GptTable::new(total_sectors_u64, 512, [0x11; 16]).unwrap_or_default();
-
+        let mut gpt = GptTable::new(total_sectors_u64, 512, [0x11; 16])?;
         let esp_part = GptPartitionEntry {
             type_guid: PartitionTypeGuid::ESP,
             unique_guid: PartitionUuid([1; 16]),
@@ -600,26 +619,22 @@ mod tests {
             attributes: 0,
             name: "ESP".to_string(),
         };
-        assert!(gpt.add_partition(esp_part).is_ok());
+        gpt.add_partition(esp_part)?;
 
-        let mbr_bytes = gpt.serialize_protective_mbr(512);
-        assert!(mock.write_sectors(0, &mbr_bytes).is_ok());
-
-        let hdr_bytes = gpt.serialize_header(false, 512);
-        assert!(mock.write_sectors(1, &hdr_bytes).is_ok());
-
+        mock.write_sectors(0, &gpt.serialize_protective_mbr(512))?;
+        mock.write_sectors(1, &gpt.serialize_header(false, 512))?;
         let entries_bytes = gpt.serialize_partition_entries();
-        assert!(mock.write_sectors(2, &entries_bytes[0..512]).is_ok());
+        mock.write_sectors(2, crate::error::slice_get(&entries_bytes, 0..512)?)?;
 
-        let read_mbr = mock.read_sectors(0, 1).unwrap_or_default();
-        assert_eq!(read_mbr[450], 0xEE);
-        assert_eq!(read_mbr[510], 0x55);
-        assert_eq!(read_mbr[511], 0xAA);
+        let read_mbr = mock.read_sectors(0, 1)?;
+        crate::check_eq!(*crate::error::slice_get(&read_mbr, 450)?, 0xEE);
+        crate::check_eq!(*crate::error::slice_get(&read_mbr, 510)?, 0x55);
+        crate::check_eq!(*crate::error::slice_get(&read_mbr, 511)?, 0xAA);
 
         let esp_opt = Fat32FormatOptions::default();
-        let fs_bytes =
-            Fat32Formatter::format_filesystem(1_000_000, 512, &esp_opt).unwrap_or_default();
-        assert!(FileSystemVerifier::verify(FileSystemKind::Fat32, &fs_bytes).is_ok());
+        let fs_bytes = Fat32Formatter::format_filesystem(1_000_000, 512, &esp_opt)?;
+        FileSystemVerifier::verify(FileSystemKind::Fat32, &fs_bytes)?;
+        Ok(())
     }
 
     /// Tests `MockUefiNvram` variable getter and setter.
@@ -631,13 +646,11 @@ mod tests {
 
         let var = nvram.get_variable(guid, "BootOrder");
         assert_eq!(var, Some((7, vec![1, 0, 0, 0])));
-
         assert_eq!(nvram.get_variable(guid, "NonExistent"), None);
     }
 
-    /// Tests `QemuTestRunner` argument assembly.
+    /// Tests `QemuTestRunner` argument assembly, builder methods, and missing-binary spawn rejection.
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn test_qemu_test_runner_args() {
         let runner = QemuTestRunner {
             qemu_binary: "qemu-system-x86_64".to_string(),
@@ -682,133 +695,149 @@ mod tests {
             Some("INSTALL_COMPLETE_SUCCESS".to_string())
         );
 
-        // Test spawning invalid command
-        let bad_runner = QemuTestRunner::new("/nonexistent/ovmf.fd", "/nonexistent/disk.img");
-        assert!(bad_runner
-            .spawn_custom("/nonexistent/bin/qemu_xyz", &[])
-            .is_err());
-        let _ = bad_runner.spawn();
+        let mut bad_runner = QemuTestRunner::new("/nonexistent/ovmf.fd", "/nonexistent/disk.img");
+        bad_runner.qemu_binary = "/nonexistent/bin/qemu_xyz".to_string();
+        assert!(bad_runner.spawn().is_err());
+    }
 
-        // Test execution with mock process (echo / sh)
-        #[cfg(not(windows))]
-        {
-            fn run_runner_test(res: Result<QemuProcess>, expect_ok: bool) -> String {
-                match res {
-                    Ok(mut p) => {
-                        let wait = p.wait_for_completion();
-                        assert_eq!(wait.is_ok(), expect_ok);
-                        match wait {
-                            Ok(s) => s,
-                            Err(e) => format!("{e:?}"),
-                        }
-                    }
-                    Err(e) => {
-                        assert!(!expect_ok);
-                        format!("{e:?}")
-                    }
+    /// Waits on `res` and asserts whether completion matches `expect_ok`, returning captured text or formatted error.
+    ///
+    /// # Arguments
+    ///
+    /// * `res` - Spawned [`QemuProcess`] result.
+    /// * `expect_ok` - Whether `wait_for_completion` is expected to succeed.
+    ///
+    /// # Returns
+    ///
+    /// Captured serial output on `Ok` or formatted [`MsiError`] debug string on `Err`.
+    #[cfg(not(windows))]
+    fn run_runner_test(res: Result<QemuProcess>, expect_ok: bool) -> String {
+        match res {
+            Ok(mut p) => {
+                let wait = p.wait_for_completion();
+                assert_eq!(wait.is_ok(), expect_ok);
+                match wait {
+                    Ok(s) => s,
+                    Err(e) => format!("{e:?}"),
                 }
             }
-
-            fn run_direct_child(mut cmd: std::process::Command, should_reap: bool) {
-                match cmd.spawn() {
-                    Ok(child) => {
-                        let mut proc = if should_reap {
-                            let pid = child.id() as libc::pid_t;
-                            // SAFETY: kill and waitpid are invoked on a known spawned child pid with valid pointers.
-                            unsafe {
-                                let _ = libc::kill(pid, libc::SIGKILL);
-                                let _ = libc::waitpid(pid, std::ptr::null_mut(), 0);
-                            }
-                            QemuProcess::new(child, std::time::Duration::from_secs(1), None)
-                        } else {
-                            QemuProcess::new(child, std::time::Duration::from_secs(10), None)
-                        };
-                        let res = proc.wait_for_completion();
-                        assert_eq!(res.is_ok(), !should_reap);
-                    }
-                    Err(e) => {
-                        assert!(format!("{e:?}").contains("No such file"), "format check");
-                    }
-                }
+            Err(e) => {
+                assert!(!expect_ok);
+                format!("{e:?}")
             }
-
-            // 1. Success with sentinel match
-            let runner_ok = QemuTestRunner::default()
-                .with_timeout(10)
-                .with_sentinel("INSTALL_COMPLETE_SUCCESS");
-            let res_ok = run_runner_test(
-                runner_ok.spawn_custom(
-                    "/bin/sh",
-                    &[
-                        "-c".to_string(),
-                        "echo 'Booting...'; echo 'INSTALL_COMPLETE_SUCCESS'".to_string(),
-                    ],
-                ),
-                true,
-            );
-            assert!(res_ok.contains("INSTALL_COMPLETE_SUCCESS"));
-
-            // 2. Success without sentinel requirement
-            let runner_no_sentinel = QemuTestRunner::default().with_timeout(10);
-            let _ = run_runner_test(
-                runner_no_sentinel.spawn_custom(
-                    "/bin/sh",
-                    &["-c".to_string(), "echo 'all good'".to_string()],
-                ),
-                true,
-            );
-
-            // 3. Sentinel missing in output
-            let runner_missing_sentinel = QemuTestRunner::default()
-                .with_timeout(10)
-                .with_sentinel("EXPECTED_BUT_MISSING");
-            let _ = run_runner_test(
-                runner_missing_sentinel.spawn_custom(
-                    "/bin/sh",
-                    &["-c".to_string(), "echo 'wrong text'".to_string()],
-                ),
-                false,
-            );
-
-            // 4. Non-zero exit code
-            let runner_fail = QemuTestRunner::default().with_timeout(10);
-            let _ = run_runner_test(
-                runner_fail.spawn_custom("/bin/sh", &["-c".to_string(), "exit 42".to_string()]),
-                false,
-            );
-
-            // 5. Timeout enforcement and termination
-            let runner_timeout = QemuTestRunner::default().with_timeout(1);
-            let timeout_msg = run_runner_test(
-                runner_timeout.spawn_custom("/bin/sleep", &["5".to_string()]),
-                false,
-            );
-            assert!(timeout_msg.contains("timed out"));
-
-            // 6. Child process without piped stdio
-            let mut cmd_no_stdio = std::process::Command::new("/bin/echo");
-            cmd_no_stdio
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null());
-            run_direct_child(cmd_no_stdio, false);
-
-            // 7. Child process wait error
-            let mut cmd_reaped = std::process::Command::new("/bin/sleep");
-            cmd_reaped
-                .arg("10")
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null());
-            run_direct_child(cmd_reaped, true);
-
-            // 8. Custom binary not found error
-            let _ = run_runner_test(
-                runner_ok.spawn_custom("/nonexistent/binary/path/surely", &[]),
-                false,
-            );
-
-            // 9. Command spawn failure for run_direct_child
-            let cmd_invalid = std::process::Command::new("/nonexistent/binary/path/surely");
-            run_direct_child(cmd_invalid, false);
         }
+    }
+
+    /// Spawns `cmd` directly into `QemuProcess`, optionally pre-reaping the child PID to trigger `try_wait` `ECHILD` errors.
+    ///
+    /// # Arguments
+    ///
+    /// * `cmd` - Prepared `std::process::Command` to spawn.
+    /// * `should_reap` - When `true`, kills and reaps the child before `wait_for_completion`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MsiError::Io`] if `cmd.spawn()` fails.
+    #[cfg(not(windows))]
+    fn run_direct_child(mut cmd: std::process::Command, should_reap: bool) -> Result<()> {
+        let child = cmd.spawn()?;
+        let mut proc = if should_reap {
+            let pid = i32::try_from(child.id()).unwrap_or(0);
+            // SAFETY: `pid` is the freshly spawned child process owned by this test; passing a null status pointer to `waitpid` is valid per POSIX.
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+                libc::waitpid(pid, std::ptr::null_mut(), 0);
+            }
+            QemuProcess::new(child, std::time::Duration::from_secs(1), None)
+        } else {
+            QemuProcess::new(child, std::time::Duration::from_secs(10), None)
+        };
+        let res = proc.wait_for_completion();
+        crate::check_eq!(res.is_ok(), !should_reap);
+        Ok(())
+    }
+
+    /// Verifies `QemuProcess` sentinel matching, non-zero exit codes, timeouts, null stdio, and wait errors.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MsiError`] if spawning `/bin/echo` or `/bin/sleep` fails.
+    #[cfg(not(windows))]
+    #[test]
+    fn test_qemu_process_lifecycle_and_errors() -> Result<()> {
+        let runner_ok = QemuTestRunner::default()
+            .with_timeout(10)
+            .with_sentinel("INSTALL_COMPLETE_SUCCESS");
+        let res_ok = run_runner_test(
+            runner_ok.spawn_custom(
+                "/bin/sh",
+                &[
+                    "-c".to_string(),
+                    "echo 'Booting...'; echo 'INSTALL_COMPLETE_SUCCESS'".to_string(),
+                ],
+            ),
+            true,
+        );
+        crate::check!(res_ok.contains("INSTALL_COMPLETE_SUCCESS"));
+
+        let runner_no_sentinel = QemuTestRunner::default().with_timeout(10);
+        let plain_ok = run_runner_test(
+            runner_no_sentinel.spawn_custom(
+                "/bin/sh",
+                &["-c".to_string(), "echo 'all good'".to_string()],
+            ),
+            true,
+        );
+        crate::check!(plain_ok.contains("all good"));
+
+        let runner_missing_sentinel = QemuTestRunner::default()
+            .with_timeout(10)
+            .with_sentinel("EXPECTED_BUT_MISSING");
+        let missing_err = run_runner_test(
+            runner_missing_sentinel.spawn_custom(
+                "/bin/sh",
+                &["-c".to_string(), "echo 'wrong text'".to_string()],
+            ),
+            false,
+        );
+        crate::check!(missing_err.contains("EXPECTED_BUT_MISSING"));
+
+        let runner_fail = QemuTestRunner::default().with_timeout(10);
+        let exit_err = run_runner_test(
+            runner_fail.spawn_custom("/bin/sh", &["-c".to_string(), "exit 42".to_string()]),
+            false,
+        );
+        crate::check!(exit_err.contains("42"));
+
+        let runner_timeout = QemuTestRunner::default().with_timeout(1);
+        let timeout_msg = run_runner_test(
+            runner_timeout.spawn_custom("/bin/sleep", &["5".to_string()]),
+            false,
+        );
+        crate::check!(timeout_msg.contains("timed out"));
+
+        let mut cmd_no_stdio = std::process::Command::new("/bin/echo");
+        cmd_no_stdio
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        run_direct_child(cmd_no_stdio, false)?;
+
+        let mut cmd_reaped = std::process::Command::new("/bin/sleep");
+        cmd_reaped
+            .arg("10")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        run_direct_child(cmd_reaped, true)?;
+
+        let bad_cmd = std::process::Command::new("/nonexistent/binary/path/surely");
+        let direct_err = run_direct_child(bad_cmd, false).is_err();
+        crate::check!(direct_err);
+
+        let spawn_err = run_runner_test(
+            runner_ok.spawn_custom("/nonexistent/binary/path/surely", &[]),
+            false,
+        );
+        crate::check!(spawn_err.contains("ExecutionFailed"));
+        Ok(())
     }
 }

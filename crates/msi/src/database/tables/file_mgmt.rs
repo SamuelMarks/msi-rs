@@ -49,7 +49,7 @@ impl CreateFolderRow {
     ///
     /// # Returns
     ///
-    /// An instance of this struct, or an appropriate return type.
+    /// Parsed [`CreateFolderRow`] extracted from `rec`.
     pub fn from_record(rec: &Record) -> Result<Self> {
         if rec.len() < 2 {
             return Err(MsiError::RecordLengthMismatch {
@@ -221,7 +221,7 @@ impl RemoveFileRow {
     ///
     /// # Returns
     ///
-    /// An instance of this struct, or an appropriate return type.
+    /// Parsed [`RemoveFileRow`] extracted from `rec`.
     pub fn from_record(rec: &Record) -> Result<Self> {
         if rec.len() < 5 {
             return Err(MsiError::RecordLengthMismatch {
@@ -384,8 +384,8 @@ mod tests {
     /// Tests serialization, deserialization, and error handling for [`CreateFolderRow`].
     #[test]
     fn test_create_folder_row_roundtrip() {
-        assert!(make_create_folder_rows("", "Comp1").is_empty());
-        assert!(make_create_folder_rows("TARGETDIR", "").is_empty());
+        assert_eq!(make_create_folder_rows("", "Comp1").len(), 0);
+        assert_eq!(make_create_folder_rows("TARGETDIR", "").len(), 0);
 
         for row in make_create_folder_rows("TARGETDIR", "Comp1") {
             let rec = row.to_record();
@@ -441,7 +441,10 @@ mod tests {
     /// Tests serialization, deserialization, and error handling for [`RemoveFileRow`].
     #[test]
     fn test_remove_file_row_roundtrip() {
-        assert!(make_remove_file_rows("RemFile1", "", None, "INSTALLDIR", 3).is_empty());
+        assert_eq!(
+            make_remove_file_rows("RemFile1", "", None, "INSTALLDIR", 3).len(),
+            0
+        );
 
         for row in make_remove_file_rows("RemFile1", "Comp1", Some("test.txt"), "INSTALLDIR", 3) {
             let rec = row.to_record();

@@ -4,11 +4,10 @@
 //! `MsiInstallProduct`, `MsiJoinTransaction`, `MsiEndTransaction`, `MsiQueryProductState`)
 //! to external languages and native custom action libraries.
 
-use crate::error::{
-    c_str_to_str, ffi_boundary, map_msi_error, MSI_ERROR_NULL_POINTER, MSI_SUCCESS,
-};
+use crate::error::{c_str_to_str, ffi_boundary, MSI_SUCCESS};
 use crate::types::MsiTransactionHandle;
 use msi::execution::transaction::MultiPackageTransactionManager;
+use msi::MsiError;
 use std::ffi::c_char;
 
 /// Begins a new Windows Installer atomic multi-package transaction (`MsiBeginTransaction`).
@@ -31,17 +30,19 @@ pub unsafe extern "C" fn msi_begin_transaction(
     name: *const c_char,
     out_handle: *mut *mut MsiTransactionHandle,
 ) -> i32 {
+    // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
     unsafe {
         ffi_boundary(|| {
-            if name.is_null() || out_handle.is_null() {
-                return Err((
-                    MSI_ERROR_NULL_POINTER,
-                    "name and out_handle must not be null".to_string(),
-                ));
+            if name.is_null() {
+                return Err(MsiError::FfiNullPointer { parameter: "name" });
+            }
+            if out_handle.is_null() {
+                return Err(MsiError::FfiNullPointer {
+                    parameter: "out_handle",
+                });
             }
             let name_str = c_str_to_str(name, "name")?;
-            let mgr = MultiPackageTransactionManager::begin_transaction(name_str)
-                .map_err(|e| (map_msi_error(&e), e.to_string()))?;
+            let mgr = MultiPackageTransactionManager::begin_transaction(name_str)?;
 
             let handle = Box::into_raw(Box::new(MsiTransactionHandle { inner: mgr }));
             *out_handle = handle;
@@ -71,19 +72,16 @@ pub unsafe extern "C" fn msi_join_transaction(
     handle: *mut MsiTransactionHandle,
     session_id: *const c_char,
 ) -> i32 {
+    // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
     unsafe {
         ffi_boundary(|| {
             if handle.is_null() {
-                return Err((
-                    MSI_ERROR_NULL_POINTER,
-                    "transaction handle must not be null".to_string(),
-                ));
+                return Err(MsiError::FfiNullPointer {
+                    parameter: "handle",
+                });
             }
             let sess_str = c_str_to_str(session_id, "session_id")?;
-            (*handle)
-                .inner
-                .join_transaction(sess_str)
-                .map_err(|e| (map_msi_error(&e), e.to_string()))?;
+            (*handle).inner.join_transaction(sess_str)?;
 
             Ok(MSI_SUCCESS)
         })
@@ -113,13 +111,13 @@ pub unsafe extern "C" fn msi_install_product(
     package_path: *const c_char,
     command_line: *const c_char,
 ) -> i32 {
+    // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
     unsafe {
         ffi_boundary(|| {
             if handle.is_null() {
-                return Err((
-                    MSI_ERROR_NULL_POINTER,
-                    "transaction handle must not be null".to_string(),
-                ));
+                return Err(MsiError::FfiNullPointer {
+                    parameter: "handle",
+                });
             }
             let pkg_str = c_str_to_str(package_path, "package_path")?;
             let cmd_str = if command_line.is_null() {
@@ -128,10 +126,7 @@ pub unsafe extern "C" fn msi_install_product(
                 c_str_to_str(command_line, "command_line")?
             };
 
-            let _code = (*handle)
-                .inner
-                .install_product_nested(pkg_str, cmd_str)
-                .map_err(|e| (map_msi_error(&e), e.to_string()))?;
+            let _code = (*handle).inner.install_product_nested(pkg_str, cmd_str)?;
 
             Ok(MSI_SUCCESS)
         })
@@ -161,13 +156,13 @@ pub unsafe extern "C" fn msi_query_product_state(
     product_code: *const c_char,
     out_state: *mut i32,
 ) -> i32 {
+    // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
     unsafe {
         ffi_boundary(|| {
             if handle.is_null() || out_state.is_null() {
-                return Err((
-                    MSI_ERROR_NULL_POINTER,
-                    "handle and out_state must not be null".to_string(),
-                ));
+                return Err(MsiError::FfiNullPointer {
+                    parameter: "handle/out_state",
+                });
             }
             let code_str = c_str_to_str(product_code, "product_code")?;
             let state = (*handle).inner.query_product_state(code_str);
@@ -200,18 +195,15 @@ pub unsafe extern "C" fn msi_end_transaction(
     commit: i32,
     out_exit_code: *mut u32,
 ) -> i32 {
+    // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
     unsafe {
         ffi_boundary(|| {
             if handle.is_null() || out_exit_code.is_null() {
-                return Err((
-                    MSI_ERROR_NULL_POINTER,
-                    "handle and out_exit_code must not be null".to_string(),
-                ));
+                return Err(MsiError::FfiNullPointer {
+                    parameter: "handle/out_exit_code",
+                });
             }
-            let code = (*handle)
-                .inner
-                .end_transaction(commit != 0)
-                .map_err(|e| (map_msi_error(&e), e.to_string()))?;
+            let code = (*handle).inner.end_transaction(commit != 0)?;
 
             *out_exit_code = code;
 
@@ -223,15 +215,14 @@ pub unsafe extern "C" fn msi_end_transaction(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::MSI_ERROR_NULL_POINTER;
     use crate::types::msi_transaction_destroy;
     use std::ptr;
 
-    /// Tests FFI transaction lifecycle: begin, join, query, install, commit, destroy.
-    #[test]
-    #[allow(clippy::too_many_lines)]
-    fn test_ffi_transaction_lifecycle() {
+    /// Exercises null-pointer rejection across all `msi_*transaction*` entry points.
+    fn assert_transaction_null_guards() {
+        // SAFETY: Null pointers are explicitly rejected by FFI boundary checks before dereference.
         unsafe {
-            // Null pointer checks
             assert_eq!(
                 msi_begin_transaction(ptr::null(), ptr::null_mut()),
                 MSI_ERROR_NULL_POINTER
@@ -261,37 +252,38 @@ mod tests {
             let mut tmp_state: i32 = 0;
             let mut tmp_exit: u32 = 0;
             assert_eq!(
-                msi_begin_transaction(ptr::null(), std::ptr::addr_of_mut!(tmp_handle)),
+                msi_begin_transaction(ptr::null(), &raw mut tmp_handle),
                 MSI_ERROR_NULL_POINTER
             );
             assert_eq!(
-                msi_query_product_state(
-                    ptr::null(),
-                    c"code".as_ptr(),
-                    std::ptr::addr_of_mut!(tmp_state)
-                ),
+                msi_query_product_state(ptr::null(), c"code".as_ptr(), &raw mut tmp_state),
                 MSI_ERROR_NULL_POINTER
             );
             assert_eq!(
-                msi_end_transaction(ptr::null_mut(), 1, std::ptr::addr_of_mut!(tmp_exit)),
+                msi_end_transaction(ptr::null_mut(), 1, &raw mut tmp_exit),
                 MSI_ERROR_NULL_POINTER
             );
+        }
+    }
 
-            // Valid lifecycle
+    /// Tests FFI transaction lifecycle: begin, join, query, install, commit, destroy.
+    #[test]
+    fn test_ffi_transaction_lifecycle() {
+        assert_transaction_null_guards();
+
+        // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks below.
+        unsafe {
             let mut handle: *mut MsiTransactionHandle = ptr::null_mut();
             assert_eq!(
-                msi_begin_transaction(c"TestTx".as_ptr(), std::ptr::addr_of_mut!(handle)),
+                msi_begin_transaction(c"TestTx".as_ptr(), &raw mut handle),
                 MSI_SUCCESS
             );
             assert!(!handle.is_null());
-
-            // Join
             assert_eq!(
                 msi_join_transaction(handle, c"ChildSession1".as_ptr()),
                 MSI_SUCCESS
             );
 
-            // Query absent
             let mut state: i32 = 0;
             assert_eq!(
                 msi_query_product_state(handle, c"code".as_ptr(), ptr::null_mut()),
@@ -301,13 +293,12 @@ mod tests {
                 msi_query_product_state(
                     handle,
                     c"{11111111-2222-3333-4444-555555555555}".as_ptr(),
-                    std::ptr::addr_of_mut!(state)
+                    &raw mut state
                 ),
                 MSI_SUCCESS
             );
-            assert_eq!(state, 2); // Absent
+            assert_eq!(state, 2);
 
-            // Install product
             assert_eq!(
                 msi_install_product(
                     handle,
@@ -316,49 +307,38 @@ mod tests {
                 ),
                 MSI_SUCCESS
             );
-
-            // Begin transaction with empty name error
             let mut bad_handle: *mut MsiTransactionHandle = ptr::null_mut();
             assert_ne!(
-                msi_begin_transaction(c"".as_ptr(), std::ptr::addr_of_mut!(bad_handle)),
+                msi_begin_transaction(c"".as_ptr(), &raw mut bad_handle),
                 MSI_SUCCESS
             );
-
-            // Install product with null command line
             assert_eq!(
                 msi_install_product(handle, c"child.msi".as_ptr(), ptr::null()),
                 MSI_SUCCESS
             );
-
-            // End transaction with null out pointer
             assert_eq!(
                 msi_end_transaction(handle, 1, ptr::null_mut()),
                 MSI_ERROR_NULL_POINTER
             );
 
-            // End transaction (commit)
             let mut exit_code: u32 = 0;
             assert_eq!(
-                msi_end_transaction(handle, 1, std::ptr::addr_of_mut!(exit_code)),
+                msi_end_transaction(handle, 1, &raw mut exit_code),
                 MSI_SUCCESS
             );
             assert_eq!(exit_code, 0);
 
-            // Subsequent calls on ended transaction must hit map_err branches
             assert_ne!(msi_join_transaction(handle, c"late".as_ptr()), MSI_SUCCESS);
             assert_ne!(
                 msi_install_product(handle, c"late.msi".as_ptr(), ptr::null()),
                 MSI_SUCCESS
             );
             assert_ne!(
-                msi_end_transaction(handle, 1, std::ptr::addr_of_mut!(exit_code)),
+                msi_end_transaction(handle, 1, &raw mut exit_code),
                 MSI_SUCCESS
             );
 
-            // Free handle
             msi_transaction_destroy(handle);
-
-            // Safe double free
             msi_transaction_destroy(ptr::null_mut());
         }
     }
@@ -369,6 +349,7 @@ mod tests {
         let invalid_utf8 = [0xFF_u8, 0xFE, 0xFD, 0x00];
         let inv = invalid_utf8.as_ptr().cast::<c_char>();
 
+        // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
         unsafe {
             let mut handle: *mut MsiTransactionHandle = ptr::null_mut();
             // Invalid UTF-8 name in msi_begin_transaction

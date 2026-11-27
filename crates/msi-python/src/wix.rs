@@ -109,11 +109,7 @@ pub fn compile_wix_file(
     variables: Option<BTreeMap<String, String>>,
     arch: Option<String>,
 ) -> PyResult<()> {
-    let source = fs::read_to_string(wxs_path).map_err(|e| {
-        to_py_err(&msi::MsiError::Io(msi::error::IoContext::from_string(
-            e.to_string(),
-        )))
-    })?;
+    let source = fs::read_to_string(wxs_path).map_err(|e| to_py_err(&msi::MsiError::from(e)))?;
     compile_wix_source(py, source, output_path, variables, arch)
 }
 
@@ -176,13 +172,13 @@ mod tests {
         Python::initialize();
         Python::attach(|py| {
             let temp_dir = std::env::temp_dir().join("msi_py_wix_test_ok");
-            let _ = fs::create_dir_all(&temp_dir);
+            assert!(fs::create_dir_all(&temp_dir).is_ok());
             let out_msi1 = temp_dir.join("pkg1.msi");
             let out_msi2 = temp_dir.join("pkg2.msi");
             let out_msi3 = temp_dir.join("pkg3.msi");
             let wxs_file = temp_dir.join("source.wxs");
 
-            let _ = fs::write(&wxs_file, VALID_WXS);
+            assert!(fs::write(&wxs_file, VALID_WXS).is_ok());
 
             // 1. Compile valid string
             let mut vars = BTreeMap::new();
@@ -219,14 +215,14 @@ mod tests {
             assert!(res3.is_ok());
             assert!(out_msi3.exists());
 
-            // 4. Compile with omitted attributes (falls back to defaults)
+            // 4. Compile with omitted attributes and whitespace-only arch (falls back to defaults)
             let out_msi4 = temp_dir.join("pkg4.msi");
             let res4 = compile_wix_source(
                 py,
                 DEFAULTS_WXS.to_string(),
                 out_msi4.to_string_lossy().into_owned(),
                 None,
-                None,
+                Some("   ".to_string()),
             );
             assert!(res4.is_ok());
             assert!(out_msi4.exists());
@@ -244,7 +240,7 @@ mod tests {
                 )))
                 .is_ok());
 
-            let _ = fs::remove_dir_all(&temp_dir);
+            drop(fs::remove_dir_all(&temp_dir));
         });
     }
 
@@ -254,7 +250,7 @@ mod tests {
         Python::initialize();
         Python::attach(|py| {
             let temp_dir = std::env::temp_dir().join("msi_py_wix_test_err");
-            let _ = fs::create_dir_all(&temp_dir);
+            assert!(fs::create_dir_all(&temp_dir).is_ok());
             let out_msi = temp_dir.join("err.msi");
 
             // 1. Missing wxs file on disk
@@ -309,7 +305,7 @@ mod tests {
             );
             assert!(res_bad_arch.is_err());
 
-            let _ = fs::remove_dir_all(&temp_dir);
+            drop(fs::remove_dir_all(&temp_dir));
         });
     }
 }

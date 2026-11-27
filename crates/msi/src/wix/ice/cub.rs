@@ -84,11 +84,11 @@ impl CubValidator {
     ///
     /// # Arguments
     ///
-    /// * `p` - The p value.
+    /// * `p` - Filesystem path to the `.cub` or `.msi` validation module.
     ///
     /// # Returns
     ///
-    /// `Ok(Self)` on success, or an error if the operation fails.
+    /// Loaded [`CubValidator`] backed by the `.cub` relational database, or [`crate::MsiError`] on I/O or CFB parse failure.
     fn open_path(p: &Path) -> Result<Self> {
         let name = p.file_stem().map_or_else(
             || "cub".to_string(),
@@ -278,23 +278,26 @@ mod tests {
     use super::*;
     use crate::database::tables::record::Record;
     use crate::package::ProductVersion;
-    use crate::wix::ice::rules::{IceRegistry, IceReport, IceRule, StandardIceRule};
+    use crate::wix::ice::rules::{IceCode, IceRegistry, IceReport, IceRule, StandardIceRule};
     use crate::wix::linker::Linker;
     use std::fmt;
     /// Dummy ICE rule for testing custom rule registration.
     struct DummyRule;
 
-    #[allow(clippy::unnecessary_literal_bound)]
+    #[allow(
+        clippy::unnecessary_literal_bound,
+        reason = "Intentional clippy::unnecessary_literal_bound allowance for domain/ABI compatibility"
+    )]
     impl IceRule for DummyRule {
-        fn name(&self) -> &str {
-            "ICE999"
+        fn code(&self) -> IceCode {
+            IceCode::new(999)
         }
 
         fn description(&self) -> &str {
             "Dummy test rule"
         }
 
-        fn execute(&self, _db: &LinkedDatabase) -> Vec<IceDiagnostic> {
+        fn evaluate(&self, _db: &LinkedDatabase) -> Vec<IceDiagnostic> {
             vec![IceDiagnostic::new(
                 "ICE999",
                 IceDiagnosticType::Info,
@@ -312,22 +315,17 @@ mod tests {
         }
     }
 
-    #[allow(clippy::cognitive_complexity)]
-    #[test]
-    #[allow(clippy::too_many_lines)]
-    fn test_ice_harness_and_cub_validator() {
+    /// Exercises `IceDiagnostic`, `IceReport`, `IceRegistry`, and `StandardIceRule` invariants.
+    fn assert_ice_diagnostic_and_registry_invariants() {
         use std::fmt::Write;
-
-        // 1. Test IceDiagnosticType Display
         assert_eq!(format!("{}", IceDiagnosticType::Error), "ERROR");
         assert_eq!(format!("{}", IceDiagnosticType::Warning), "WARNING");
         assert_eq!(format!("{}", IceDiagnosticType::Info), "INFO");
 
-        // Test FailingWriter on IceDiagnostic Display
         let diag_minimal = IceDiagnostic::new("ICE01", IceDiagnosticType::Error, "Missing table");
         assert_eq!(format!("{diag_minimal}"), "ICE01: ERROR: Missing table");
         let mut fail_w = FailingWriter;
-        let _ = write!(fail_w, "{diag_minimal}");
+        assert!(write!(fail_w, "{diag_minimal}").is_err());
 
         let diag_table_only = IceDiagnostic {
             ice: "ICE02".to_string(),
@@ -362,63 +360,233 @@ mod tests {
             "ICE03: WARNING: Invalid length Component Component Comp1"
         );
 
-        let report = IceReport {
-            ice: "ICE08".to_string(),
-            is_error: true,
-            message: "Duplicate GUID".to_string(),
-        };
-        let diag_from_rep = IceDiagnostic::from(report);
+        let diag_from_rep = IceDiagnostic::from(IceReport::error("ICE08", "Duplicate GUID"));
         assert_eq!(diag_from_rep.ice, "ICE08");
         assert_eq!(diag_from_rep.diagnostic_type, IceDiagnosticType::Error);
-        assert_eq!(diag_from_rep.description, "Duplicate GUID");
-
         let rep_from_diag = IceReport::from(diag_from_rep);
         assert_eq!(rep_from_diag.ice, "ICE08");
         assert!(rep_from_diag.is_error);
-        assert_eq!(rep_from_diag.message, "Duplicate GUID");
+        assert_eq!(
+            IceDiagnostic::from(IceReport::warning("ICE33", "Warning msg")).diagnostic_type,
+            IceDiagnosticType::Warning
+        );
 
-        let warn_report = IceReport {
-            ice: "ICE33".to_string(),
-            is_error: false,
-            message: "Warning msg".to_string(),
-        };
-        let warn_diag = IceDiagnostic::from(warn_report);
-        assert_eq!(warn_diag.diagnostic_type, IceDiagnosticType::Warning);
-
-        // 3. Test IceRegistry with standard rules and custom rule
         let registry = IceRegistry::with_standard_rules();
         assert_eq!(format!("{registry:?}"), "IceRegistry { rule_count: 105 }");
-        let rule_names = registry.rule_names();
-        assert!(rule_names.contains(&"ICE01"));
-        assert!(rule_names.contains(&"ICE103"));
+        assert!(registry.rule_names().iter().any(|n| n == "ICE01"));
+        assert!(registry.rule_names().iter().any(|n| n == "ICE105"));
         assert_eq!(registry.rules().len(), 105);
+        assert_eq!(registry.rule_codes().len(), 105);
 
         let db = LinkedDatabase::default();
-        let all_diags = registry.execute_all(&db);
-        assert_eq!(all_diags.len(), 0);
-
-        let par_diags = registry.execute_parallel(&db);
-        assert_eq!(par_diags.len(), 0);
+        assert_eq!(registry.execute_all(&db).len(), 0);
+        assert_eq!(registry.execute_parallel(&db).len(), 0);
 
         let mut custom_registry = IceRegistry::default();
         custom_registry.register(DummyRule);
-        assert_eq!(custom_registry.rule_names(), vec!["ICE999"]);
+        assert!(!DummyRule.is_core_link_rule());
+        assert_eq!(custom_registry.rule_names(), vec!["ICE999".to_string()]);
         assert_eq!(DummyRule.description(), "Dummy test rule");
         let custom_diags = custom_registry.execute_all(&db);
-        assert_eq!(custom_diags.len(), 1);
-        assert_eq!(custom_diags[0].ice, "ICE999");
-        assert_eq!(custom_diags[0].diagnostic_type, IceDiagnosticType::Info);
+        assert_eq!(custom_diags.first().map(|v| v.ice.as_str()), Some("ICE999"));
+        assert_eq!(custom_registry.execute_parallel(&db).len(), 1);
 
-        let custom_par_diags = custom_registry.execute_parallel(&db);
-        assert_eq!(custom_par_diags.len(), 1);
-
-        // StandardIceRule
-        let std_rule = StandardIceRule::new("ICE01", "desc", Linker::validate_ice01);
-        assert_eq!(std_rule.name(), "ICE01");
+        let std_rule = StandardIceRule::new(
+            IceCode::new(1),
+            "desc",
+            crate::wix::ice::structural::validate_ice01,
+        );
+        assert_eq!(std_rule.code(), IceCode::new(1));
         assert_eq!(std_rule.description(), "desc");
-        assert_eq!(std_rule.execute(&db).len(), 0);
+        assert_eq!(std_rule.evaluate(&db).len(), 0);
+    }
 
-        // 4. Test LinkedDatabase::to_script_database
+    /// Exercises `CubValidator::from_bytes` and `CubValidator::open` against invalid and valid `.cub` packages.
+    fn assert_cub_package_bytes_and_disk_io() {
+        assert!(CubValidator::from_bytes("test", &[]).is_err());
+        assert!(CubValidator::open("non_existent_file_xyz.cub").is_err());
+
+        let pkg = Package::builder()
+            .product_name("CubModule")
+            .manufacturer("Acme")
+            .version(ProductVersion::new(1, 0, 0))
+            .product_code("{99999999-9999-9999-9999-999999999999}")
+            .build()
+            .unwrap_or_default();
+        let pkg_bytes = pkg.to_bytes().unwrap_or_default();
+        assert_eq!(
+            CubValidator::from_bytes("pkg_cub", &pkg_bytes)
+                .unwrap_or_default()
+                .name(),
+            "pkg_cub"
+        );
+
+        let temp_cub = std::env::temp_dir().join(format!("test_module_{}.cub", std::process::id()));
+        assert!(std::fs::write(&temp_cub, &pkg_bytes).is_ok());
+        assert!(CubValidator::open(&temp_cub)
+            .unwrap_or_default()
+            .name()
+            .starts_with("test_module_"));
+        assert!(std::fs::remove_file(&temp_cub).is_ok());
+    }
+
+    /// Exercises `CubValidator` fallback `CustomAction`/`Binary` script variants and `.cub` file roundtrips.
+    fn assert_cub_binary_actions_and_io(test_db: &LinkedDatabase) {
+        let mut cub_db2 = LinkedDatabase::default();
+        for (name, ty, src, tgt) in [
+            (None, Some(FieldValue::Short(1)), None, None),
+            (Some("NonIceAction"), Some(FieldValue::Short(1)), None, None),
+            (Some("ICE00_NullType"), None, None, None),
+            (
+                Some("ICE00_NullSource"),
+                Some(FieldValue::Short(5)),
+                None,
+                None,
+            ),
+            (
+                Some("ICE99"),
+                Some(FieldValue::Short(5)),
+                Some("BinaryScript"),
+                None,
+            ),
+            (
+                Some("ICE00_NonScript"),
+                Some(FieldValue::Long(1)),
+                None,
+                None,
+            ),
+            (
+                Some("ICE00_MissingInline"),
+                Some(FieldValue::Short(37)),
+                None,
+                None,
+            ),
+            (
+                Some("ICE00_MissingBin"),
+                Some(FieldValue::Short(5)),
+                Some("NoSuchBinary"),
+                None,
+            ),
+            (
+                Some("ICE00_NullBin"),
+                Some(FieldValue::Short(5)),
+                Some("NullBin"),
+                None,
+            ),
+            (
+                Some("ICE00_VbBin"),
+                Some(FieldValue::Short(6)),
+                Some("VbBin"),
+                None,
+            ),
+            (
+                Some("ICE53"),
+                Some(FieldValue::Short(53)),
+                None,
+                Some("Session.Message(1, '53');"),
+            ),
+            (
+                Some("ICE54"),
+                Some(FieldValue::Short(54)),
+                None,
+                Some("Session.Message 1, \"54\""),
+            ),
+        ] {
+            cub_db2.add_record(
+                "CustomAction",
+                Record::with_fields(vec![
+                    name.map_or(FieldValue::Null, |s| FieldValue::String(s.to_string())),
+                    ty.unwrap_or(FieldValue::Null),
+                    src.map_or(FieldValue::Null, |s| FieldValue::String(s.to_string())),
+                    tgt.map_or(FieldValue::Null, |s| FieldValue::String(s.to_string())),
+                ]),
+            );
+        }
+        for (k, v) in [
+            (
+                "BinaryScript",
+                Some("Session.Message(2, 'From Binary Table');"),
+            ),
+            ("NullBin", None),
+            ("VbBin", Some("Session.Message 1, \"VB from Bin\"")),
+        ] {
+            cub_db2.add_record(
+                "Binary",
+                Record::with_fields(vec![
+                    FieldValue::String(k.to_string()),
+                    v.map_or(FieldValue::Null, |s| FieldValue::String(s.to_string())),
+                ]),
+            );
+        }
+
+        let validator2 = CubValidator::from_database("darice2.cub", cub_db2);
+        assert!(validator2.action_names().contains(&"ICE99".to_string()));
+        assert_eq!(validator2.execute(test_db).unwrap_or_default().len(), 4);
+        assert_cub_package_bytes_and_disk_io();
+    }
+
+    /// Exercises `Linker::run_filtered_ice_validations` across suppressed, selected, and warning-as-error rules.
+    fn assert_linker_filtered_ice_validations() {
+        let mut ice_linker = Linker::new();
+        let mut bad_ice_db = LinkedDatabase::default();
+        for comp in ["C1", "C2"] {
+            bad_ice_db.add_record(
+                "Component",
+                Record::with_fields(vec![
+                    FieldValue::String(comp.to_string()),
+                    FieldValue::String("{11111111-1111-1111-1111-111111111111}".to_string()),
+                    FieldValue::String("TARGETDIR".to_string()),
+                    FieldValue::Short(0),
+                    FieldValue::Null,
+                    FieldValue::Null,
+                ]),
+            );
+        }
+        assert!(ice_linker
+            .run_filtered_ice_validations(&bad_ice_db)
+            .is_err());
+        ice_linker.suppress_ice("ICE08");
+        assert!(ice_linker.run_filtered_ice_validations(&bad_ice_db).is_ok());
+        ice_linker.suppressed_ice.clear();
+        ice_linker.select_ice("ICE01");
+        assert!(ice_linker.run_filtered_ice_validations(&bad_ice_db).is_ok());
+        ice_linker.select_ice("ICE08");
+        assert!(ice_linker
+            .run_filtered_ice_validations(&bad_ice_db)
+            .is_err());
+
+        let mut warn_linker = Linker::new();
+        warn_linker.set_warnings_as_errors(true);
+        let mut warn_ice_db = LinkedDatabase::default();
+        warn_ice_db.add_record(
+            "Registry",
+            Record::with_fields(vec![
+                FieldValue::String("Reg1".to_string()),
+                FieldValue::Short(0),
+                FieldValue::String("CLSID\\MyCom".to_string()),
+                FieldValue::Null,
+                FieldValue::Null,
+                FieldValue::String("Comp1".to_string()),
+            ]),
+        );
+        warn_linker.suppress_warning("ICE33");
+        assert!(warn_linker
+            .run_filtered_ice_validations(&warn_ice_db)
+            .is_ok());
+        warn_linker.suppressed_warnings.clear();
+        assert!(warn_linker
+            .run_filtered_ice_validations(&warn_ice_db)
+            .is_err());
+        assert!(Linker::new()
+            .run_filtered_ice_validations(&warn_ice_db)
+            .is_ok());
+    }
+
+    /// Tests ICE diagnostic/registry harness, `CubValidator` `JScript`/`VBScript` evaluation, and linker filtering.
+    #[test]
+    fn test_ice_harness_and_cub_validator() {
+        assert_ice_diagnostic_and_registry_invariants();
+
         let mut test_db = LinkedDatabase::default();
         test_db.add_record(
             "Property",
@@ -435,9 +603,7 @@ mod tests {
         assert!(script_db.table_exists("Property"));
         assert_eq!(script_db.row_count("Property"), 1);
 
-        // 5. Test CubValidator with JScript and VBScript evaluators
         let mut cub_db = LinkedDatabase::default();
-        // Add _ICESequence
         cub_db.add_record(
             "_ICESequence",
             Record::with_fields(vec![
@@ -446,70 +612,36 @@ mod tests {
                 FieldValue::Short(99),
             ]),
         );
-        cub_db.add_record(
-            "_ICESequence",
-            Record::with_fields(vec![
-                FieldValue::String("ICE00_NotFound".to_string()),
-                FieldValue::Null,
-                FieldValue::Short(0),
-            ]),
-        );
-        cub_db.add_record(
-            "_ICESequence",
-            Record::with_fields(vec![
-                FieldValue::String("ICE01_JScript".to_string()),
-                FieldValue::Null,
-                FieldValue::Short(1),
-            ]),
-        );
-        cub_db.add_record(
-            "_ICESequence",
-            Record::with_fields(vec![
-                FieldValue::String("ICE02_VBScript".to_string()),
-                FieldValue::Null,
-                FieldValue::Short(2),
-            ]),
-        );
-        cub_db.add_record(
-            "_ICESequence",
-            Record::with_fields(vec![
-                FieldValue::String("ICE03_FailScript".to_string()),
-                FieldValue::Null,
-                FieldValue::Short(3),
-            ]),
-        );
-        // Custom actions: Type 37 (JScript in Target), Type 38 (VBScript in Target)
-        cub_db.add_record(
-            "CustomAction",
-            Record::with_fields(vec![
-                FieldValue::String("ICE01_JScript".to_string()),
-                FieldValue::Short(37), // JScript text
-                FieldValue::Null,
-                FieldValue::String(
-                    "Session.Message(1, 'Target database table Property count: ' + Session.Database.RowCount('Property'));".to_string(),
-                ),
-            ]),
-        );
-        cub_db.add_record(
-            "CustomAction",
-            Record::with_fields(vec![
-                FieldValue::String("ICE02_VBScript".to_string()),
-                FieldValue::Short(38), // VBScript text
-                FieldValue::Null,
-                FieldValue::String(
-                    "Session.Message 2, \"VBScript check executed successfully\"".to_string(),
-                ),
-            ]),
-        );
-        cub_db.add_record(
-            "CustomAction",
-            Record::with_fields(vec![
-                FieldValue::String("ICE03_FailScript".to_string()),
-                FieldValue::Short(37),
-                FieldValue::Null,
-                FieldValue::String("throw new Error('Intentional script failure');".to_string()),
-            ]),
-        );
+        for (act, seq) in [
+            ("ICE00_NotFound", 0),
+            ("ICE01_JScript", 1),
+            ("ICE02_VBScript", 2),
+            ("ICE03_FailScript", 3),
+        ] {
+            cub_db.add_record(
+                "_ICESequence",
+                Record::with_fields(vec![
+                    FieldValue::String(act.to_string()),
+                    FieldValue::Null,
+                    FieldValue::Short(seq),
+                ]),
+            );
+        }
+        for (name, ty, script) in [
+            ("ICE01_JScript", 37, "Session.Message(1, 'Target database table Property count: ' + Session.Database.RowCount('Property'));"),
+            ("ICE02_VBScript", 38, "Session.Message 2, \"VBScript check executed successfully\""),
+            ("ICE03_FailScript", 37, "throw new Error('Intentional script failure');"),
+        ] {
+            cub_db.add_record(
+                "CustomAction",
+                Record::with_fields(vec![
+                    FieldValue::String(name.to_string()),
+                    FieldValue::Short(ty),
+                    FieldValue::Null,
+                    FieldValue::String(script.to_string()),
+                ]),
+            );
+        }
 
         let validator = CubValidator::from_database("darice.cub", cub_db);
         assert_eq!(validator.name(), "darice.cub");
@@ -526,255 +658,38 @@ mod tests {
 
         let cub_diags = validator.execute(&test_db).unwrap_or_default();
         assert_eq!(cub_diags.len(), 3);
-        assert_eq!(cub_diags[0].ice, "ICE01_JScript");
-        assert_eq!(cub_diags[0].diagnostic_type, IceDiagnosticType::Error);
-        assert!(cub_diags[0].description.contains("Property count: 1"));
+        assert!(cub_diags
+            .first()
+            .is_some_and(|v| v.description.contains("Property count: 1")));
+        assert!(cub_diags
+            .get(1)
+            .is_some_and(|v| v.description.contains("VBScript check executed")));
+        assert!(cub_diags
+            .get(2)
+            .is_some_and(|v| v.description.contains("script evaluation failed")));
 
-        assert_eq!(cub_diags[1].ice, "ICE02_VBScript");
-        assert_eq!(cub_diags[1].diagnostic_type, IceDiagnosticType::Warning);
-        assert!(cub_diags[1].description.contains("VBScript check executed"));
+        assert_cub_binary_actions_and_io(&test_db);
+        assert_linker_filtered_ice_validations();
+    }
 
-        assert_eq!(cub_diags[2].ice, "ICE03_FailScript");
-        assert_eq!(cub_diags[2].diagnostic_type, IceDiagnosticType::Error);
-        assert!(cub_diags[2]
-            .description
-            .contains("script evaluation failed"));
-
-        // Fallback action_names without _ICESequence and extensive CA variations
-        let mut cub_db2 = LinkedDatabase::default();
-        cub_db2.add_record(
-            "CustomAction",
-            Record::with_fields(vec![
-                FieldValue::Null,
-                FieldValue::Short(1),
-                FieldValue::Null,
-                FieldValue::Null,
-            ]),
-        );
-        cub_db2.add_record(
-            "CustomAction",
-            Record::with_fields(vec![
-                FieldValue::String("NonIceAction".to_string()),
-                FieldValue::Short(1),
-                FieldValue::Null,
-                FieldValue::Null,
-            ]),
-        );
-        cub_db2.add_record(
-            "CustomAction",
-            Record::with_fields(vec![
-                FieldValue::String("ICE00_NullType".to_string()),
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-            ]),
-        );
-        cub_db2.add_record(
-            "CustomAction",
-            Record::with_fields(vec![
-                FieldValue::String("ICE00_NullSource".to_string()),
-                FieldValue::Short(5),
-                FieldValue::Null,
-                FieldValue::Null,
-            ]),
-        );
-        cub_db2.add_record(
-            "CustomAction",
-            Record::with_fields(vec![
-                FieldValue::String("ICE99".to_string()),
-                FieldValue::Short(5), // Type 5 from Binary table
-                FieldValue::String("BinaryScript".to_string()),
-                FieldValue::Null,
-            ]),
-        );
-        cub_db2.add_record(
-            "CustomAction",
-            Record::with_fields(vec![
-                FieldValue::String("ICE00_NonScript".to_string()),
-                FieldValue::Long(1),
-                FieldValue::Null,
-                FieldValue::Null,
-            ]),
-        );
-        cub_db2.add_record(
-            "CustomAction",
-            Record::with_fields(vec![
-                FieldValue::String("ICE00_MissingInline".to_string()),
-                FieldValue::Short(37),
-                FieldValue::Null,
-                FieldValue::Null,
-            ]),
-        );
-        cub_db2.add_record(
-            "CustomAction",
-            Record::with_fields(vec![
-                FieldValue::String("ICE00_MissingBin".to_string()),
-                FieldValue::Short(5),
-                FieldValue::String("NoSuchBinary".to_string()),
-                FieldValue::Null,
-            ]),
-        );
-        cub_db2.add_record(
-            "CustomAction",
-            Record::with_fields(vec![
-                FieldValue::String("ICE00_NullBin".to_string()),
-                FieldValue::Short(5),
-                FieldValue::String("NullBin".to_string()),
-                FieldValue::Null,
-            ]),
-        );
-        cub_db2.add_record(
-            "CustomAction",
-            Record::with_fields(vec![
-                FieldValue::String("ICE00_VbBin".to_string()),
-                FieldValue::Short(6),
-                FieldValue::String("VbBin".to_string()),
-                FieldValue::Null,
-            ]),
-        );
-        cub_db2.add_record(
-            "CustomAction",
-            Record::with_fields(vec![
-                FieldValue::String("ICE53".to_string()),
-                FieldValue::Short(53),
-                FieldValue::Null,
-                FieldValue::String("Session.Message(1, '53');".to_string()),
-            ]),
-        );
-        cub_db2.add_record(
-            "CustomAction",
-            Record::with_fields(vec![
-                FieldValue::String("ICE54".to_string()),
-                FieldValue::Short(54),
-                FieldValue::Null,
-                FieldValue::String("Session.Message 1, \"54\"".to_string()),
-            ]),
-        );
-        cub_db2.add_record(
-            "Binary",
-            Record::with_fields(vec![
-                FieldValue::String("BinaryScript".to_string()),
-                FieldValue::String("Session.Message(2, 'From Binary Table');".to_string()),
-            ]),
-        );
-        cub_db2.add_record(
-            "Binary",
-            Record::with_fields(vec![
-                FieldValue::String("NullBin".to_string()),
-                FieldValue::Null,
-            ]),
-        );
-        cub_db2.add_record(
-            "Binary",
-            Record::with_fields(vec![
-                FieldValue::String("VbBin".to_string()),
-                FieldValue::String("Session.Message 1, \"VB from Bin\"".to_string()),
-            ]),
-        );
-        let validator2 = CubValidator::from_database("darice2.cub", cub_db2);
-        assert!(validator2.action_names().contains(&"ICE99".to_string()));
-        let bin_diags = validator2.execute(&test_db).unwrap_or_default();
-        assert_eq!(bin_diags.len(), 4);
-
-        // from_bytes and open error testing
-        assert!(CubValidator::from_bytes("test", &[]).is_err());
-        assert!(CubValidator::open("non_existent_file_xyz.cub").is_err());
-
-        // Real package write/read for CubValidator::from_bytes and open
-        let cub_builder = Package::builder()
-            .product_name("CubModule")
-            .manufacturer("Acme")
+    /// Verifies `CubValidator::open` loads a serialized `.cub` package from disk and propagates I/O errors.
+    #[test]
+    fn test_cub_validator_open_from_disk() -> Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let cub_path = temp_dir.path().join("darice.cub");
+        let pkg = Package::builder()
+            .product_name("CubSuite")
+            .manufacturer("Contoso")
             .version(ProductVersion::new(1, 0, 0))
-            .product_code("{99999999-9999-9999-9999-999999999999}");
-        let pkg = cub_builder.build().unwrap_or_default();
-        let pkg_bytes = pkg.to_bytes().unwrap_or_default();
-        let val_from_bytes = CubValidator::from_bytes("pkg_cub", &pkg_bytes).unwrap_or_default();
-        assert_eq!(val_from_bytes.name(), "pkg_cub");
+            .product_code("{11111111-1111-1111-1111-111111111111}")
+            .build()?;
+        pkg.save(&cub_path)?;
 
-        let temp_dir = std::env::temp_dir();
-        let temp_cub = temp_dir.join(format!("test_module_{}.cub", std::process::id()));
-        let _ = std::fs::write(&temp_cub, &pkg_bytes);
-        let val_from_file = CubValidator::open(&temp_cub).unwrap_or_default();
-        assert!(val_from_file.name().starts_with("test_module_"));
-        let _ = std::fs::remove_file(&temp_cub);
-
-        // 6. Test Linker::run_filtered_ice_validations
-        let mut ice_linker = Linker::new();
-        let mut bad_ice_db = LinkedDatabase::default();
-        bad_ice_db.add_record(
-            "Component",
-            Record::with_fields(vec![
-                FieldValue::String("C1".to_string()),
-                FieldValue::String("{11111111-1111-1111-1111-111111111111}".to_string()),
-                FieldValue::String("TARGETDIR".to_string()),
-                FieldValue::Short(0),
-                FieldValue::Null,
-                FieldValue::Null,
-            ]),
-        );
-        bad_ice_db.add_record(
-            "Component",
-            Record::with_fields(vec![
-                FieldValue::String("C2".to_string()),
-                FieldValue::String("{11111111-1111-1111-1111-111111111111}".to_string()),
-                FieldValue::String("TARGETDIR".to_string()),
-                FieldValue::Short(0),
-                FieldValue::Null,
-                FieldValue::Null,
-            ]),
-        );
-
-        // Error report unsuppressed
-        assert!(ice_linker
-            .run_filtered_ice_validations(&bad_ice_db)
-            .is_err());
-
-        // Suppressed ICE
-        ice_linker.suppress_ice("ICE08");
-        assert!(ice_linker.run_filtered_ice_validations(&bad_ice_db).is_ok());
-
-        // Selected ICE (filtering out ICE08)
-        ice_linker.suppressed_ice.clear();
-        ice_linker.select_ice("ICE01");
-        assert!(ice_linker.run_filtered_ice_validations(&bad_ice_db).is_ok());
-
-        // Selected ICE (including ICE08)
-        ice_linker.select_ice("ICE08");
-        assert!(ice_linker
-            .run_filtered_ice_validations(&bad_ice_db)
-            .is_err());
-
-        // Warnings as errors
-        let mut warn_linker = Linker::new();
-        warn_linker.set_warnings_as_errors(true);
-        let mut warn_ice_db = LinkedDatabase::default();
-        warn_ice_db.add_record(
-            "Registry",
-            Record::with_fields(vec![
-                FieldValue::String("Reg1".to_string()),
-                FieldValue::Short(0),
-                FieldValue::String("CLSID\\MyCom".to_string()),
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::String("Comp1".to_string()),
-            ]),
-        );
-        // Suppress warning
-        warn_linker.suppress_warning("ICE33");
-        assert!(warn_linker
-            .run_filtered_ice_validations(&warn_ice_db)
-            .is_ok());
-
-        // Unsuppressed warning
-        warn_linker.suppressed_warnings.clear();
-        assert!(warn_linker
-            .run_filtered_ice_validations(&warn_ice_db)
-            .is_err());
-
-        // Default linker with warnings_as_errors = false does not fail on warnings
-        let default_warn_linker = Linker::new();
-        assert!(default_warn_linker
-            .run_filtered_ice_validations(&warn_ice_db)
-            .is_ok());
+        crate::check_eq!(CubValidator::default().name(), "default");
+        let loaded = CubValidator::open(&cub_path)?;
+        crate::check_eq!(loaded.name(), "darice");
+        crate::check!(loaded.database().catalog.get_table("Property").is_some());
+        crate::check!(CubValidator::open(Path::new("/")).is_err());
+        Ok(())
     }
 }

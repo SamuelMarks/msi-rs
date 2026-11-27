@@ -159,13 +159,23 @@ impl CfHeader {
     /// Decoded UTF-8 string.
     fn parse_cstring(bytes: &[u8], cursor: &mut usize) -> Result<String> {
         let start = *cursor;
-        let Some(pos) = bytes[start..].iter().position(|&b| b == 0) else {
+        let Some(pos) = bytes
+            .get(start..)
+            .unwrap_or_default()
+            .iter()
+            .position(|&b| b == 0)
+        else {
             return Err(MsiError::InvalidCabData {
                 reason: "unterminated string in cabinet header".to_string(),
             });
         };
-        let s = String::from_utf8_lossy(&bytes[start..start + pos]).to_string();
-        *cursor = start + pos + 1; // consume null byte
+        let s = String::from_utf8_lossy(
+            bytes
+                .get(start..start.saturating_add(pos))
+                .unwrap_or_default(),
+        )
+        .to_string();
+        *cursor = start.saturating_add(pos).saturating_add(1); // consume null byte
         Ok(s)
     }
 
@@ -183,7 +193,6 @@ impl CfHeader {
     ///
     /// Returns [`MsiError::InvalidCabSignature`], [`MsiError::InvalidCabVersion`], or
     /// [`MsiError::InvalidCabData`] if the header is corrupted.
-    #[allow(clippy::too_many_lines)]
     pub fn parse(bytes: &[u8]) -> Result<(Self, usize)> {
         if bytes.len() < 32 {
             return Err(MsiError::InvalidCabData {
@@ -191,46 +200,42 @@ impl CfHeader {
             });
         }
 
-        // 1. Signature
-        if bytes[0..4] != CAB_SIGNATURE {
+        if bytes.get(0..4).unwrap_or_default() != CAB_SIGNATURE {
             return Err(MsiError::InvalidCabSignature {
-                found: [bytes[0], bytes[1], bytes[2], bytes[3]],
+                found: [
+                    bytes.first().copied().unwrap_or_default(),
+                    bytes.get(1).copied().unwrap_or_default(),
+                    bytes.get(2).copied().unwrap_or_default(),
+                    bytes.get(3).copied().unwrap_or_default(),
+                ],
             });
         }
 
-        // 2. Reserved1 (must be 0)
-        let res1 = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+        let res1 = crate::error::read_u32_le(bytes, 4);
         if res1 != 0 {
             return Err(MsiError::InvalidCabData {
                 reason: format!("reserved1 field must be 0, found 0x{res1:08X}"),
             });
         }
 
-        // 3. cbCabinet
-        let cabinet_size = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
-
-        // 4. Reserved2 (must be 0)
-        let res2 = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
+        let cabinet_size = crate::error::read_u32_le(bytes, 8);
+        let res2 = crate::error::read_u32_le(bytes, 12);
         if res2 != 0 {
             return Err(MsiError::InvalidCabData {
                 reason: format!("reserved2 field must be 0, found 0x{res2:08X}"),
             });
         }
 
-        // 5. coffFiles
-        let files_offset = u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
-
-        // 6. Reserved3 (must be 0)
-        let res3 = u32::from_le_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+        let files_offset = crate::error::read_u32_le(bytes, 16);
+        let res3 = crate::error::read_u32_le(bytes, 20);
         if res3 != 0 {
             return Err(MsiError::InvalidCabData {
                 reason: format!("reserved3 field must be 0, found 0x{res3:08X}"),
             });
         }
 
-        // 7. Version Minor & Major
-        let version_minor = bytes[24];
-        let version_major = bytes[25];
+        let version_minor = bytes.get(24).copied().unwrap_or_default();
+        let version_major = bytes.get(25).copied().unwrap_or_default();
         if version_major != CAB_VERSION_MAJOR || version_minor != CAB_VERSION_MINOR {
             return Err(MsiError::InvalidCabVersion {
                 major: version_major,
@@ -238,58 +243,22 @@ impl CfHeader {
             });
         }
 
-        // 8. cFolders & cFiles
-        let folder_count = u16::from_le_bytes([bytes[26], bytes[27]]);
-        let file_count = u16::from_le_bytes([bytes[28], bytes[29]]);
+        let folder_count = crate::error::read_u16_le(bytes, 26);
+        let file_count = crate::error::read_u16_le(bytes, 28);
+        let flags = HeaderFlags::from_bits(crate::error::read_u16_le(bytes, 30));
 
-        // 9. Flags
-        let raw_flags = u16::from_le_bytes([bytes[30], bytes[31]]);
-        let flags = HeaderFlags::from_bits(raw_flags);
-
-        // 10. setID & iCabinet
         if bytes.len() < 36 {
             return Err(MsiError::InvalidCabData {
                 reason: "cabinet header truncated before setID/iCabinet".to_string(),
             });
         }
-        let set_id = u16::from_le_bytes([bytes[32], bytes[33]]);
-        let cabinet_index = u16::from_le_bytes([bytes[34], bytes[35]]);
+        let set_id = crate::error::read_u16_le(bytes, 32);
+        let cabinet_index = crate::error::read_u16_le(bytes, 34);
 
         let mut cursor = 36;
-        let mut reserve_sizes = None;
-        let mut header_reserve_data = Vec::new();
+        let (reserve_sizes, header_reserve_data) =
+            Self::parse_optional_reserve(bytes, flags, &mut cursor)?;
 
-        // 11. Optional reserve
-        if flags.has_reserve() {
-            if bytes.len() < cursor + 4 {
-                return Err(MsiError::InvalidCabData {
-                    reason: "cabinet header truncated in reserve sizes".to_string(),
-                });
-            }
-            let cb_header = u16::from_le_bytes([bytes[cursor], bytes[cursor + 1]]);
-            let cb_folder = bytes[cursor + 2];
-            let cb_data = bytes[cursor + 3];
-            cursor += 4;
-
-            reserve_sizes = Some(CabReserveSizes {
-                header_reserve: cb_header,
-                folder_reserve: cb_folder,
-                data_reserve: cb_data,
-            });
-
-            if cb_header > 0 {
-                let end = cursor + cb_header as usize;
-                if bytes.len() < end {
-                    return Err(MsiError::InvalidCabData {
-                        reason: "cabinet header truncated in reserve data".to_string(),
-                    });
-                }
-                header_reserve_data = bytes[cursor..end].to_vec();
-                cursor = end;
-            }
-        }
-
-        // 12. Optional previous cabinet chain fields
         let (prev_cabinet, prev_disk) = if flags.has_prev_cabinet() {
             (
                 Some(Self::parse_cstring(bytes, &mut cursor)?),
@@ -299,7 +268,6 @@ impl CfHeader {
             (None, None)
         };
 
-        // 13. Optional next cabinet chain fields
         let (next_cabinet, next_disk) = if flags.has_next_cabinet() {
             (
                 Some(Self::parse_cstring(bytes, &mut cursor)?),
@@ -327,6 +295,70 @@ impl CfHeader {
             },
             cursor,
         ))
+    }
+
+    /// Parses optional `CFHDR_RESERVE_PRESENT` size fields and header reserve bytes at `*cursor`.
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - Full cabinet byte slice.
+    /// * `flags` - Parsed [`HeaderFlags`].
+    /// * `cursor` - Mutable byte offset updated past any reserve metadata.
+    ///
+    /// # Returns
+    ///
+    /// Tuple of `(Option<CabReserveSizes>, header_reserve_data)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MsiError::InvalidCabData`] if reserve size fields or reserve payload bytes are truncated.
+    fn parse_optional_reserve(
+        bytes: &[u8],
+        flags: HeaderFlags,
+        cursor: &mut usize,
+    ) -> Result<(Option<CabReserveSizes>, Vec<u8>)> {
+        if !flags.has_reserve() {
+            return Ok((None, Vec::new()));
+        }
+        if bytes.len() < (*cursor).saturating_add(4) {
+            return Err(MsiError::InvalidCabData {
+                reason: "cabinet header truncated in reserve sizes".to_string(),
+            });
+        }
+        let cb_header = u16::from_le_bytes([
+            bytes.get(*cursor).copied().unwrap_or_default(),
+            bytes
+                .get((*cursor).saturating_add(1))
+                .copied()
+                .unwrap_or_default(),
+        ]);
+        let cb_folder = bytes
+            .get((*cursor).saturating_add(2))
+            .copied()
+            .unwrap_or_default();
+        let cb_data = bytes
+            .get((*cursor).saturating_add(3))
+            .copied()
+            .unwrap_or_default();
+        *cursor = (*cursor).saturating_add(4);
+
+        let sizes = CabReserveSizes {
+            header_reserve: cb_header,
+            folder_reserve: cb_folder,
+            data_reserve: cb_data,
+        };
+        let mut header_reserve_data = Vec::new();
+        if cb_header > 0 {
+            let end = (*cursor).saturating_add(cb_header as usize);
+            if bytes.len() < end {
+                return Err(MsiError::InvalidCabData {
+                    reason: "cabinet header truncated in reserve data".to_string(),
+                });
+            }
+            header_reserve_data = bytes.get(*cursor..end).unwrap_or_default().to_vec();
+            *cursor = end;
+        }
+        Ok((Some(sizes), header_reserve_data))
     }
 
     /// Serializes this [`CfHeader`] into binary format.
@@ -512,7 +544,10 @@ mod tests {
 
     /// Tests header parsing validation errors.
     #[test]
-    #[allow(clippy::cast_possible_truncation)]
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "Bounded binary format or domain value fits within target integer width"
+    )]
     fn test_cf_header_parse_errors() {
         // Truncated (< 32 bytes)
         assert!(CfHeader::parse(&[0; 10]).is_err());
@@ -522,7 +557,7 @@ mod tests {
 
         // Bad signature
         let mut bad_sig = bytes.clone();
-        bad_sig[0] = b'X';
+        crate::error::slice_set(bad_sig.as_mut(), 0, b'X');
         assert!(matches!(
             CfHeader::parse(&bad_sig),
             Err(MsiError::InvalidCabSignature { .. })
@@ -530,7 +565,7 @@ mod tests {
 
         // Bad reserved1
         let mut bad_res1 = bytes.clone();
-        bad_res1[4] = 1;
+        crate::error::slice_set(bad_res1.as_mut(), 4, 1);
         assert!(matches!(
             CfHeader::parse(&bad_res1),
             Err(MsiError::InvalidCabData { .. })
@@ -538,7 +573,7 @@ mod tests {
 
         // Bad reserved2
         let mut bad_res2 = bytes.clone();
-        bad_res2[12] = 1;
+        crate::error::slice_set(bad_res2.as_mut(), 12, 1);
         assert!(matches!(
             CfHeader::parse(&bad_res2),
             Err(MsiError::InvalidCabData { .. })
@@ -546,7 +581,7 @@ mod tests {
 
         // Bad reserved3
         let mut bad_res3 = bytes.clone();
-        bad_res3[20] = 1;
+        crate::error::slice_set(bad_res3.as_mut(), 20, 1);
         assert!(matches!(
             CfHeader::parse(&bad_res3),
             Err(MsiError::InvalidCabData { .. })
@@ -554,7 +589,7 @@ mod tests {
 
         // Bad major version
         let mut bad_ver = bytes.clone();
-        bad_ver[25] = 2; // Major version 2
+        crate::error::slice_set(bad_ver.as_mut(), 25, 2); // Major version 2
         assert!(matches!(
             CfHeader::parse(&bad_ver),
             Err(MsiError::InvalidCabVersion { .. })
@@ -562,23 +597,23 @@ mod tests {
 
         // Bad minor version
         let mut bad_ver_minor = bytes.clone();
-        bad_ver_minor[24] = 99; // Minor version 99 with major 1
+        crate::error::slice_set(bad_ver_minor.as_mut(), 24, 99); // Minor version 99 with major 1
         assert!(matches!(
             CfHeader::parse(&bad_ver_minor),
             Err(MsiError::InvalidCabVersion { .. })
         ));
 
         // Truncated before setID
-        assert!(CfHeader::parse(&bytes[0..34]).is_err());
+        assert!(CfHeader::parse(bytes.get(0..34).unwrap_or_default()).is_err());
 
         // Reserve present flag but truncated
         let mut bad_res = bytes.clone();
-        bad_res[30] = CFHDR_RESERVE_PRESENT as u8;
+        crate::error::slice_set(bad_res.as_mut(), 30, CFHDR_RESERVE_PRESENT as u8);
         assert!(CfHeader::parse(&bad_res).is_err());
 
         // Reserve data truncated
         let mut bad_res_data = bytes.clone();
-        bad_res_data[30] = CFHDR_RESERVE_PRESENT as u8;
+        crate::error::slice_set(bad_res_data.as_mut(), 30, CFHDR_RESERVE_PRESENT as u8);
         bad_res_data.extend_from_slice(&10u16.to_le_bytes()); // header_reserve = 10
         bad_res_data.push(0); // folder_reserve
         bad_res_data.push(0); // data_reserve
@@ -588,25 +623,25 @@ mod tests {
 
         // Unterminated cstring in prev cabinet
         let mut bad_str = bytes.clone();
-        bad_str[30] = CFHDR_PREV_CABINET as u8;
+        crate::error::slice_set(bad_str.as_mut(), 30, CFHDR_PREV_CABINET as u8);
         bad_str.extend_from_slice(b"unterminated_string_without_null");
         assert!(CfHeader::parse(&bad_str).is_err());
 
         // Unterminated cstring in prev disk
         let mut bad_prev_disk = bytes.clone();
-        bad_prev_disk[30] = CFHDR_PREV_CABINET as u8;
+        crate::error::slice_set(bad_prev_disk.as_mut(), 30, CFHDR_PREV_CABINET as u8);
         bad_prev_disk.extend_from_slice(b"prev.cab\0unterminated_disk_without_null");
         assert!(CfHeader::parse(&bad_prev_disk).is_err());
 
         // Unterminated cstring in next cabinet
         let mut bad_next_cab = bytes.clone();
-        bad_next_cab[30] = CFHDR_NEXT_CABINET as u8;
+        crate::error::slice_set(bad_next_cab.as_mut(), 30, CFHDR_NEXT_CABINET as u8);
         bad_next_cab.extend_from_slice(b"unterminated_next_without_null");
         assert!(CfHeader::parse(&bad_next_cab).is_err());
 
         // Unterminated cstring in next disk
         let mut bad_next_disk = bytes;
-        bad_next_disk[30] = CFHDR_NEXT_CABINET as u8;
+        crate::error::slice_set(bad_next_disk.as_mut(), 30, CFHDR_NEXT_CABINET as u8);
         bad_next_disk.extend_from_slice(b"next.cab\0unterminated_disk_without_null");
         assert!(CfHeader::parse(&bad_next_disk).is_err());
     }

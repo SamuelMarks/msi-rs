@@ -4,7 +4,7 @@
 
 use std::panic;
 
-use crate::handles::{alloc_handle, with_handle, MsiHandle, MsiObject};
+use crate::handles::{alloc_handle, with_handle, MsiObject, RawMsiHandle};
 use crate::types::MsiDatabaseHandle;
 use crate::win32::strings::{lpcstr_to_string, lpcwstr_to_string};
 use crate::win32::{
@@ -25,7 +25,11 @@ pub const MSIDBOPEN_CREATE: Lpcwstr = 3 as Lpcwstr;
 pub const MSIDBOPEN_CREATEDIRECT: Lpcwstr = 4 as Lpcwstr;
 
 /// Shared implementation for `MsiOpenDatabaseA/W`.
-fn open_database_inner(path: Option<String>, persist: usize, ph_database: *mut MsiHandle) -> Uint {
+fn open_database_inner(
+    path: Option<String>,
+    persist: usize,
+    ph_database: *mut RawMsiHandle,
+) -> Uint {
     if ph_database.is_null() {
         return ERROR_INVALID_PARAMETER;
     }
@@ -47,6 +51,7 @@ fn open_database_inner(path: Option<String>, persist: usize, ph_database: *mut M
     db.backing_path = Some(path);
 
     let obj = MsiObject::Database(MsiDatabaseHandle { inner: db, state });
+    // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
     unsafe {
         *ph_database = alloc_handle(obj);
     }
@@ -55,9 +60,9 @@ fn open_database_inner(path: Option<String>, persist: usize, ph_database: *mut M
 
 /// Shared implementation for `MsiDatabaseOpenViewA/W`.
 fn database_open_view_inner(
-    h_database: MsiHandle,
+    h_database: RawMsiHandle,
     query_str: Option<String>,
-    ph_view: *mut MsiHandle,
+    ph_view: *mut RawMsiHandle,
 ) -> Uint {
     if ph_view.is_null() {
         return ERROR_INVALID_PARAMETER;
@@ -74,6 +79,7 @@ fn database_open_view_inner(
             fetched_records: std::collections::VecDeque::new(),
             last_error_column: None,
         };
+        // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
         unsafe {
             *ph_view = alloc_handle(MsiObject::View(view));
         }
@@ -94,22 +100,26 @@ fn database_open_view_inner(
 /// # Returns
 ///
 /// `ERROR_SUCCESS`, `ERROR_INVALID_PARAMETER`
+///
+/// # Safety
+///
+/// All non-null pointer parameters (`szDatabasePath`, `szPersist`, `phDatabase`) must reference valid, properly aligned memory satisfying the Win32 string NUL-termination or output-buffer capacity contract.
 #[cfg_attr(not(test), no_mangle)]
 #[inline(never)]
-#[allow(non_snake_case)]
-#[allow(unused_variables)]
-#[allow(clippy::not_unsafe_ptr_arg_deref)]
-pub extern "system" fn MsiOpenDatabaseW(
+pub unsafe extern "system" fn MsiOpenDatabaseW(
     szDatabasePath: Lpcwstr,
     szPersist: Lpcwstr,
-    phDatabase: *mut MsiHandle,
+    phDatabase: *mut RawMsiHandle,
 ) -> Uint {
     panic::catch_unwind(|| {
-        open_database_inner(
-            lpcwstr_to_string(szDatabasePath),
-            szPersist as usize,
-            phDatabase,
-        )
+        // SAFETY: Caller upholds the FFI pointer and buffer validity contract; null cases are checked.
+        unsafe {
+            open_database_inner(
+                lpcwstr_to_string(szDatabasePath),
+                szPersist as usize,
+                phDatabase,
+            )
+        }
     })
     .unwrap_or(ERROR_INSTALL_FAILURE)
 }
@@ -125,22 +135,26 @@ pub extern "system" fn MsiOpenDatabaseW(
 /// # Returns
 ///
 /// `ERROR_SUCCESS`, `ERROR_INVALID_PARAMETER`
+///
+/// # Safety
+///
+/// All non-null pointer parameters (`szDatabasePath`, `szPersist`, `phDatabase`) must reference valid, properly aligned memory satisfying the Win32 string NUL-termination or output-buffer capacity contract.
 #[cfg_attr(not(test), no_mangle)]
 #[inline(never)]
-#[allow(non_snake_case)]
-#[allow(unused_variables)]
-#[allow(clippy::not_unsafe_ptr_arg_deref)]
-pub extern "system" fn MsiOpenDatabaseA(
+pub unsafe extern "system" fn MsiOpenDatabaseA(
     szDatabasePath: Lpcstr,
     szPersist: Lpcstr,
-    phDatabase: *mut MsiHandle,
+    phDatabase: *mut RawMsiHandle,
 ) -> Uint {
     panic::catch_unwind(|| {
-        open_database_inner(
-            lpcstr_to_string(szDatabasePath),
-            szPersist as usize,
-            phDatabase,
-        )
+        // SAFETY: Caller upholds the FFI pointer and buffer validity contract; null cases are checked.
+        unsafe {
+            open_database_inner(
+                lpcstr_to_string(szDatabasePath),
+                szPersist as usize,
+                phDatabase,
+            )
+        }
     })
     .unwrap_or(ERROR_INSTALL_FAILURE)
 }
@@ -156,17 +170,24 @@ pub extern "system" fn MsiOpenDatabaseA(
 /// # Returns
 ///
 /// `ERROR_SUCCESS`, `ERROR_INVALID_HANDLE`, `ERROR_INVALID_PARAMETER`
+///
+/// # Safety
+///
+/// All non-null pointer parameters (`szQuery`, `phView`) must reference valid, properly aligned memory satisfying the Win32 string NUL-termination or output-buffer capacity contract.
 #[cfg_attr(not(test), no_mangle)]
 #[inline(never)]
-#[allow(non_snake_case)]
-#[allow(unused_variables)]
-pub extern "system" fn MsiDatabaseOpenViewW(
-    hDatabase: MsiHandle,
+pub unsafe extern "system" fn MsiDatabaseOpenViewW(
+    hDatabase: RawMsiHandle,
     szQuery: Lpcwstr,
-    phView: *mut MsiHandle,
+    phView: *mut RawMsiHandle,
 ) -> Uint {
-    panic::catch_unwind(|| database_open_view_inner(hDatabase, lpcwstr_to_string(szQuery), phView))
+    // SAFETY: FFI pointers and buffers in this scope satisfy NUL-termination or null/capacity invariants.
+    unsafe {
+        panic::catch_unwind(|| {
+            database_open_view_inner(hDatabase, lpcwstr_to_string(szQuery), phView)
+        })
         .unwrap_or(ERROR_INSTALL_FAILURE)
+    }
 }
 
 /// Prepares a database query and creates a view object in ANSI (`A`).
@@ -180,17 +201,24 @@ pub extern "system" fn MsiDatabaseOpenViewW(
 /// # Returns
 ///
 /// `ERROR_SUCCESS`, `ERROR_INVALID_HANDLE`, `ERROR_INVALID_PARAMETER`
+///
+/// # Safety
+///
+/// All non-null pointer parameters (`szQuery`, `phView`) must reference valid, properly aligned memory satisfying the Win32 string NUL-termination or output-buffer capacity contract.
 #[cfg_attr(not(test), no_mangle)]
 #[inline(never)]
-#[allow(non_snake_case)]
-#[allow(unused_variables)]
-pub extern "system" fn MsiDatabaseOpenViewA(
-    hDatabase: MsiHandle,
+pub unsafe extern "system" fn MsiDatabaseOpenViewA(
+    hDatabase: RawMsiHandle,
     szQuery: Lpcstr,
-    phView: *mut MsiHandle,
+    phView: *mut RawMsiHandle,
 ) -> Uint {
-    panic::catch_unwind(|| database_open_view_inner(hDatabase, lpcstr_to_string(szQuery), phView))
+    // SAFETY: FFI pointers and buffers in this scope satisfy NUL-termination or null/capacity invariants.
+    unsafe {
+        panic::catch_unwind(|| {
+            database_open_view_inner(hDatabase, lpcstr_to_string(szQuery), phView)
+        })
         .unwrap_or(ERROR_INSTALL_FAILURE)
+    }
 }
 
 /// The database state.
@@ -214,10 +242,8 @@ pub const MSIDBSTATE_WRITE: Msidbstate = 1;
 /// The database state as `MSIDBSTATE_READ` or `MSIDBSTATE_WRITE`, or `MSIDBSTATE_ERROR` on failure.
 #[cfg_attr(not(test), no_mangle)]
 #[inline(never)]
-#[allow(non_snake_case)]
-#[allow(unused_variables)]
 #[must_use]
-pub extern "system" fn MsiGetDatabaseState(hDatabase: MsiHandle) -> Msidbstate {
+pub extern "system" fn MsiGetDatabaseState(hDatabase: RawMsiHandle) -> Msidbstate {
     let result = panic::catch_unwind(|| {
         let state = with_handle(hDatabase, |obj| {
             if let MsiObject::Database(db) = obj {
@@ -235,194 +261,166 @@ pub extern "system" fn MsiGetDatabaseState(hDatabase: MsiHandle) -> Msidbstate {
 }
 
 #[cfg(test)]
-#[allow(clippy::too_many_lines)]
-#[allow(clippy::cognitive_complexity)]
 mod tests {
     use super::*;
 
+    /// Exercises `MSIDBOPEN_CREATE`, `MSIDBOPEN_CREATEDIRECT`, and `MSIDBOPEN_DIRECT` write-mode states.
+    fn assert_database_open_write_modes(valid_w: &[u16], valid_a: &[u8]) {
+        // SAFETY: Valid NUL-terminated UTF-16 and ASCII paths passed to `MsiOpenDatabase*` and `MsiDatabaseOpenView*`.
+        unsafe {
+            let mut handle = RawMsiHandle::NULL;
+            let h_rec = alloc_handle(MsiObject::Record(crate::types::MsiRecordHandle {
+                inner: msi::database::tables::record::Record::new(),
+            }));
+            assert_eq!(
+                MsiDatabaseOpenViewW(h_rec, valid_w.as_ptr(), &raw mut handle),
+                ERROR_INVALID_HANDLE
+            );
+            assert_eq!(
+                MsiDatabaseOpenViewA(h_rec, valid_a.as_ptr().cast::<i8>(), &raw mut handle),
+                ERROR_INVALID_HANDLE
+            );
+            assert_eq!(MsiGetDatabaseState(h_rec), MSIDBSTATE_ERROR);
+            assert!(crate::handles::close_handle(h_rec));
+
+            let create_path_w: Vec<u16> = "create_test.msi"
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let direct_path_w: Vec<u16> = "direct_test.msi"
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let create_path_a = std::ffi::CString::new("create_test.msi").unwrap_or_default();
+            let direct_path_a = std::ffi::CString::new("direct_test.msi").unwrap_or_default();
+
+            for (pw, mode) in [
+                (create_path_w.as_ptr(), MSIDBOPEN_CREATE),
+                (direct_path_w.as_ptr(), MSIDBOPEN_CREATEDIRECT),
+                (direct_path_w.as_ptr(), MSIDBOPEN_DIRECT),
+            ] {
+                let mut h_db = RawMsiHandle::NULL;
+                assert_eq!(MsiOpenDatabaseW(pw, mode, &raw mut h_db), ERROR_SUCCESS);
+                assert_eq!(MsiGetDatabaseState(h_db), MSIDBSTATE_WRITE);
+                assert!(crate::handles::close_handle(h_db));
+            }
+
+            for (pa, mode) in [
+                (create_path_a.as_ptr(), MSIDBOPEN_CREATE.cast::<i8>()),
+                (direct_path_a.as_ptr(), MSIDBOPEN_CREATEDIRECT.cast::<i8>()),
+            ] {
+                let mut h_db_a = RawMsiHandle::NULL;
+                assert_eq!(MsiOpenDatabaseA(pa, mode, &raw mut h_db_a), ERROR_SUCCESS);
+                assert!(crate::handles::close_handle(h_db_a));
+            }
+
+            drop(std::fs::remove_file("create_test.msi"));
+            drop(std::fs::remove_file("direct_test.msi"));
+        }
+    }
+
+    /// Tests `MsiOpenDatabase*`, `MsiDatabaseOpenView*`, and `MsiGetDatabaseState` FFI exports.
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn test_database_stubs() {
-        let mut handle = 0;
-        assert_eq!(
-            MsiOpenDatabaseW(std::ptr::null(), std::ptr::null(), std::ptr::null_mut()),
-            ERROR_INVALID_PARAMETER
-        );
-        assert_eq!(
-            MsiOpenDatabaseA(std::ptr::null(), std::ptr::null(), std::ptr::null_mut()),
-            ERROR_INVALID_PARAMETER
-        );
-        assert_eq!(
-            MsiDatabaseOpenViewW(0, std::ptr::null(), std::ptr::null_mut()),
-            ERROR_INVALID_PARAMETER
-        );
-        assert_eq!(
-            MsiDatabaseOpenViewA(0, std::ptr::null(), std::ptr::null_mut()),
-            ERROR_INVALID_PARAMETER
-        );
+        // SAFETY: FFI pointers and buffers in this scope satisfy NUL-termination or null/capacity invariants.
+        unsafe {
+            let mut handle = RawMsiHandle::NULL;
+            let valid_w: Vec<u16> = "path".encode_utf16().chain(std::iter::once(0)).collect();
+            let valid_a = b"path\0";
+            let valid_a_ptr = valid_a.as_ptr().cast::<i8>();
 
-        let valid_w: Vec<u16> = "path".encode_utf16().chain(std::iter::once(0)).collect();
-        let valid_a = b"path\0";
+            assert_eq!(
+                MsiOpenDatabaseW(std::ptr::null(), std::ptr::null(), std::ptr::null_mut()),
+                ERROR_INVALID_PARAMETER
+            );
+            assert_eq!(
+                MsiOpenDatabaseA(std::ptr::null(), std::ptr::null(), std::ptr::null_mut()),
+                ERROR_INVALID_PARAMETER
+            );
+            assert_eq!(
+                MsiDatabaseOpenViewW(RawMsiHandle::NULL, std::ptr::null(), std::ptr::null_mut()),
+                ERROR_INVALID_PARAMETER
+            );
+            assert_eq!(
+                MsiDatabaseOpenViewA(RawMsiHandle::NULL, std::ptr::null(), std::ptr::null_mut()),
+                ERROR_INVALID_PARAMETER
+            );
+            assert_eq!(
+                MsiOpenDatabaseW(valid_w.as_ptr(), std::ptr::null(), std::ptr::null_mut()),
+                ERROR_INVALID_PARAMETER
+            );
+            assert_eq!(
+                MsiOpenDatabaseA(valid_a_ptr, std::ptr::null(), std::ptr::null_mut()),
+                ERROR_INVALID_PARAMETER
+            );
+            assert_eq!(
+                MsiDatabaseOpenViewW(RawMsiHandle::NULL, valid_w.as_ptr(), std::ptr::null_mut()),
+                ERROR_INVALID_PARAMETER
+            );
+            assert_eq!(
+                MsiDatabaseOpenViewA(RawMsiHandle::NULL, valid_a_ptr, std::ptr::null_mut()),
+                ERROR_INVALID_PARAMETER
+            );
+            assert_eq!(
+                MsiOpenDatabaseW(std::ptr::null(), std::ptr::null(), &raw mut handle),
+                ERROR_INVALID_PARAMETER
+            );
+            assert_eq!(
+                MsiOpenDatabaseA(std::ptr::null(), std::ptr::null(), &raw mut handle),
+                ERROR_INVALID_PARAMETER
+            );
+            assert_eq!(
+                MsiDatabaseOpenViewW(RawMsiHandle::NULL, std::ptr::null(), &raw mut handle),
+                ERROR_INVALID_PARAMETER
+            );
+            assert_eq!(
+                MsiDatabaseOpenViewA(RawMsiHandle::NULL, std::ptr::null(), &raw mut handle),
+                ERROR_INVALID_PARAMETER
+            );
 
-        assert_eq!(
-            MsiOpenDatabaseW(valid_w.as_ptr(), std::ptr::null(), std::ptr::null_mut()),
-            ERROR_INVALID_PARAMETER
-        );
-        assert_eq!(
-            MsiOpenDatabaseA(
-                valid_a.as_ptr().cast::<i8>(),
-                std::ptr::null(),
-                std::ptr::null_mut()
-            ),
-            ERROR_INVALID_PARAMETER
-        );
+            assert_eq!(
+                MsiOpenDatabaseW(valid_w.as_ptr(), MSIDBOPEN_READONLY, &raw mut handle),
+                ERROR_SUCCESS
+            );
+            let h_db3 = handle;
+            assert_eq!(
+                MsiDatabaseOpenViewW(RawMsiHandle::NULL, valid_w.as_ptr(), &raw mut handle),
+                ERROR_INVALID_HANDLE
+            );
+            assert_eq!(
+                MsiDatabaseOpenViewW(h_db3, valid_w.as_ptr(), &raw mut handle),
+                ERROR_SUCCESS
+            );
+            assert!(crate::handles::close_handle(handle));
+            assert!(crate::handles::close_handle(h_db3));
 
-        assert_eq!(
-            MsiDatabaseOpenViewW(0, valid_w.as_ptr(), std::ptr::null_mut()),
-            ERROR_INVALID_PARAMETER
-        );
-        assert_eq!(
-            MsiDatabaseOpenViewA(0, valid_a.as_ptr().cast::<i8>(), std::ptr::null_mut()),
-            ERROR_INVALID_PARAMETER
-        );
+            assert_eq!(
+                MsiOpenDatabaseA(valid_a_ptr, std::ptr::null(), &raw mut handle),
+                ERROR_SUCCESS
+            );
+            let h_db4 = handle;
+            assert_eq!(
+                MsiDatabaseOpenViewA(RawMsiHandle::NULL, valid_a_ptr, &raw mut handle),
+                ERROR_INVALID_HANDLE
+            );
+            assert_eq!(
+                MsiDatabaseOpenViewA(h_db4, valid_a_ptr, &raw mut handle),
+                ERROR_SUCCESS
+            );
+            assert!(crate::handles::close_handle(handle));
+            assert_eq!(MsiGetDatabaseState(RawMsiHandle::NULL), MSIDBSTATE_ERROR);
+            assert_eq!(MsiGetDatabaseState(h_db4), MSIDBSTATE_READ);
+            assert!(crate::handles::close_handle(h_db4));
 
-        assert_eq!(
-            MsiOpenDatabaseW(std::ptr::null(), std::ptr::null(), &raw mut handle),
-            ERROR_INVALID_PARAMETER
-        );
-        assert_eq!(
-            MsiOpenDatabaseA(std::ptr::null(), std::ptr::null(), &raw mut handle),
-            ERROR_INVALID_PARAMETER
-        );
+            assert_eq!(
+                MsiOpenDatabaseW(valid_w.as_ptr(), MSIDBOPEN_TRANSACT, &raw mut handle),
+                ERROR_SUCCESS
+            );
+            let h_db5 = handle;
+            assert_eq!(MsiGetDatabaseState(h_db5), MSIDBSTATE_WRITE);
+            assert!(crate::handles::close_handle(h_db5));
 
-        assert_eq!(
-            MsiDatabaseOpenViewW(0, std::ptr::null(), &raw mut handle),
-            ERROR_INVALID_PARAMETER
-        );
-        assert_eq!(
-            MsiDatabaseOpenViewA(0, std::ptr::null(), &raw mut handle),
-            ERROR_INVALID_PARAMETER
-        );
-
-        assert_eq!(
-            MsiOpenDatabaseW(valid_w.as_ptr(), MSIDBOPEN_READONLY, &raw mut handle),
-            ERROR_SUCCESS
-        );
-        let h_db3 = handle;
-        assert_eq!(
-            MsiDatabaseOpenViewW(0, valid_w.as_ptr(), &raw mut handle),
-            ERROR_INVALID_HANDLE
-        ); // null handle test
-        assert_eq!(
-            MsiDatabaseOpenViewW(h_db3, valid_w.as_ptr(), &raw mut handle),
-            ERROR_SUCCESS
-        );
-        assert!(crate::handles::close_handle(h_db3));
-
-        assert_eq!(
-            MsiOpenDatabaseA(
-                valid_a.as_ptr().cast::<i8>(),
-                std::ptr::null(),
-                &raw mut handle
-            ),
-            ERROR_SUCCESS
-        );
-        let h_db4 = handle;
-        assert_eq!(
-            MsiDatabaseOpenViewA(0, valid_a.as_ptr().cast::<i8>(), &raw mut handle),
-            ERROR_INVALID_HANDLE
-        ); // null handle test
-        assert_eq!(
-            MsiDatabaseOpenViewA(h_db4, valid_a.as_ptr().cast::<i8>(), &raw mut handle),
-            ERROR_SUCCESS
-        );
-        assert_eq!(MsiGetDatabaseState(0), MSIDBSTATE_ERROR);
-        assert_eq!(MsiGetDatabaseState(h_db4), MSIDBSTATE_READ);
-        assert!(crate::handles::close_handle(h_db4));
-
-        assert_eq!(
-            MsiOpenDatabaseW(valid_w.as_ptr(), MSIDBOPEN_TRANSACT, &raw mut handle),
-            ERROR_SUCCESS
-        );
-        let h_db5 = handle;
-        assert_eq!(MsiGetDatabaseState(h_db5), MSIDBSTATE_WRITE);
-        assert!(crate::handles::close_handle(h_db5));
-
-        let rec = msi::database::tables::record::Record::new();
-        let h_rec = alloc_handle(MsiObject::Record(crate::types::MsiRecordHandle {
-            inner: rec,
-        }));
-        assert_eq!(
-            MsiDatabaseOpenViewW(h_rec, valid_w.as_ptr(), &raw mut handle),
-            ERROR_INVALID_HANDLE
-        );
-        assert_eq!(
-            MsiDatabaseOpenViewA(h_rec, valid_a.as_ptr().cast::<i8>(), &raw mut handle),
-            ERROR_INVALID_HANDLE
-        );
-
-        // Test MsiGetDatabaseState with non-database handle
-        assert_eq!(MsiGetDatabaseState(h_rec), MSIDBSTATE_ERROR);
-
-        // Test MSIDBOPEN_CREATE and MSIDBOPEN_CREATEDIRECT to hit MSIDBSTATE_WRITE branches
-        let mut h_db_create = 0;
-        let create_path_w: Vec<u16> = "create_test.msi"
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-        assert_eq!(
-            MsiOpenDatabaseW(
-                create_path_w.as_ptr(),
-                MSIDBOPEN_CREATE,
-                &raw mut h_db_create
-            ),
-            ERROR_SUCCESS
-        );
-        assert_eq!(MsiGetDatabaseState(h_db_create), MSIDBSTATE_WRITE);
-        assert!(crate::handles::close_handle(h_db_create));
-
-        let mut h_db_direct = 0;
-        let direct_path_w: Vec<u16> = "direct_test.msi"
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-        assert_eq!(
-            MsiOpenDatabaseW(
-                direct_path_w.as_ptr(),
-                MSIDBOPEN_CREATEDIRECT,
-                &raw mut h_db_direct
-            ),
-            ERROR_SUCCESS
-        );
-        assert_eq!(MsiGetDatabaseState(h_db_direct), MSIDBSTATE_WRITE);
-        assert!(crate::handles::close_handle(h_db_direct));
-
-        let mut h_db_create_a = 0;
-        let create_path_a = std::ffi::CString::new("create_test.msi").unwrap_or_default();
-        assert_eq!(
-            MsiOpenDatabaseA(
-                create_path_a.as_ptr(),
-                MSIDBOPEN_CREATE.cast::<i8>(),
-                &raw mut h_db_create_a
-            ),
-            ERROR_SUCCESS
-        );
-        assert!(crate::handles::close_handle(h_db_create_a));
-
-        let mut h_db_direct_a = 0;
-        let direct_path_a = std::ffi::CString::new("direct_test.msi").unwrap_or_default();
-        assert_eq!(
-            MsiOpenDatabaseA(
-                direct_path_a.as_ptr(),
-                MSIDBOPEN_CREATEDIRECT.cast::<i8>(),
-                &raw mut h_db_direct_a
-            ),
-            ERROR_SUCCESS
-        );
-        assert!(crate::handles::close_handle(h_db_direct_a));
-
-        // Clean up created files
-        let _ = std::fs::remove_file("create_test.msi");
-        let _ = std::fs::remove_file("direct_test.msi");
+            assert_database_open_write_modes(&valid_w, valid_a);
+        }
     }
 }

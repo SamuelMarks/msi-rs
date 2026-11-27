@@ -102,6 +102,16 @@ pub struct ComponentRow {
 }
 
 impl ComponentRow {
+    /// Returns strongly-typed [`crate::database::tables::ComponentAttributes`] for this component.
+    ///
+    /// # Returns
+    ///
+    /// [`crate::database::tables::ComponentAttributes`] wrapping `self.attributes`.
+    #[must_use]
+    pub const fn typed_attributes(&self) -> crate::database::tables::ComponentAttributes {
+        crate::database::tables::ComponentAttributes::from_bits_retain(self.attributes)
+    }
+
     /// Converts this row into a generic [`Record`].
     ///
     /// # Returns
@@ -137,7 +147,7 @@ impl ComponentRow {
     ///
     /// # Returns
     ///
-    /// An instance of this struct, or an appropriate return type.
+    /// Parsed [`ComponentRow`] extracted from `rec`.
     pub fn from_record(rec: &Record) -> Result<Self> {
         if rec.len() < 6 {
             return Err(MsiError::RecordLengthMismatch {
@@ -238,6 +248,16 @@ pub struct FeatureRow {
 }
 
 impl FeatureRow {
+    /// Returns strongly-typed [`crate::database::tables::FeatureAttributes`] for this feature.
+    ///
+    /// # Returns
+    ///
+    /// [`crate::database::tables::FeatureAttributes`] wrapping `self.attributes`.
+    #[must_use]
+    pub const fn typed_attributes(&self) -> crate::database::tables::FeatureAttributes {
+        crate::database::tables::FeatureAttributes::from_bits_retain(self.attributes)
+    }
+
     /// Converts this row into a generic [`Record`].
     ///
     /// # Returns
@@ -277,7 +297,7 @@ impl FeatureRow {
     ///
     /// # Returns
     ///
-    /// An instance of this struct, or an appropriate return type.
+    /// Parsed [`FeatureRow`] extracted from `rec`.
     pub fn from_record(rec: &Record) -> Result<Self> {
         if rec.len() < 8 {
             return Err(MsiError::RecordLengthMismatch {
@@ -405,7 +425,7 @@ impl FeatureComponentsRow {
     ///
     /// # Returns
     ///
-    /// An instance of this struct, or an appropriate return type.
+    /// Parsed [`FeatureComponentsRow`] extracted from `rec`.
     pub fn from_record(rec: &Record) -> Result<Self> {
         if rec.len() < 2 {
             return Err(MsiError::RecordLengthMismatch {
@@ -492,7 +512,7 @@ impl DirectoryRow {
     ///
     /// # Returns
     ///
-    /// An instance of this struct, or an appropriate return type.
+    /// Parsed [`DirectoryRow`] extracted from `rec`.
     pub fn from_record(rec: &Record) -> Result<Self> {
         if rec.len() < 3 {
             return Err(MsiError::RecordLengthMismatch {
@@ -601,7 +621,7 @@ impl FileRow {
     ///
     /// # Returns
     ///
-    /// An instance of this struct, or an appropriate return type.
+    /// Parsed [`FileRow`] extracted from `rec`.
     pub fn from_record(rec: &Record) -> Result<Self> {
         if rec.len() < 8 {
             return Err(MsiError::RecordLengthMismatch {
@@ -746,7 +766,7 @@ impl FileHashRow {
     ///
     /// # Returns
     ///
-    /// An instance of this struct, or an appropriate return type.
+    /// Parsed [`FileHashRow`] extracted from `rec`.
     pub fn from_record(rec: &Record) -> Result<Self> {
         if rec.len() < 6 {
             return Err(MsiError::RecordLengthMismatch {
@@ -872,7 +892,7 @@ impl MediaRow {
     ///
     /// # Returns
     ///
-    /// An instance of this struct, or an appropriate return type.
+    /// Parsed [`MediaRow`] extracted from `rec`.
     pub fn from_record(rec: &Record) -> Result<Self> {
         if rec.len() < 6 {
             return Err(MsiError::RecordLengthMismatch {
@@ -982,7 +1002,7 @@ impl PropertyRow {
     ///
     /// # Returns
     ///
-    /// An instance of this struct, or an appropriate return type.
+    /// Parsed [`PropertyRow`] extracted from `rec`.
     pub fn from_record(rec: &Record) -> Result<Self> {
         if rec.len() < 2 {
             return Err(MsiError::RecordLengthMismatch {
@@ -1057,7 +1077,7 @@ impl BinaryRow {
     ///
     /// # Returns
     ///
-    /// An instance of this struct, or an appropriate return type.
+    /// Parsed [`BinaryRow`] extracted from `rec`.
     pub fn from_record(rec: &Record) -> Result<Self> {
         if rec.len() < 2 {
             return Err(MsiError::RecordLengthMismatch {
@@ -1094,6 +1114,30 @@ impl BinaryRow {
 pub fn binary_schema() -> TableSchema {
     TableSchema::new("Binary")
         .with_column(ColumnDef::new("Name", DataType::String { max_len: 72 }).primary_key())
+        .with_column(ColumnDef::new("Data", DataType::Stream))
+}
+
+/// Creates the Windows Installer virtual table schema for `_Streams`.
+///
+/// # Returns
+///
+/// [`TableSchema`] for `_Streams` (`Name` primary key string, `Data` binary stream).
+#[must_use]
+pub fn streams_schema() -> TableSchema {
+    TableSchema::new("_Streams")
+        .with_column(ColumnDef::new("Name", DataType::String { max_len: 62 }).primary_key())
+        .with_column(ColumnDef::new("Data", DataType::Stream))
+}
+
+/// Creates the Windows Installer virtual table schema for `_Storages`.
+///
+/// # Returns
+///
+/// [`TableSchema`] for `_Storages` (`Name` primary key string, `Data` binary stream).
+#[must_use]
+pub fn storages_schema() -> TableSchema {
+    TableSchema::new("_Storages")
+        .with_column(ColumnDef::new("Name", DataType::String { max_len: 62 }).primary_key())
         .with_column(ColumnDef::new("Data", DataType::Stream))
 }
 
@@ -1134,7 +1178,7 @@ impl FontRow {
     ///
     /// # Returns
     ///
-    /// An instance of this struct, or an appropriate return type.
+    /// Parsed [`FontRow`] extracted from `rec`.
     pub fn from_record(rec: &Record) -> Result<Self> {
         if rec.len() < 2 {
             return Err(MsiError::RecordLengthMismatch {
@@ -1209,7 +1253,7 @@ impl PatchPackageRow {
     ///
     /// # Returns
     ///
-    /// An instance of this struct, or an appropriate return type.
+    /// Parsed [`PatchPackageRow`] extracted from `rec`.
     pub fn from_record(rec: &Record) -> Result<Self> {
         if rec.len() < 2 {
             return Err(MsiError::RecordLengthMismatch {
@@ -1317,7 +1361,7 @@ impl ModuleConfigurationRow {
     ///
     /// # Returns
     ///
-    /// An instance of this struct, or an appropriate return type.
+    /// Parsed [`ModuleConfigurationRow`] extracted from `rec`.
     pub fn from_record(rec: &Record) -> Result<Self> {
         if rec.len() < 2 {
             return Err(MsiError::RecordLengthMismatch {
@@ -1460,7 +1504,7 @@ impl ModuleSubstitutionRow {
     ///
     /// # Returns
     ///
-    /// An instance of this struct, or an appropriate return type.
+    /// Parsed [`ModuleSubstitutionRow`] extracted from `rec`.
     pub fn from_record(rec: &Record) -> Result<Self> {
         if rec.len() < 3 {
             return Err(MsiError::RecordLengthMismatch {
@@ -1562,7 +1606,7 @@ impl ModuleIgnoreModularizationRow {
     ///
     /// # Returns
     ///
-    /// An instance of this struct, or an appropriate return type.
+    /// Parsed [`ModuleIgnoreModularizationRow`] extracted from `rec`.
     pub fn from_record(rec: &Record) -> Result<Self> {
         if rec.is_empty() {
             return Err(MsiError::RecordLengthMismatch {
@@ -1640,7 +1684,7 @@ impl ModuleSignatureRow {
     ///
     /// # Returns
     ///
-    /// An instance of this struct, or an appropriate return type.
+    /// Parsed [`ModuleSignatureRow`] extracted from `rec`.
     pub fn from_record(rec: &Record) -> Result<Self> {
         if rec.len() < 3 {
             return Err(MsiError::RecordLengthMismatch {
@@ -1738,7 +1782,7 @@ impl ModuleComponentsRow {
     ///
     /// # Returns
     ///
-    /// An instance of this struct, or an appropriate return type.
+    /// Parsed [`ModuleComponentsRow`] extracted from `rec`.
     pub fn from_record(rec: &Record) -> Result<Self> {
         if rec.len() < 3 {
             return Err(MsiError::RecordLengthMismatch {
@@ -1844,7 +1888,7 @@ impl ModuleDependencyRow {
     ///
     /// # Returns
     ///
-    /// An instance of this struct, or an appropriate return type.
+    /// Parsed [`ModuleDependencyRow`] extracted from `rec`.
     pub fn from_record(rec: &Record) -> Result<Self> {
         if rec.len() < 4 {
             return Err(MsiError::RecordLengthMismatch {
@@ -1974,7 +2018,7 @@ impl ModuleExclusionRow {
     ///
     /// # Returns
     ///
-    /// An instance of this struct, or an appropriate return type.
+    /// Parsed [`ModuleExclusionRow`] extracted from `rec`.
     pub fn from_record(rec: &Record) -> Result<Self> {
         if rec.len() < 4 {
             return Err(MsiError::RecordLengthMismatch {
@@ -2310,90 +2354,14 @@ mod tests {
         assert_eq!(parsed.as_ref().map(|r| r.value.as_str()), Ok("My Product"));
     }
 
-    /// Tests handling of empty string fields across all core tables.
-    #[test]
-    #[allow(clippy::too_many_lines)]
-    fn test_core_empty_string_fields() {
-        // ComponentRow with empty strings
-        let rec_comp = Record::with_fields(vec![
-            FieldValue::String("CompEmpty".to_string()),
-            FieldValue::String(String::new()), // component_id empty -> None
-            FieldValue::String("TARGETDIR".to_string()),
-            FieldValue::Short(0),
-            FieldValue::String(String::new()), // condition empty -> None
-            FieldValue::String(String::new()), // key_path empty -> None
-        ]);
-        let parsed_comp = ComponentRow::from_record(&rec_comp);
-        assert_eq!(
-            parsed_comp.as_ref().map(|c| c.component_id.is_none()),
-            Ok(true)
-        );
-        assert_eq!(
-            parsed_comp.as_ref().map(|c| c.condition.is_none()),
-            Ok(true)
-        );
-        assert_eq!(parsed_comp.as_ref().map(|c| c.key_path.is_none()), Ok(true));
-
-        // FeatureRow with empty strings
-        let rec_feat = Record::with_fields(vec![
-            FieldValue::String("FeatEmpty".to_string()),
-            FieldValue::String(String::new()), // parent empty -> None
-            FieldValue::String(String::new()), // title empty -> None
-            FieldValue::String(String::new()), // description empty -> None
-            FieldValue::Null,
-            FieldValue::Short(1),
-            FieldValue::String(String::new()), // directory empty -> None
-            FieldValue::Short(0),
-        ]);
-        let parsed_feat = FeatureRow::from_record(&rec_feat);
-        assert_eq!(
-            parsed_feat.as_ref().map(|f| f.feature_parent.is_none()),
-            Ok(true)
-        );
-        assert_eq!(parsed_feat.as_ref().map(|f| f.title.is_none()), Ok(true));
-        assert_eq!(
-            parsed_feat.as_ref().map(|f| f.description.is_none()),
-            Ok(true)
-        );
-        assert_eq!(
-            parsed_feat.as_ref().map(|f| f.directory.is_none()),
-            Ok(true)
-        );
-
-        // DirectoryRow with empty parent string
-        let rec_dir = Record::with_fields(vec![
-            FieldValue::String("DirEmpty".to_string()),
-            FieldValue::String(String::new()), // parent empty -> None
-            FieldValue::String(".".to_string()),
-        ]);
-        let parsed_dir = DirectoryRow::from_record(&rec_dir);
-        assert_eq!(
-            parsed_dir.as_ref().map(|d| d.directory_parent.is_none()),
-            Ok(true)
-        );
-
-        // FileRow with empty version and language
-        let rec_file = Record::with_fields(vec![
-            FieldValue::String("file_empty".to_string()),
-            FieldValue::String("CompEmpty".to_string()),
-            FieldValue::String("empty.txt".to_string()),
-            FieldValue::Long(0),
-            FieldValue::String(String::new()), // version empty -> None
-            FieldValue::String(String::new()), // language empty -> None
-            FieldValue::Null,
-            FieldValue::Short(1),
-        ]);
-        let parsed_file = FileRow::from_record(&rec_file);
-        assert_eq!(parsed_file.as_ref().map(|f| f.version.is_none()), Ok(true));
-        assert_eq!(parsed_file.as_ref().map(|f| f.language.is_none()), Ok(true));
-
-        // MediaRow with empty disk_prompt, cabinet, volume_label
+    /// Verifies empty-string-to-`None` normalization on `MediaRow`, `FontRow`, `ModuleConfigurationRow`, and `ModuleSubstitutionRow`.
+    fn assert_media_font_and_module_empty_strings() {
         let rec_media = Record::with_fields(vec![
             FieldValue::Short(1),
             FieldValue::Long(1),
-            FieldValue::String(String::new()), // disk_prompt empty -> None
-            FieldValue::String(String::new()), // cabinet empty -> None
-            FieldValue::String(String::new()), // volume_label empty -> None
+            FieldValue::String(String::new()),
+            FieldValue::String(String::new()),
+            FieldValue::String(String::new()),
             FieldValue::Null,
         ]);
         let parsed_media = MediaRow::from_record(&rec_media);
@@ -2407,28 +2375,25 @@ mod tests {
             Ok(true)
         );
 
-        // FontRow with empty font_title
         let rec_font = Record::with_fields(vec![
             FieldValue::String("FontEmpty".to_string()),
-            FieldValue::String(String::new()), // font_title empty -> None
+            FieldValue::String(String::new()),
         ]);
-        let parsed_font = FontRow::from_record(&rec_font);
         assert_eq!(
-            parsed_font.as_ref().map(|f| f.font_title.is_none()),
+            FontRow::from_record(&rec_font).map(|f| f.font_title.is_none()),
             Ok(true)
         );
 
-        // ModuleConfigurationRow with empty strings
         let rec_mod_cfg = Record::with_fields(vec![
             FieldValue::String("MC_EMPTY".to_string()),
             FieldValue::Long(0),
-            FieldValue::String(String::new()), // type_ empty -> None
-            FieldValue::String(String::new()), // context_data empty -> None
-            FieldValue::String(String::new()), // default_value empty -> None
+            FieldValue::String(String::new()),
+            FieldValue::String(String::new()),
+            FieldValue::String(String::new()),
             FieldValue::Null,
-            FieldValue::String(String::new()), // display_name empty -> None
-            FieldValue::String(String::new()), // description empty -> None
-            FieldValue::String(String::new()), // help_keyword empty -> None
+            FieldValue::String(String::new()),
+            FieldValue::String(String::new()),
+            FieldValue::String(String::new()),
         ]);
         let parsed_mc = ModuleConfigurationRow::from_record(&rec_mod_cfg);
         assert_eq!(parsed_mc.as_ref().map(|m| m.type_.is_none()), Ok(true));
@@ -2453,164 +2418,135 @@ mod tests {
             Ok(true)
         );
 
-        // ModuleSubstitutionRow with empty value
         let rec_subst = Record::with_fields(vec![
             FieldValue::String("Table".to_string()),
             FieldValue::String("Row".to_string()),
             FieldValue::String("Column".to_string()),
-            FieldValue::String(String::new()), // value empty -> None
+            FieldValue::String(String::new()),
         ]);
-        let parsed_ms = ModuleSubstitutionRow::from_record(&rec_subst);
-        assert_eq!(parsed_ms.as_ref().map(|m| m.value.is_none()), Ok(true));
+        assert_eq!(
+            ModuleSubstitutionRow::from_record(&rec_subst).map(|m| m.value.is_none()),
+            Ok(true)
+        );
     }
-    #[allow(clippy::cognitive_complexity)]
-    /// Tests invalid inputs, field type mismatches, and schema validation failures across all core tables.
+
+    /// Tests handling of empty string fields across all core tables.
     #[test]
-    #[allow(clippy::too_many_lines)]
-    fn test_core_parsing_errors() {
-        assert!(ComponentRow::from_record(&Record::new()).is_err());
-        assert!(FeatureRow::from_record(&Record::new()).is_err());
-        assert!(FeatureComponentsRow::from_record(&Record::new()).is_err());
-        assert!(DirectoryRow::from_record(&Record::new()).is_err());
-        assert!(FileRow::from_record(&Record::new()).is_err());
-        assert!(FileHashRow::from_record(&Record::new()).is_err());
-        assert!(MediaRow::from_record(&Record::new()).is_err());
-        assert!(PropertyRow::from_record(&Record::new()).is_err());
-
-        // Field type errors
-        let bad_null = Record::with_fields(vec![FieldValue::Null; 8]);
-        assert!(ComponentRow::from_record(&bad_null).is_err());
-        assert!(FeatureRow::from_record(&bad_null).is_err());
-        assert!(FeatureComponentsRow::from_record(&bad_null).is_err());
-        assert!(DirectoryRow::from_record(&bad_null).is_err());
-        assert!(FileRow::from_record(&bad_null).is_err());
-        assert!(FileHashRow::from_record(&bad_null).is_err());
-        assert!(MediaRow::from_record(&bad_null).is_err());
-        assert!(PropertyRow::from_record(&bad_null).is_err());
-
-        // Test invalid PropertyName in PropertyRow::from_record
-        let bad_prop_name = Record::with_fields(vec![
-            FieldValue::String(String::new()), // Empty string should fail PropertyName::new
-            FieldValue::String("Value".to_string()),
-        ]);
-        assert!(PropertyRow::from_record(&bad_prop_name).is_err());
-
-        // Secondary PK / FK errors
-        let comp_bad_dir = Record::with_fields(vec![
-            FieldValue::String("Comp".to_string()),
-            FieldValue::Null,
-            FieldValue::Null, // Directory_ is null
-            FieldValue::Short(0),
-            FieldValue::Null,
-            FieldValue::Null,
-        ]);
-        assert!(ComponentRow::from_record(&comp_bad_dir).is_err());
-
-        let feat_comp_bad = Record::with_fields(vec![
-            FieldValue::String("Feat".to_string()),
-            FieldValue::Null, // Component_ is null
-        ]);
-        assert!(FeatureComponentsRow::from_record(&feat_comp_bad).is_err());
-
-        let file_bad_comp = Record::with_fields(vec![
-            FieldValue::String("File".to_string()),
-            FieldValue::Null, // Component_ is null
-            FieldValue::String("file.txt".to_string()),
-            FieldValue::Long(0),
-            FieldValue::Null,
-            FieldValue::Null,
-            FieldValue::Null,
-            FieldValue::Short(1),
-        ]);
-        assert!(FileRow::from_record(&file_bad_comp).is_err());
-
-        let file_bad_name = Record::with_fields(vec![
-            FieldValue::String("File".to_string()),
-            FieldValue::String("Comp".to_string()),
-            FieldValue::Null, // FileName is null
-            FieldValue::Long(0),
-            FieldValue::Null,
-            FieldValue::Null,
-            FieldValue::Null,
-            FieldValue::Short(1),
-        ]);
-        assert!(FileRow::from_record(&file_bad_name).is_err());
-
-        // Strongly-typed validation parsing errors (exercising ? branches in from_record)
-        // 1. ComponentRow invalid ComponentName ("")
-        assert!(ComponentRow::from_record(&Record::with_fields(vec![
+    fn test_core_empty_string_fields() {
+        let rec_comp = Record::with_fields(vec![
+            FieldValue::String("CompEmpty".to_string()),
             FieldValue::String(String::new()),
-            FieldValue::Null,
             FieldValue::String("TARGETDIR".to_string()),
             FieldValue::Short(0),
-            FieldValue::Null,
-            FieldValue::Null,
-        ]))
-        .is_err());
-
-        // 2. ComponentRow invalid ComponentGuid ("not-a-guid")
-        assert!(ComponentRow::from_record(&Record::with_fields(vec![
-            FieldValue::String("Comp".to_string()),
-            FieldValue::String("not-a-guid".to_string()),
-            FieldValue::String("TARGETDIR".to_string()),
-            FieldValue::Short(0),
-            FieldValue::Null,
-            FieldValue::Null,
-        ]))
-        .is_err());
-
-        // 3. ComponentRow invalid DirectoryId ("")
-        assert!(ComponentRow::from_record(&Record::with_fields(vec![
-            FieldValue::String("Comp".to_string()),
-            FieldValue::Null,
             FieldValue::String(String::new()),
-            FieldValue::Short(0),
-            FieldValue::Null,
-            FieldValue::Null,
-        ]))
-        .is_err());
-
-        // 4. FeatureRow invalid FeatureName ("")
-        assert!(FeatureRow::from_record(&Record::with_fields(vec![
             FieldValue::String(String::new()),
-            FieldValue::Null,
-            FieldValue::Null,
-            FieldValue::Null,
+        ]);
+        let parsed_comp = ComponentRow::from_record(&rec_comp);
+        assert_eq!(
+            parsed_comp.as_ref().map(|c| c.component_id.is_none()),
+            Ok(true)
+        );
+        assert_eq!(
+            parsed_comp.as_ref().map(|c| c.condition.is_none()),
+            Ok(true)
+        );
+        assert_eq!(parsed_comp.as_ref().map(|c| c.key_path.is_none()), Ok(true));
+
+        let rec_feat = Record::with_fields(vec![
+            FieldValue::String("FeatEmpty".to_string()),
+            FieldValue::String(String::new()),
+            FieldValue::String(String::new()),
+            FieldValue::String(String::new()),
             FieldValue::Null,
             FieldValue::Short(1),
-            FieldValue::Null,
+            FieldValue::String(String::new()),
             FieldValue::Short(0),
-        ]))
-        .is_err());
+        ]);
+        let parsed_feat = FeatureRow::from_record(&rec_feat);
+        assert_eq!(
+            parsed_feat.as_ref().map(|f| f.feature_parent.is_none()),
+            Ok(true)
+        );
+        assert_eq!(parsed_feat.as_ref().map(|f| f.title.is_none()), Ok(true));
+        assert_eq!(
+            parsed_feat.as_ref().map(|f| f.description.is_none()),
+            Ok(true)
+        );
+        assert_eq!(
+            parsed_feat.as_ref().map(|f| f.directory.is_none()),
+            Ok(true)
+        );
 
-        // 5. FeatureRow invalid FeatureName parent ("A".repeat(40))
-        assert!(FeatureRow::from_record(&Record::with_fields(vec![
-            FieldValue::String("Feat".to_string()),
-            FieldValue::String("A".repeat(40)),
-            FieldValue::Null,
-            FieldValue::Null,
+        let rec_dir = Record::with_fields(vec![
+            FieldValue::String("DirEmpty".to_string()),
+            FieldValue::String(String::new()),
+            FieldValue::String(".".to_string()),
+        ]);
+        assert_eq!(
+            DirectoryRow::from_record(&rec_dir).map(|d| d.directory_parent.is_none()),
+            Ok(true)
+        );
+
+        let rec_file = Record::with_fields(vec![
+            FieldValue::String("file_empty".to_string()),
+            FieldValue::String("CompEmpty".to_string()),
+            FieldValue::String("empty.txt".to_string()),
+            FieldValue::Long(0),
+            FieldValue::String(String::new()),
+            FieldValue::String(String::new()),
             FieldValue::Null,
             FieldValue::Short(1),
-            FieldValue::Null,
-            FieldValue::Short(0),
-        ]))
-        .is_err());
+        ]);
+        let parsed_file = FileRow::from_record(&rec_file);
+        assert_eq!(parsed_file.as_ref().map(|f| f.version.is_none()), Ok(true));
+        assert_eq!(parsed_file.as_ref().map(|f| f.language.is_none()), Ok(true));
 
-        // 6. FeatureComponentsRow invalid FeatureName ("")
-        assert!(FeatureComponentsRow::from_record(&Record::with_fields(vec![
-            FieldValue::String(String::new()),
-            FieldValue::String("Comp".to_string()),
-        ]))
-        .is_err());
+        assert_media_font_and_module_empty_strings();
+    }
 
-        // 7. FeatureComponentsRow invalid ComponentName ("")
-        assert!(FeatureComponentsRow::from_record(&Record::with_fields(vec![
-            FieldValue::String("Feat".to_string()),
-            FieldValue::String(String::new()),
-        ]))
-        .is_err());
+    /// Verifies typed identifier and GUID validation failures across `ComponentRow`, `FeatureRow`, `FileRow`, and `FontRow`.
+    fn assert_core_typed_identifier_parsing_errors() {
+        for (comp, guid, dir) in [
+            ("", None, "TARGETDIR"),
+            ("Comp", Some("not-a-guid"), "TARGETDIR"),
+            ("Comp", None, ""),
+        ] {
+            assert!(ComponentRow::from_record(&Record::with_fields(vec![
+                FieldValue::String(comp.to_string()),
+                guid.map_or(FieldValue::Null, |g| FieldValue::String(g.to_string())),
+                FieldValue::String(dir.to_string()),
+                FieldValue::Short(0),
+                FieldValue::Null,
+                FieldValue::Null,
+            ]))
+            .is_err());
+        }
 
-        // 8. DirectoryRow invalid DirectoryId ("")
+        for (feat, parent) in [
+            (String::new(), None),
+            ("Feat".to_string(), Some("A".repeat(40))),
+        ] {
+            assert!(FeatureRow::from_record(&Record::with_fields(vec![
+                FieldValue::String(feat),
+                parent.map_or(FieldValue::Null, FieldValue::String),
+                FieldValue::Null,
+                FieldValue::Null,
+                FieldValue::Null,
+                FieldValue::Short(1),
+                FieldValue::Null,
+                FieldValue::Short(0),
+            ]))
+            .is_err());
+        }
+
+        for (feat, comp) in [("", "Comp"), ("Feat", "")] {
+            assert!(FeatureComponentsRow::from_record(&Record::with_fields(vec![
+                FieldValue::String(feat.to_string()),
+                FieldValue::String(comp.to_string()),
+            ]))
+            .is_err());
+        }
+
         assert!(DirectoryRow::from_record(&Record::with_fields(vec![
             FieldValue::String(String::new()),
             FieldValue::Null,
@@ -2618,33 +2554,20 @@ mod tests {
         ]))
         .is_err());
 
-        // 9. FileRow invalid FileKey ("")
-        assert!(FileRow::from_record(&Record::with_fields(vec![
-            FieldValue::String(String::new()),
-            FieldValue::String("Comp".to_string()),
-            FieldValue::String("file.txt".to_string()),
-            FieldValue::Long(0),
-            FieldValue::Null,
-            FieldValue::Null,
-            FieldValue::Null,
-            FieldValue::Short(1),
-        ]))
-        .is_err());
+        for (fk, comp) in [("", "Comp"), ("File", "")] {
+            assert!(FileRow::from_record(&Record::with_fields(vec![
+                FieldValue::String(fk.to_string()),
+                FieldValue::String(comp.to_string()),
+                FieldValue::String("file.txt".to_string()),
+                FieldValue::Long(0),
+                FieldValue::Null,
+                FieldValue::Null,
+                FieldValue::Null,
+                FieldValue::Short(1),
+            ]))
+            .is_err());
+        }
 
-        // 12. FileRow invalid ComponentName ("")
-        assert!(FileRow::from_record(&Record::with_fields(vec![
-            FieldValue::String("File".to_string()),
-            FieldValue::String(String::new()),
-            FieldValue::String("file.txt".to_string()),
-            FieldValue::Long(0),
-            FieldValue::Null,
-            FieldValue::Null,
-            FieldValue::Null,
-            FieldValue::Short(1),
-        ]))
-        .is_err());
-
-        // 13. FileHashRow invalid FileKey ("")
         assert!(FileHashRow::from_record(&Record::with_fields(vec![
             FieldValue::String(String::new()),
             FieldValue::Short(0),
@@ -2654,13 +2577,73 @@ mod tests {
             FieldValue::Long(0),
         ]))
         .is_err());
-
-        // 14. FontRow invalid FileKey ("")
         assert!(FontRow::from_record(&Record::with_fields(vec![
             FieldValue::String(String::new()),
             FieldValue::Null,
         ]))
         .is_err());
+    }
+
+    /// Tests invalid inputs, field type mismatches, and schema validation failures across all core tables.
+    #[test]
+    fn test_core_parsing_errors() {
+        for rec in [
+            Record::new(),
+            Record::with_fields(vec![FieldValue::Null; 8]),
+        ] {
+            assert!(ComponentRow::from_record(&rec).is_err());
+            assert!(FeatureRow::from_record(&rec).is_err());
+            assert!(FeatureComponentsRow::from_record(&rec).is_err());
+            assert!(DirectoryRow::from_record(&rec).is_err());
+            assert!(FileRow::from_record(&rec).is_err());
+            assert!(FileHashRow::from_record(&rec).is_err());
+            assert!(MediaRow::from_record(&rec).is_err());
+            assert!(PropertyRow::from_record(&rec).is_err());
+        }
+
+        assert!(PropertyRow::from_record(&Record::with_fields(vec![
+            FieldValue::String(String::new()),
+            FieldValue::String("Value".to_string()),
+        ]))
+        .is_err());
+        assert!(ComponentRow::from_record(&Record::with_fields(vec![
+            FieldValue::String("Comp".to_string()),
+            FieldValue::Null,
+            FieldValue::Null,
+            FieldValue::Short(0),
+            FieldValue::Null,
+            FieldValue::Null,
+        ]))
+        .is_err());
+        assert!(FeatureComponentsRow::from_record(&Record::with_fields(vec![
+            FieldValue::String("Feat".to_string()),
+            FieldValue::Null,
+        ]))
+        .is_err());
+        assert!(FileRow::from_record(&Record::with_fields(vec![
+            FieldValue::String("File".to_string()),
+            FieldValue::Null,
+            FieldValue::String("file.txt".to_string()),
+            FieldValue::Long(0),
+            FieldValue::Null,
+            FieldValue::Null,
+            FieldValue::Null,
+            FieldValue::Short(1),
+        ]))
+        .is_err());
+        assert!(FileRow::from_record(&Record::with_fields(vec![
+            FieldValue::String("File".to_string()),
+            FieldValue::String("Comp".to_string()),
+            FieldValue::Null,
+            FieldValue::Long(0),
+            FieldValue::Null,
+            FieldValue::Null,
+            FieldValue::Null,
+            FieldValue::Short(1),
+        ]))
+        .is_err());
+
+        assert_core_typed_identifier_parsing_errors();
     }
 
     /// Tests minimal construction and roundtrip serialization for all core table rows.
@@ -3084,12 +3067,109 @@ mod tests {
         let rec_bad_pk = Record::with_fields(vec![FieldValue::Short(1)]);
         assert!(ModuleIgnoreModularizationRow::from_record(&rec_bad_pk).is_err());
     }
-    #[allow(clippy::cognitive_complexity)]
+
+    /// Verifies `ModuleDependency` and `ModuleExclusion` schema definitions, roundtrips, and validation errors.
+    fn assert_module_dependency_and_exclusion_roundtrip() {
+        let dep_schema = module_dependency_schema();
+        assert_eq!(dep_schema.name, "ModuleDependency");
+        assert_eq!(dep_schema.columns.len(), 5);
+        for req_ver in [Some("2.0.0".to_string()), None] {
+            let dep_row = ModuleDependencyRow {
+                module_id: "SampleModule.GUID".to_string(),
+                module_language: 1033,
+                required_id: "ReqModule.GUID".to_string(),
+                required_language: 1033,
+                required_version: req_ver,
+            };
+            assert_eq!(
+                ModuleDependencyRow::from_record(&dep_row.to_record()),
+                Ok(dep_row)
+            );
+        }
+        assert!(ModuleDependencyRow::from_record(&Record::new()).is_err());
+        for bad in [
+            vec![
+                FieldValue::Short(1),
+                FieldValue::Short(1033),
+                FieldValue::String("Req".to_string()),
+                FieldValue::Short(1033),
+            ],
+            vec![
+                FieldValue::String("Mod".to_string()),
+                FieldValue::String("BadLang".to_string()),
+                FieldValue::String("Req".to_string()),
+                FieldValue::Short(1033),
+            ],
+            vec![
+                FieldValue::String("Mod".to_string()),
+                FieldValue::Short(1033),
+                FieldValue::Short(1),
+                FieldValue::Short(1033),
+            ],
+            vec![
+                FieldValue::String("Mod".to_string()),
+                FieldValue::Short(1033),
+                FieldValue::String("Req".to_string()),
+                FieldValue::String("BadLang".to_string()),
+            ],
+        ] {
+            assert!(ModuleDependencyRow::from_record(&Record::with_fields(bad)).is_err());
+        }
+
+        let excl_schema = module_exclusion_schema();
+        assert_eq!(excl_schema.name, "ModuleExclusion");
+        assert_eq!(excl_schema.columns.len(), 6);
+        for (vmin, vmax) in [
+            (Some("1.0.0".to_string()), Some("2.0.0".to_string())),
+            (None, None),
+        ] {
+            let excl_row = ModuleExclusionRow {
+                module_id: "SampleModule.GUID".to_string(),
+                module_language: 1033,
+                excluded_id: "ExclModule.GUID".to_string(),
+                excluded_language: 1033,
+                excluded_version_min: vmin,
+                excluded_version_max: vmax,
+            };
+            assert_eq!(
+                ModuleExclusionRow::from_record(&excl_row.to_record()),
+                Ok(excl_row)
+            );
+        }
+        assert!(ModuleExclusionRow::from_record(&Record::new()).is_err());
+        for bad in [
+            vec![
+                FieldValue::Short(1),
+                FieldValue::Short(1033),
+                FieldValue::String("Excl".to_string()),
+                FieldValue::Short(1033),
+            ],
+            vec![
+                FieldValue::String("Mod".to_string()),
+                FieldValue::String("BadLang".to_string()),
+                FieldValue::String("Excl".to_string()),
+                FieldValue::Short(1033),
+            ],
+            vec![
+                FieldValue::String("Mod".to_string()),
+                FieldValue::Short(1033),
+                FieldValue::Short(1),
+                FieldValue::Short(1033),
+            ],
+            vec![
+                FieldValue::String("Mod".to_string()),
+                FieldValue::Short(1033),
+                FieldValue::String("Excl".to_string()),
+                FieldValue::String("BadLang".to_string()),
+            ],
+        ] {
+            assert!(ModuleExclusionRow::from_record(&Record::with_fields(bad)).is_err());
+        }
+    }
+
     /// Tests roundtrip serialization and schema verification for merge module system tables.
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn test_merge_module_system_tables_roundtrip() {
-        // ModuleSignature
         let sig_schema = module_signature_schema();
         assert_eq!(sig_schema.name, "ModuleSignature");
         assert_eq!(sig_schema.columns.len(), 3);
@@ -3098,30 +3178,31 @@ mod tests {
             language: 1033,
             version: "1.2.3".to_string(),
         };
-        let sig_rec = sig_row.to_record();
-        let parsed_sig = ModuleSignatureRow::from_record(&sig_rec);
-        assert_eq!(parsed_sig, Ok(sig_row));
+        assert_eq!(
+            ModuleSignatureRow::from_record(&sig_row.to_record()),
+            Ok(sig_row)
+        );
         assert!(ModuleSignatureRow::from_record(&Record::new()).is_err());
-        assert!(ModuleSignatureRow::from_record(&Record::with_fields(vec![
-            FieldValue::Short(1),
-            FieldValue::Short(1033),
-            FieldValue::String("1.0".to_string())
-        ]))
-        .is_err());
-        assert!(ModuleSignatureRow::from_record(&Record::with_fields(vec![
-            FieldValue::String("Mod".to_string()),
-            FieldValue::String("BadLang".to_string()),
-            FieldValue::String("1.0".to_string())
-        ]))
-        .is_err());
-        assert!(ModuleSignatureRow::from_record(&Record::with_fields(vec![
-            FieldValue::String("Mod".to_string()),
-            FieldValue::Short(1033),
-            FieldValue::Short(1)
-        ]))
-        .is_err());
+        for bad in [
+            vec![
+                FieldValue::Short(1),
+                FieldValue::Short(1033),
+                FieldValue::String("1.0".to_string()),
+            ],
+            vec![
+                FieldValue::String("Mod".to_string()),
+                FieldValue::String("BadLang".to_string()),
+                FieldValue::String("1.0".to_string()),
+            ],
+            vec![
+                FieldValue::String("Mod".to_string()),
+                FieldValue::Short(1033),
+                FieldValue::Short(1),
+            ],
+        ] {
+            assert!(ModuleSignatureRow::from_record(&Record::with_fields(bad)).is_err());
+        }
 
-        // ModuleComponents
         let comp_schema = module_components_schema();
         assert_eq!(comp_schema.name, "ModuleComponents");
         assert_eq!(comp_schema.columns.len(), 3);
@@ -3130,138 +3211,32 @@ mod tests {
             module_id: "SampleModule.GUID".to_string(),
             language: 1033,
         };
-        let comp_rec = comp_row.to_record();
-        let parsed_comp = ModuleComponentsRow::from_record(&comp_rec);
-        assert_eq!(parsed_comp, Ok(comp_row));
+        assert_eq!(
+            ModuleComponentsRow::from_record(&comp_row.to_record()),
+            Ok(comp_row)
+        );
         assert!(ModuleComponentsRow::from_record(&Record::new()).is_err());
-        assert!(ModuleComponentsRow::from_record(&Record::with_fields(vec![
-            FieldValue::Short(1),
-            FieldValue::String("Mod".to_string()),
-            FieldValue::Short(1033)
-        ]))
-        .is_err());
-        assert!(ModuleComponentsRow::from_record(&Record::with_fields(vec![
-            FieldValue::String("Comp".to_string()),
-            FieldValue::Short(1),
-            FieldValue::Short(1033)
-        ]))
-        .is_err());
-        assert!(ModuleComponentsRow::from_record(&Record::with_fields(vec![
-            FieldValue::String("Comp".to_string()),
-            FieldValue::String("Mod".to_string()),
-            FieldValue::String("BadLang".to_string())
-        ]))
-        .is_err());
+        for bad in [
+            vec![
+                FieldValue::Short(1),
+                FieldValue::String("Mod".to_string()),
+                FieldValue::Short(1033),
+            ],
+            vec![
+                FieldValue::String("Comp".to_string()),
+                FieldValue::Short(1),
+                FieldValue::Short(1033),
+            ],
+            vec![
+                FieldValue::String("Comp".to_string()),
+                FieldValue::String("Mod".to_string()),
+                FieldValue::String("BadLang".to_string()),
+            ],
+        ] {
+            assert!(ModuleComponentsRow::from_record(&Record::with_fields(bad)).is_err());
+        }
 
-        // ModuleDependency
-        let dep_schema = module_dependency_schema();
-        assert_eq!(dep_schema.name, "ModuleDependency");
-        assert_eq!(dep_schema.columns.len(), 5);
-        let dep_row = ModuleDependencyRow {
-            module_id: "SampleModule.GUID".to_string(),
-            module_language: 1033,
-            required_id: "ReqModule.GUID".to_string(),
-            required_language: 1033,
-            required_version: Some("2.0.0".to_string()),
-        };
-        let dep_rec = dep_row.to_record();
-        let parsed_dep = ModuleDependencyRow::from_record(&dep_rec);
-        assert_eq!(parsed_dep, Ok(dep_row));
-        let dep_row_none = ModuleDependencyRow {
-            module_id: "SampleModule.GUID".to_string(),
-            module_language: 1033,
-            required_id: "ReqModule.GUID".to_string(),
-            required_language: 1033,
-            required_version: None,
-        };
-        let dep_rec_none = dep_row_none.to_record();
-        let parsed_dep_none = ModuleDependencyRow::from_record(&dep_rec_none);
-        assert_eq!(parsed_dep_none, Ok(dep_row_none));
-        assert!(ModuleDependencyRow::from_record(&Record::new()).is_err());
-        assert!(ModuleDependencyRow::from_record(&Record::with_fields(vec![
-            FieldValue::Short(1),
-            FieldValue::Short(1033),
-            FieldValue::String("Req".to_string()),
-            FieldValue::Short(1033)
-        ]))
-        .is_err());
-        assert!(ModuleDependencyRow::from_record(&Record::with_fields(vec![
-            FieldValue::String("Mod".to_string()),
-            FieldValue::String("BadLang".to_string()),
-            FieldValue::String("Req".to_string()),
-            FieldValue::Short(1033)
-        ]))
-        .is_err());
-        assert!(ModuleDependencyRow::from_record(&Record::with_fields(vec![
-            FieldValue::String("Mod".to_string()),
-            FieldValue::Short(1033),
-            FieldValue::Short(1),
-            FieldValue::Short(1033)
-        ]))
-        .is_err());
-        assert!(ModuleDependencyRow::from_record(&Record::with_fields(vec![
-            FieldValue::String("Mod".to_string()),
-            FieldValue::Short(1033),
-            FieldValue::String("Req".to_string()),
-            FieldValue::String("BadLang".to_string())
-        ]))
-        .is_err());
-
-        // ModuleExclusion
-        let excl_schema = module_exclusion_schema();
-        assert_eq!(excl_schema.name, "ModuleExclusion");
-        assert_eq!(excl_schema.columns.len(), 6);
-        let excl_row = ModuleExclusionRow {
-            module_id: "SampleModule.GUID".to_string(),
-            module_language: 1033,
-            excluded_id: "ExclModule.GUID".to_string(),
-            excluded_language: 1033,
-            excluded_version_min: Some("1.0.0".to_string()),
-            excluded_version_max: Some("2.0.0".to_string()),
-        };
-        let excl_rec = excl_row.to_record();
-        let parsed_excl = ModuleExclusionRow::from_record(&excl_rec);
-        assert_eq!(parsed_excl, Ok(excl_row));
-        let excl_row_none = ModuleExclusionRow {
-            module_id: "SampleModule.GUID".to_string(),
-            module_language: 1033,
-            excluded_id: "ExclModule.GUID".to_string(),
-            excluded_language: 1033,
-            excluded_version_min: None,
-            excluded_version_max: None,
-        };
-        let excl_rec_none = excl_row_none.to_record();
-        let parsed_excl_none = ModuleExclusionRow::from_record(&excl_rec_none);
-        assert_eq!(parsed_excl_none, Ok(excl_row_none));
-        assert!(ModuleExclusionRow::from_record(&Record::new()).is_err());
-        assert!(ModuleExclusionRow::from_record(&Record::with_fields(vec![
-            FieldValue::Short(1),
-            FieldValue::Short(1033),
-            FieldValue::String("Excl".to_string()),
-            FieldValue::Short(1033)
-        ]))
-        .is_err());
-        assert!(ModuleExclusionRow::from_record(&Record::with_fields(vec![
-            FieldValue::String("Mod".to_string()),
-            FieldValue::String("BadLang".to_string()),
-            FieldValue::String("Excl".to_string()),
-            FieldValue::Short(1033)
-        ]))
-        .is_err());
-        assert!(ModuleExclusionRow::from_record(&Record::with_fields(vec![
-            FieldValue::String("Mod".to_string()),
-            FieldValue::Short(1033),
-            FieldValue::Short(1),
-            FieldValue::Short(1033)
-        ]))
-        .is_err());
-        assert!(ModuleExclusionRow::from_record(&Record::with_fields(vec![
-            FieldValue::String("Mod".to_string()),
-            FieldValue::Short(1033),
-            FieldValue::String("Excl".to_string()),
-            FieldValue::String("BadLang".to_string())
-        ]))
-        .is_err());
+        assert_module_dependency_and_exclusion_roundtrip();
     }
 
     #[test]
@@ -3289,22 +3264,132 @@ mod tests {
             FieldValue::Null,
         ]);
 
-        let _ = ComponentRow::from_record(&rec);
-        let _ = FeatureComponentsRow::from_record(&rec);
-        let _ = DirectoryRow::from_record(&rec);
-        let _ = FileRow::from_record(&rec);
-        let _ = FileHashRow::from_record(&rec);
-        let _ = MediaRow::from_record(&rec);
-        let _ = BinaryRow::from_record(&rec);
-        let _ = FontRow::from_record(&rec);
-        let _ = PatchPackageRow::from_record(&rec);
-        let _ = ModuleConfigurationRow::from_record(&rec);
-        let _ = FeatureRow::from_record(&rec);
-        let _ = ModuleSubstitutionRow::from_record(&rec);
-        let _ = ModuleIgnoreModularizationRow::from_record(&rec);
-        let _ = ModuleSignatureRow::from_record(&rec);
-        let _ = ModuleComponentsRow::from_record(&rec);
-        let _ = ModuleDependencyRow::from_record(&rec);
-        let _ = ModuleExclusionRow::from_record(&rec);
+        assert!(matches!(
+            ComponentRow::from_record(&rec),
+            Err(MsiError::Validation { .. })
+        ));
+        assert!(matches!(
+            FeatureComponentsRow::from_record(&rec),
+            Err(MsiError::Validation { .. })
+        ));
+        assert!(matches!(
+            DirectoryRow::from_record(&rec),
+            Err(MsiError::Validation { .. })
+        ));
+        assert!(matches!(
+            FileRow::from_record(&rec),
+            Err(MsiError::Validation { .. })
+        ));
+        assert!(matches!(
+            FileHashRow::from_record(&rec),
+            Err(MsiError::Validation { .. })
+        ));
+        assert!(matches!(
+            MediaRow::from_record(&rec),
+            Err(MsiError::Validation { .. })
+        ));
+        assert!(matches!(
+            BinaryRow::from_record(&rec),
+            Err(MsiError::Validation { .. })
+        ));
+        assert!(matches!(
+            FontRow::from_record(&rec),
+            Err(MsiError::Validation { .. })
+        ));
+        assert!(matches!(
+            PatchPackageRow::from_record(&rec),
+            Err(MsiError::Validation { .. })
+        ));
+        assert!(matches!(
+            ModuleConfigurationRow::from_record(&rec),
+            Err(MsiError::Validation { .. })
+        ));
+        assert!(matches!(
+            FeatureRow::from_record(&rec),
+            Err(MsiError::Validation { .. })
+        ));
+        assert!(matches!(
+            ModuleSubstitutionRow::from_record(&rec),
+            Err(MsiError::Validation { .. })
+        ));
+        assert!(matches!(
+            ModuleIgnoreModularizationRow::from_record(&rec),
+            Err(MsiError::Validation { .. })
+        ));
+        assert!(matches!(
+            ModuleSignatureRow::from_record(&rec),
+            Err(MsiError::Validation { .. })
+        ));
+        assert!(matches!(
+            ModuleComponentsRow::from_record(&rec),
+            Err(MsiError::Validation { .. })
+        ));
+        assert!(matches!(
+            ModuleDependencyRow::from_record(&rec),
+            Err(MsiError::Validation { .. })
+        ));
+        assert!(matches!(
+            ModuleExclusionRow::from_record(&rec),
+            Err(MsiError::Validation { .. })
+        ));
+    }
+
+    #[test]
+    fn test_virtual_streams_and_storages_schemas() {
+        let streams = streams_schema();
+        assert_eq!(streams.name, "_Streams");
+        assert_eq!(streams.columns.len(), 2);
+        assert_eq!(
+            streams.columns.first().map(|v| v.name.as_str()),
+            Some("Name")
+        );
+        assert!(streams.columns.first().is_some_and(|v| v.primary_key));
+        assert_eq!(
+            streams.columns.get(1).map(|v| v.name.as_str()),
+            Some("Data")
+        );
+        assert_eq!(
+            streams.columns.get(1).map(|v| &v.data_type),
+            Some(&(DataType::Stream))
+        );
+
+        let storages = storages_schema();
+        assert_eq!(storages.name, "_Storages");
+        assert_eq!(storages.columns.len(), 2);
+        assert_eq!(
+            storages.columns.first().map(|v| v.name.as_str()),
+            Some("Name")
+        );
+        assert!(storages.columns.first().is_some_and(|v| v.primary_key));
+        assert_eq!(
+            storages.columns.get(1).map(|v| v.name.as_str()),
+            Some("Data")
+        );
+        assert_eq!(
+            storages.columns.get(1).map(|v| &v.data_type),
+            Some(&(DataType::Stream))
+        );
+
+        let comp = ComponentRow {
+            component: ComponentName::from_static("CompTyped"),
+            component_id: None,
+            directory: DirectoryId::from_static("TARGETDIR"),
+            attributes: 0x0100,
+            condition: None,
+            key_path: None,
+        };
+        assert_eq!(comp.typed_attributes().bits(), 0x0100);
+
+        let feat = FeatureRow {
+            feature: FeatureName::from_static("FeatTyped"),
+            feature_parent: None,
+            title: None,
+            description: None,
+            display: None,
+            level: 1,
+            directory: None,
+            attributes: 0x0008,
+        };
+        assert_eq!(feat.typed_attributes().bits(), 0x0008);
     }
 }

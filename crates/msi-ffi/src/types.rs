@@ -1,7 +1,12 @@
 //! Opaque handles and memory lifecycle destructors for the C-ABI.
 //!
-//! Provides thread-safe, memory-safe encapsulation of Rust data structures across the FFI.
+//! Provides thread-safe, memory-safe encapsulation of Rust data structures across the FFI,
+//! sharing relational and execution handle payloads directly with [`msi::execution::handles`].
 
+pub use msi::execution::handles::{
+    MsiDatabaseHandle, MsiRecordHandle, MsiSummaryInfoHandle, MsiTransactionHandle,
+    MsiUiPreviewHandle, MsiViewHandle,
+};
 use std::ffi::c_char;
 
 /// Opaque wrapper for a Windows Installer package builder.
@@ -16,42 +21,6 @@ pub struct MsiPackageBuilderHandle {
 pub struct MsiPackageHandle {
     /// Inner package instance.
     pub inner: msi::package::Package,
-}
-
-/// Opaque wrapper for a relational database.
-#[derive(Debug)]
-pub struct MsiDatabaseHandle {
-    /// Inner linked database instance.
-    pub inner: msi::wix::linker::LinkedDatabase,
-    /// Persistence state (e.g. `MSIDBSTATE_READ`, `MSIDBSTATE_WRITE`).
-    pub state: i32,
-}
-
-/// Opaque wrapper for a relational database record.
-#[derive(Debug)]
-pub struct MsiRecordHandle {
-    /// Inner record instance.
-    pub inner: msi::database::tables::record::Record,
-}
-
-/// Opaque wrapper for Summary Information stream properties.
-#[derive(Debug)]
-pub struct MsiSummaryInfoHandle {
-    /// Inner summary information instance.
-    pub inner: msi::database::summary_info::SummaryInfo,
-    /// Optional parent database handle (`MSIHANDLE`).
-    pub db_handle: u32,
-    /// Optional standalone `.msi` file path on disk.
-    pub path: Option<String>,
-    /// Remaining allowed property updates (`uiUpdateCount`).
-    pub update_count: u32,
-}
-
-/// Opaque wrapper for a multi-package transaction manager.
-#[derive(Debug)]
-pub struct MsiTransactionHandle {
-    /// Inner multi-package transaction manager.
-    pub inner: msi::execution::transaction::MultiPackageTransactionManager,
 }
 
 /// Contiguous buffer descriptor representing allocated native memory.
@@ -77,6 +46,7 @@ pub struct MsiBufferHandle {
 /// `handle` must be a valid pointer obtained from `msi_package_builder_create`, or NULL.
 #[cfg_attr(not(test), no_mangle)]
 pub unsafe extern "C" fn msi_package_builder_destroy(handle: *mut MsiPackageBuilderHandle) {
+    // SAFETY: Caller guarantees `handle` is NULL or came from `Box::into_raw`.
     unsafe {
         if !handle.is_null() {
             drop(Box::from_raw(handle));
@@ -97,6 +67,7 @@ pub unsafe extern "C" fn msi_package_builder_destroy(handle: *mut MsiPackageBuil
 /// `handle` must be a valid pointer obtained from `msi_package_builder_build` or `msi_package_open`, or NULL.
 #[cfg_attr(not(test), no_mangle)]
 pub unsafe extern "C" fn msi_package_destroy(handle: *mut MsiPackageHandle) {
+    // SAFETY: Caller guarantees `handle` is NULL or came from `Box::into_raw`.
     unsafe {
         if !handle.is_null() {
             drop(Box::from_raw(handle));
@@ -117,6 +88,7 @@ pub unsafe extern "C" fn msi_package_destroy(handle: *mut MsiPackageHandle) {
 /// `handle` must be a valid pointer obtained from the library, or NULL.
 #[cfg_attr(not(test), no_mangle)]
 pub unsafe extern "C" fn msi_database_destroy(handle: *mut MsiDatabaseHandle) {
+    // SAFETY: Caller guarantees `handle` is NULL or came from `Box::into_raw`.
     unsafe {
         if !handle.is_null() {
             drop(Box::from_raw(handle));
@@ -137,6 +109,7 @@ pub unsafe extern "C" fn msi_database_destroy(handle: *mut MsiDatabaseHandle) {
 /// `handle` must be a valid pointer obtained from the library, or NULL.
 #[cfg_attr(not(test), no_mangle)]
 pub unsafe extern "C" fn msi_record_destroy(handle: *mut MsiRecordHandle) {
+    // SAFETY: Caller guarantees `handle` is NULL or came from `Box::into_raw`.
     unsafe {
         if !handle.is_null() {
             drop(Box::from_raw(handle));
@@ -157,6 +130,7 @@ pub unsafe extern "C" fn msi_record_destroy(handle: *mut MsiRecordHandle) {
 /// `handle` must be a valid pointer obtained from the library, or NULL.
 #[cfg_attr(not(test), no_mangle)]
 pub unsafe extern "C" fn msi_summary_info_destroy(handle: *mut MsiSummaryInfoHandle) {
+    // SAFETY: Caller guarantees `handle` is NULL or came from `Box::into_raw`.
     unsafe {
         if !handle.is_null() {
             drop(Box::from_raw(handle));
@@ -177,6 +151,7 @@ pub unsafe extern "C" fn msi_summary_info_destroy(handle: *mut MsiSummaryInfoHan
 /// `handle` must be a valid pointer obtained from `msi_begin_transaction`, or NULL.
 #[cfg_attr(not(test), no_mangle)]
 pub unsafe extern "C" fn msi_transaction_destroy(handle: *mut MsiTransactionHandle) {
+    // SAFETY: Caller guarantees `handle` is NULL or came from `Box::into_raw`.
     unsafe {
         if !handle.is_null() {
             drop(Box::from_raw(handle));
@@ -197,6 +172,7 @@ pub unsafe extern "C" fn msi_transaction_destroy(handle: *mut MsiTransactionHand
 /// `ptr` must be a pointer allocated by `CString::into_raw` or NULL.
 #[cfg_attr(not(test), no_mangle)]
 pub unsafe extern "C" fn msi_string_free(ptr: *mut c_char) {
+    // SAFETY: Caller guarantees `ptr` is NULL or came from `CString::into_raw`.
     unsafe {
         if !ptr.is_null() {
             drop(std::ffi::CString::from_raw(ptr));
@@ -215,9 +191,10 @@ pub unsafe extern "C" fn msi_string_free(ptr: *mut c_char) {
 ///
 /// # Safety
 ///
-/// `ptr` must be a buffer allocated via `Vec::into_raw_parts` or `Box::into_raw` of a slice of length `len`.
+/// `ptr` must be a buffer allocated via `Box::into_raw` of a slice of length `len`.
 #[cfg_attr(not(test), no_mangle)]
 pub unsafe extern "C" fn msi_buffer_free(ptr: *mut u8, len: usize) {
+    // SAFETY: Caller guarantees `ptr` is NULL or valid boxed slice of length `len`.
     unsafe {
         if !ptr.is_null() && len > 0 {
             let slice_ptr = std::ptr::slice_from_raw_parts_mut(ptr, len);
@@ -226,53 +203,37 @@ pub unsafe extern "C" fn msi_buffer_free(ptr: *mut u8, len: usize) {
     }
 }
 
-/// Opaque wrapper for a relational database view.
-#[derive(Debug)]
-pub struct MsiViewHandle {
-    /// The database handle this view belongs to.
-    pub database_handle: crate::handles::MsiHandle,
-    /// The original SQL query.
-    pub query: String,
-    /// Records fetched by `MsiViewExecute` but not yet retrieved by `MsiViewFetch`.
-    pub fetched_records: std::collections::VecDeque<msi::database::tables::record::Record>,
-    /// The name of the column that caused the last validation error.
-    pub last_error_column: Option<String>,
-}
-
-/// Opaque wrapper for a headless UI preview session.
-#[derive(Debug)]
-pub struct MsiUiPreviewHandle {
-    /// Inner UI engine instance.
-    pub inner: std::sync::Mutex<msi::ui::engine::UiEngine>,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::handles::RawMsiHandle;
     use std::ffi::CString;
     use std::ptr;
 
+    /// Verifies that every C-ABI destructor safely tolerates null pointers.
     #[test]
     fn test_destructors_null_tolerance() {
-        // SAFETY: Passing null pointers to destructors is explicitly supported and tested as safe no-ops.
+        // SAFETY: Passing null pointers to destructors is explicitly supported as safe no-ops.
         unsafe {
             msi_package_builder_destroy(ptr::null_mut());
             msi_package_destroy(ptr::null_mut());
             msi_database_destroy(ptr::null_mut());
             msi_record_destroy(ptr::null_mut());
             msi_summary_info_destroy(ptr::null_mut());
+            msi_transaction_destroy(ptr::null_mut());
             msi_string_free(ptr::null_mut());
             msi_buffer_free(ptr::null_mut(), 0);
             msi_buffer_free(ptr::null_mut(), 100);
         }
     }
 
+    /// Verifies heap allocation destruction across all FFI handle wrappers.
     #[test]
-    fn test_destructors_allocated_resources() {
+    fn test_destructors_allocated_resources() -> msi::Result<()> {
         let builder = Box::into_raw(Box::new(MsiPackageBuilderHandle {
             inner: msi::package::PackageBuilder::default(),
         }));
-        // SAFETY: builder is a valid heap allocation from Box::into_raw.
+        // SAFETY: `builder` is a valid heap allocation from `Box::into_raw`.
         unsafe {
             msi_package_builder_destroy(builder);
         }
@@ -291,7 +252,7 @@ mod tests {
                 std::collections::HashMap::new(),
             ),
         }));
-        // SAFETY: pkg is a valid heap allocation from Box::into_raw.
+        // SAFETY: `pkg` is a valid heap allocation from `Box::into_raw`.
         unsafe {
             msi_package_destroy(pkg);
         }
@@ -300,7 +261,7 @@ mod tests {
             inner: msi::wix::linker::LinkedDatabase::default(),
             state: 0,
         }));
-        // SAFETY: db is a valid heap allocation from Box::into_raw.
+        // SAFETY: `db` is a valid heap allocation from `Box::into_raw`.
         unsafe {
             msi_database_destroy(db);
         }
@@ -308,24 +269,34 @@ mod tests {
         let rec = Box::into_raw(Box::new(MsiRecordHandle {
             inner: msi::database::tables::record::Record::new(),
         }));
-        // SAFETY: rec is a valid heap allocation from Box::into_raw.
+        // SAFETY: `rec` is a valid heap allocation from `Box::into_raw`.
         unsafe {
             msi_record_destroy(rec);
         }
 
         let si = Box::into_raw(Box::new(MsiSummaryInfoHandle {
             inner: msi::database::summary_info::SummaryInfo::default(),
-            db_handle: 0,
+            db_handle: RawMsiHandle::NULL,
             path: None,
             update_count: 0,
         }));
-        // SAFETY: si is a valid heap allocation from Box::into_raw.
+        // SAFETY: `si` is a valid heap allocation from `Box::into_raw`.
         unsafe {
             msi_summary_info_destroy(si);
         }
 
+        let txn = Box::into_raw(Box::new(MsiTransactionHandle {
+            inner: msi::execution::transaction::MultiPackageTransactionManager::begin_transaction(
+                "Txn",
+            )?,
+        }));
+        // SAFETY: `txn` is a valid heap allocation from `Box::into_raw`.
+        unsafe {
+            msi_transaction_destroy(txn);
+        }
+
         let c_str = CString::new("test string").unwrap_or_default().into_raw();
-        // SAFETY: c_str is a valid pointer from CString::into_raw.
+        // SAFETY: `c_str` is a valid pointer from `CString::into_raw`.
         unsafe {
             msi_string_free(c_str);
         }
@@ -333,24 +304,26 @@ mod tests {
         let data = vec![1u8, 2, 3, 4, 5];
         let len = data.len();
         let buf_ptr = Box::into_raw(data.into_boxed_slice()).cast::<u8>();
-        // SAFETY: buf_ptr is a valid slice pointer allocated with Box::into_raw of length len.
+        // SAFETY: `buf_ptr` is a valid slice pointer allocated with `Box::into_raw` of length `len`.
         unsafe {
             msi_buffer_free(buf_ptr, len);
         }
 
         let mut dummy = 42u8;
-        // SAFETY: Non-null pointer with len 0 should be a safe no-op and not free anything.
+        // SAFETY: Non-null pointer with `len == 0` is a safe no-op.
         unsafe {
             msi_buffer_free(&raw mut dummy, 0);
         }
+        Ok(())
     }
 
+    /// Verifies `Debug`, `Clone`, and `PartialEq` trait implementations on handle wrappers.
     #[test]
     fn test_types_debug_and_traits() {
         let builder = MsiPackageBuilderHandle {
             inner: msi::package::PackageBuilder::default(),
         };
-        assert_ne!(format!("{builder:?}"), "");
+        assert!(format!("{builder:?}").contains("MsiPackageBuilderHandle"));
 
         let meta = msi::package::PackageMetadata::new(
             "Test",
@@ -366,33 +339,33 @@ mod tests {
                 std::collections::HashMap::new(),
             ),
         };
-        assert_ne!(format!("{pkg:?}"), "");
+        assert!(format!("{pkg:?}").contains("MsiPackageHandle"));
 
         let db = MsiDatabaseHandle {
             inner: msi::wix::linker::LinkedDatabase::default(),
             state: 0,
         };
-        assert_ne!(format!("{db:?}"), "");
+        assert!(format!("{db:?}").contains("MsiDatabaseHandle"));
 
         let rec = MsiRecordHandle {
             inner: msi::database::tables::record::Record::new(),
         };
-        assert_ne!(format!("{rec:?}"), "");
+        assert!(format!("{rec:?}").contains("MsiRecordHandle"));
 
         let si = MsiSummaryInfoHandle {
             inner: msi::database::summary_info::SummaryInfo::default(),
-            db_handle: 0,
+            db_handle: RawMsiHandle::NULL,
             path: None,
             update_count: 0,
         };
-        assert_ne!(format!("{si:?}"), "");
+        assert!(format!("{si:?}").contains("MsiSummaryInfoHandle"));
 
         let mut val = 10u8;
         let buf = MsiBufferHandle {
             data: &raw mut val,
             len: 1,
         };
-        assert_ne!(format!("{buf:?}"), "");
+        assert!(format!("{buf:?}").contains("MsiBufferHandle"));
         let buf_clone = buf;
         assert_eq!(buf, buf_clone);
 

@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Cross-platform installer for msi-rs pre-commit hooks using PyPI pre-commit."""
 
+from __future__ import annotations
+
 import os
 import shutil
 import subprocess
@@ -9,7 +11,11 @@ from pathlib import Path
 
 
 def get_augmented_env() -> dict[str, str]:
-    """Returns os.environ augmented with standard python and cargo paths."""
+    """Returns os.environ augmented with standard python and cargo paths.
+
+    Returns:
+        dict[str, str]: Environment dictionary with expanded PATH entries.
+    """
     env = dict(os.environ)
     paths = env.get("PATH", "").split(os.pathsep)
 
@@ -30,7 +36,14 @@ def get_augmented_env() -> dict[str, str]:
 
 
 def find_pre_commit_cmd(env: dict[str, str]) -> list[str]:
-    """Locates the PyPI pre-commit executable or module runner."""
+    """Locates the PyPI pre-commit executable or module runner.
+
+    Args:
+        env: Process environment mapping containing PATH to search.
+
+    Returns:
+        list[str]: Command prefix list to invoke pre-commit, or empty list if unavailable.
+    """
     # 1. Check PATH for pre-commit binary
     pre_commit_path = shutil.which("pre-commit", path=env.get("PATH"))
     if pre_commit_path:
@@ -46,7 +59,7 @@ def find_pre_commit_cmd(env: dict[str, str]) -> list[str]:
         )
         if res.returncode == 0:
             return [sys.executable, "-m", "pre_commit"]
-    except Exception:
+    except (subprocess.SubprocessError, OSError):
         pass
 
     # 3. Check python3 / python binaries
@@ -62,7 +75,7 @@ def find_pre_commit_cmd(env: dict[str, str]) -> list[str]:
                 )
                 if res.returncode == 0:
                     return [py_path, "-m", "pre_commit"]
-            except Exception:
+            except (subprocess.SubprocessError, OSError):
                 pass
 
     return []

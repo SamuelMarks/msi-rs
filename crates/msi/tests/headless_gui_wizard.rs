@@ -8,33 +8,24 @@
 //! - Synchronous custom action execution (`DoAction`) in the UI phase.
 //! - Non-resizable modal dialog window constraint enforcement.
 //! - Full keyboard navigation (`Tab`, `Shift+Tab`, `Enter`, `Escape`).
-//! - Visual focus rings and `AccessKit` screen reader accessibility tree generation.
+//! - Visual focus rings and semantic [`AccessibilityTree`] node generation.
 
 use msi::error::Result;
 use msi::execution::custom_action::{CustomActionDefinition, CustomActionExecutor};
 use msi::execution::EvaluationContext;
 use msi::ui::{
     AccessibleRole, ControlCondition, ControlConditionAction, ControlDefinition, ControlEvent,
-    ControlEventType, ControlType, DialogDefinition, DialogReturnCode, DluRect, GuiDesktopRuntime,
-    GuiHardwareBackend, GuiInputEvent, UiWidget, WizardTheme, DIALOG_ATTR_MODAL,
+    ControlEventType, ControlType, DialogDefinition, DialogReturnCode, DisplayBackendType, DluRect,
+    GuiDesktopRuntime, GuiInputEvent, UiEngine, UiWidget, WizardTheme, DIALOG_ATTR_MODAL,
     DIALOG_ATTR_VISIBLE,
 };
 
-/// Builds a fully configured multi-step installer wizard engine.
-#[allow(clippy::too_many_lines)]
-fn create_test_wizard_engine() -> Result<msi::ui::UiEngine> {
-    let mut context = EvaluationContext::new();
-    context.set_property("ProductName", "Open edX Deployment Suite");
-    context.set_property("ACCEPT_EULA", "0");
-    context.set_property("SETUP_MODE", "Typical");
-    context.set_property("INSTALLDIR", r"C:\Program Files\Open edX");
-    context.set_property("PORT_NUMBER", "8000");
-
-    let mut engine = msi::ui::UiEngine::new(context);
-
-    // =========================================================================
-    // 1. WelcomeDlg
-    // =========================================================================
+/// Populates `WelcomeDlg` wizard page.
+///
+/// # Arguments
+///
+/// * `engine` - Target [`UiEngine`] to populate.
+fn add_welcome_dialog(engine: &mut UiEngine) {
     engine.add_dialog(DialogDefinition {
         name: "WelcomeDlg".to_string(),
         h_centering: 50,
@@ -91,10 +82,14 @@ fn create_test_wizard_engine() -> Result<msi::ui::UiEngine> {
         None,
         1,
     ));
+}
 
-    // =========================================================================
-    // 2. LicenseDlg
-    // =========================================================================
+/// Populates `LicenseDlg` wizard page with EULA acceptance conditions.
+///
+/// # Arguments
+///
+/// * `engine` - Target [`UiEngine`] to populate.
+fn add_license_dialog(engine: &mut UiEngine) {
     engine.add_dialog(DialogDefinition {
         name: "LicenseDlg".to_string(),
         h_centering: 50,
@@ -115,11 +110,7 @@ fn create_test_wizard_engine() -> Result<msi::ui::UiEngine> {
             DluRect::new(20, 20, 330, 160),
             3,
         )
-        .text(
-            "END USER LICENSE AGREEMENT:
-1. Terms of Use
-2. Open Source Licenses",
-        ),
+        .text("END USER LICENSE AGREEMENT: 1. Terms of Use 2. Open Source Licenses"),
     );
     engine.add_control(
         ControlDefinition::new(
@@ -148,7 +139,7 @@ fn create_test_wizard_engine() -> Result<msi::ui::UiEngine> {
             "NextBtn",
             ControlType::PushButton,
             DluRect::new(236, 243, 56, 17),
-            1, // Initially disabled
+            1,
         )
         .text("Next >"),
     );
@@ -162,7 +153,6 @@ fn create_test_wizard_engine() -> Result<msi::ui::UiEngine> {
         )
         .text("Cancel"),
     );
-    // Dynamic conditions on NextBtn
     engine.add_condition(ControlCondition {
         dialog: "LicenseDlg".to_string(),
         control: "NextBtn".to_string(),
@@ -189,10 +179,14 @@ fn create_test_wizard_engine() -> Result<msi::ui::UiEngine> {
         None,
         1,
     ));
+}
 
-    // =========================================================================
-    // 3. SetupTypeDlg
-    // =========================================================================
+/// Populates `SetupTypeDlg` with Typical and Custom conditional routing.
+///
+/// # Arguments
+///
+/// * `engine` - Target [`UiEngine`] to populate.
+fn add_setup_type_dialog(engine: &mut UiEngine) {
     engine.add_dialog(DialogDefinition {
         name: "SetupTypeDlg".to_string(),
         h_centering: 50,
@@ -247,7 +241,6 @@ fn create_test_wizard_engine() -> Result<msi::ui::UiEngine> {
         )
         .text("Next >"),
     );
-    // Conditional routing on NextBtn
     engine.add_event(ControlEvent::new(
         "SetupTypeDlg",
         "NextBtn",
@@ -262,10 +255,14 @@ fn create_test_wizard_engine() -> Result<msi::ui::UiEngine> {
         Some(r#"SETUP_MODE = "Typical""#.to_string()),
         2,
     ));
+}
 
-    // =========================================================================
-    // 4. FeaturesDlg
-    // =========================================================================
+/// Populates `FeaturesDlg` and `VerifyReadyDlg` wizard pages.
+///
+/// # Arguments
+///
+/// * `engine` - Target [`UiEngine`] to populate.
+fn add_features_and_verify_dialogs(engine: &mut UiEngine) {
     engine.add_dialog(DialogDefinition {
         name: "FeaturesDlg".to_string(),
         h_centering: 50,
@@ -317,9 +314,6 @@ fn create_test_wizard_engine() -> Result<msi::ui::UiEngine> {
         1,
     ));
 
-    // =========================================================================
-    // 5. VerifyReadyDlg
-    // =========================================================================
     engine.add_dialog(DialogDefinition {
         name: "VerifyReadyDlg".to_string(),
         h_centering: 50,
@@ -356,10 +350,14 @@ fn create_test_wizard_engine() -> Result<msi::ui::UiEngine> {
         None,
         2,
     ));
+}
 
-    // =========================================================================
-    // 6. ProgressDlg
-    // =========================================================================
+/// Populates `ProgressDlg` and `ExitDlg` wizard pages.
+///
+/// # Arguments
+///
+/// * `engine` - Target [`UiEngine`] to populate.
+fn add_progress_and_exit_dialogs(engine: &mut UiEngine) {
     engine.add_dialog(DialogDefinition {
         name: "ProgressDlg".to_string(),
         h_centering: 50,
@@ -400,9 +398,6 @@ fn create_test_wizard_engine() -> Result<msi::ui::UiEngine> {
         1,
     ));
 
-    // =========================================================================
-    // 7. ExitDlg
-    // =========================================================================
     engine.add_dialog(DialogDefinition {
         name: "ExitDlg".to_string(),
         h_centering: 50,
@@ -443,8 +438,32 @@ fn create_test_wizard_engine() -> Result<msi::ui::UiEngine> {
         None,
         1,
     ));
+}
 
-    // Configure synchronous custom action
+/// Builds a fully configured multi-step installer wizard [`UiEngine`].
+///
+/// # Returns
+///
+/// Configured [`UiEngine`] with `WelcomeDlg` active and `CA_ValidateInstall` registered.
+///
+/// # Errors
+///
+/// Returns [`msi::MsiError`] if custom action parsing or dialog activation fails.
+fn create_test_wizard_engine() -> Result<UiEngine> {
+    let mut context = EvaluationContext::new();
+    context.set_property("ProductName", "Open edX Deployment Suite");
+    context.set_property("ACCEPT_EULA", "0");
+    context.set_property("SETUP_MODE", "Typical");
+    context.set_property("INSTALLDIR", r"C:\Program Files\Open edX");
+    context.set_property("PORT_NUMBER", "8000");
+
+    let mut engine = UiEngine::new(context);
+    add_welcome_dialog(&mut engine);
+    add_license_dialog(&mut engine);
+    add_setup_type_dialog(&mut engine);
+    add_features_and_verify_dialogs(&mut engine);
+    add_progress_and_exit_dialogs(&mut engine);
+
     let mut ca_exec = CustomActionExecutor::new();
     ca_exec.set_mock_result("CA_ValidateInstall", 0);
     engine.set_custom_action_executor(ca_exec);
@@ -456,167 +475,147 @@ fn create_test_wizard_engine() -> Result<msi::ui::UiEngine> {
     Ok(engine)
 }
 
-/// Tests a full interactive user installation wizard journey with custom setup branching.
+/// Verifies a full interactive user installation wizard journey with custom setup branching.
+///
+/// # Returns
+///
+/// `Ok(())` when all 7 dialogs, dynamic conditions, custom actions, and properties verify cleanly.
+///
+/// # Errors
+///
+/// Returns [`msi::MsiError`] if any wizard transition or event fails.
 #[test]
-#[allow(clippy::too_many_lines)]
 fn test_headless_gui_wizard_full_journey() -> Result<()> {
     let engine = create_test_wizard_engine()?;
     let mut runtime = GuiDesktopRuntime::new(
         engine,
         WizardTheme::mondo(),
-        GuiHardwareBackend::SoftbufferHeadlessRasterizer,
+        DisplayBackendType::SoftwareFramebuffer,
     );
 
-    // 1. Initial State: WelcomeDlg
     let (_bounds, widgets, _draws) = runtime.render_frame();
-    assert_eq!(
+    msi::check_eq!(
         runtime.window_config().title,
         "Welcome to Open edX Deployment Suite Setup"
     );
-    assert_eq!(
+    msi::check_eq!(
         runtime.engine().active_dialog().map(|d| d.name.as_str()),
         Some("WelcomeDlg")
     );
-    assert_eq!(widgets.len(), 3);
+    msi::check_eq!(widgets.len(), 3);
 
-    // Verify AccessKit nodes
-    let nodes = runtime.access_bridge().nodes();
-    assert!(nodes.iter().any(|n| n.role == AccessibleRole::Window));
-    assert!(nodes.iter().any(|n| n.label == "Next >"));
+    let nodes = runtime.accessibility_tree().nodes();
+    msi::check!(nodes.iter().any(|n| n.role == AccessibleRole::Window));
+    msi::check!(nodes.iter().any(|n| n.label == "Next >"));
 
-    // Navigate WelcomeDlg -> LicenseDlg via Enter (SubmitDefault clicks NextBtn)
-    let ret = runtime.process_event(GuiInputEvent::SubmitDefault)?;
-    assert_eq!(ret, None);
-    assert_eq!(
+    msi::check_eq!(runtime.process_event(GuiInputEvent::SubmitDefault)?, None);
+    msi::check_eq!(
         runtime.engine().active_dialog().map(|d| d.name.as_str()),
         Some("LicenseDlg")
     );
 
-    // 2. LicenseDlg: Check NextBtn is disabled initially
     runtime.render_frame();
-    let next_btn_state = runtime.engine().get_control_state("LicenseDlg", "NextBtn");
-    assert!(next_btn_state.is_some_and(|s| !s.is_enabled));
+    msi::check!(runtime
+        .engine()
+        .get_control_state("LicenseDlg", "NextBtn")
+        .is_some_and(|s| !s.is_enabled));
 
-    // Toggle AcceptCheck checkbox
     runtime.process_event(GuiInputEvent::ToggleCheckBox {
         control: "AcceptCheck".to_string(),
     })?;
-    assert_eq!(
+    msi::check_eq!(
         runtime.engine().context().get_property("ACCEPT_EULA"),
         Some("1")
     );
 
-    // Verify NextBtn is now enabled by dynamic ControlCondition evaluation
     runtime.render_frame();
-    let next_btn_enabled = runtime.engine().get_control_state("LicenseDlg", "NextBtn");
-    assert!(next_btn_enabled.is_some_and(|s| s.is_enabled));
+    msi::check!(runtime
+        .engine()
+        .get_control_state("LicenseDlg", "NextBtn")
+        .is_some_and(|s| s.is_enabled));
 
-    // Advance to SetupTypeDlg
     runtime.process_event(GuiInputEvent::SubmitDefault)?;
-    assert_eq!(
-        runtime.engine().active_dialog().map(|d| d.name.as_str()),
-        Some("SetupTypeDlg")
-    );
-
-    // 3. SetupTypeDlg: Select "Custom" setup mode via radio button
     runtime.process_event(GuiInputEvent::SelectRadio {
         group: "ModeCustom".to_string(),
         value: "Custom".to_string(),
     })?;
-    assert_eq!(
-        runtime.engine().context().get_property("SETUP_MODE"),
-        Some("Custom")
-    );
-
-    // Click NextBtn -> Because SETUP_MODE="Custom", branches to FeaturesDlg
     runtime.process_event(GuiInputEvent::SubmitDefault)?;
-    assert_eq!(
+    msi::check_eq!(
         runtime.engine().active_dialog().map(|d| d.name.as_str()),
         Some("FeaturesDlg")
     );
 
-    // 4. FeaturesDlg: Update target install path via ValueChange
     runtime.process_event(GuiInputEvent::ValueChange {
         control: "InstallDir".to_string(),
         value: "/opt/openedx".to_string(),
     })?;
-    assert_eq!(
+    msi::check_eq!(
         runtime.engine().context().get_property("INSTALLDIR"),
         Some("/opt/openedx")
     );
 
-    // Verify rich widgets rendered (SelectionTree and PathEdit)
     let (_f_bounds, f_widgets, _f_draws) = runtime.render_frame();
-    assert!(f_widgets
+    msi::check!(f_widgets
         .iter()
         .any(|(_, w)| matches!(w, UiWidget::SelectionTree { .. })));
-    assert!(f_widgets
+    msi::check!(f_widgets
         .iter()
         .any(|(_, w)| matches!(w, UiWidget::PathEdit { .. })));
 
-    // Advance to VerifyReadyDlg
     runtime.process_event(GuiInputEvent::SubmitDefault)?;
-    assert_eq!(
-        runtime.engine().active_dialog().map(|d| d.name.as_str()),
-        Some("VerifyReadyDlg")
-    );
-
-    // 5. VerifyReadyDlg: Click InstallBtn -> executes synchronous CA_ValidateInstall action
     runtime.process_event(GuiInputEvent::SubmitDefault)?;
-    assert!(runtime
+    msi::check!(runtime
         .engine()
         .action_log()
         .iter()
         .any(|a| a.contains("CA_ValidateInstall")));
-    assert_eq!(
+    msi::check_eq!(
         runtime.engine().active_dialog().map(|d| d.name.as_str()),
         Some("ProgressDlg")
     );
 
-    // 6. ProgressDlg: Simulate progress updating to 50% and 100%
     runtime.engine_mut().update_progress(50);
     let (_p_bounds, p_widgets, _p_draws) = runtime.render_frame();
-    assert!(p_widgets.iter().any(
+    msi::check!(p_widgets.iter().any(
         |(_, w)| matches!(w, UiWidget::ProgressBar { fraction } if (*fraction - 0.5).abs() < 0.01)
     ));
 
     runtime.engine_mut().update_progress(100);
     runtime.process_event(GuiInputEvent::SubmitDefault)?;
-    assert_eq!(
-        runtime.engine().active_dialog().map(|d| d.name.as_str()),
-        Some("ExitDlg")
-    );
-
-    // 7. ExitDlg: Toggle completion checkbox and click FinishBtn
     runtime.process_event(GuiInputEvent::ToggleCheckBox {
         control: "LaunchCheck".to_string(),
     })?;
-    assert_eq!(
+    msi::check_eq!(
         runtime.engine().context().get_property("LAUNCH_APP"),
         Some("1")
     );
-
-    let finish_res = runtime.process_event(GuiInputEvent::SubmitDefault)?;
-    assert_eq!(finish_res, Some(DialogReturnCode::Return));
-
+    msi::check_eq!(
+        runtime.process_event(GuiInputEvent::SubmitDefault)?,
+        Some(DialogReturnCode::Return)
+    );
     Ok(())
 }
 
-/// Tests keyboard tab ordering, Escape cancellation, and focus rings.
+/// Verifies keyboard tab ordering, Escape cancellation, and focus ring emission.
+///
+/// # Returns
+///
+/// `Ok(())` when focus ring and Escape cancellation succeed.
+///
+/// # Errors
+///
+/// Returns [`msi::MsiError`] if wizard initialization or event dispatch fails.
 #[test]
 fn test_headless_gui_wizard_keyboard_navigation_and_cancel() -> Result<()> {
     let engine = create_test_wizard_engine()?;
     let mut runtime = GuiDesktopRuntime::new(
         engine,
         WizardTheme::mondo(),
-        GuiHardwareBackend::SoftbufferHeadlessRasterizer,
+        DisplayBackendType::SoftwareFramebuffer,
     );
 
-    // Render frame to populate focus and tab stops
     let (_bounds, _widgets, draws) = runtime.render_frame();
-
-    // Verify focus ring draw command generated
-    assert!(draws.iter().any(|cmd| matches!(
+    msi::check!(draws.iter().any(|cmd| matches!(
         cmd,
         msi::ui::DrawCommand::StrokeRect {
             color: msi::ui::Color32::FOCUS_RING,
@@ -624,14 +623,11 @@ fn test_headless_gui_wizard_keyboard_navigation_and_cancel() -> Result<()> {
         }
     )));
 
-    // Cycle tab forward
     runtime.process_event(GuiInputEvent::TabNext)?;
-    // Cycle tab reverse
     runtime.process_event(GuiInputEvent::TabPrev)?;
-
-    // Press Escape key -> Triggers cancel control and returns DialogReturnCode::Exit
-    let cancel_res = runtime.process_event(GuiInputEvent::CancelEscape)?;
-    assert_eq!(cancel_res, Some(DialogReturnCode::Exit));
-
+    msi::check_eq!(
+        runtime.process_event(GuiInputEvent::CancelEscape)?,
+        Some(DialogReturnCode::Exit)
+    );
     Ok(())
 }

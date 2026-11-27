@@ -1,95 +1,100 @@
-//! Error codes, thread-local diagnostics, and panic boundary handlers for the C-ABI.
+//! Error codes, thread-local diagnostics, and panic-safe `msi::Result<T>` boundary handlers for `msi-ffi`.
 //!
-//! Enforces panic-safety and deterministic error propagation across language boundaries.
+//! All FFI closures return [`msi::Result<T>`] (`Result<T, msi::MsiError>`) and translate errors
+//! into C status codes, Win32 `LSTATUS` codes, or COM `HRESULT` codes through [`msi::MsiError`].
 
 use std::cell::RefCell;
 use std::ffi::{c_char, CStr};
 use std::ptr;
 
-/// Operation completed successfully (`0`).
-pub const MSI_SUCCESS: i32 = 0;
+pub use msi::error::win32_codes::{
+    CO_E_CLASSSTRING, E_FAIL, E_INVALIDARG, E_NOTIMPL, MSI_ERROR_BUFFER_TOO_SMALL,
+    MSI_ERROR_CABINET, MSI_ERROR_DATABASE, MSI_ERROR_INVALID_ARGUMENT, MSI_ERROR_IO,
+    MSI_ERROR_NULL_POINTER, MSI_ERROR_PANIC, MSI_ERROR_VALIDATION, MSI_ERROR_WIX, MSI_SUCCESS,
+    STG_E_FILENOTFOUND, STG_E_READFAULT,
+};
 
-/// Required pointer argument is NULL (`-1`).
-pub const MSI_ERROR_NULL_POINTER: i32 = -1;
-
-/// Argument failed validation or parsing (`-2`).
-pub const MSI_ERROR_INVALID_ARGUMENT: i32 = -2;
-
-/// Package or relational schema validation failed (`-3`).
-pub const MSI_ERROR_VALIDATION: i32 = -3;
-
-/// Filesystem or I/O failure (`-4`).
-pub const MSI_ERROR_IO: i32 = -4;
-
-/// Cabinet archive compression, decompression, or packing failure (`-5`).
-pub const MSI_ERROR_CABINET: i32 = -5;
-
-/// Relational database constraint or catalog violation (`-6`).
-pub const MSI_ERROR_DATABASE: i32 = -6;
-
-/// `WiX` preprocessor, compiler, or linker evaluation failure (`-7`).
-pub const MSI_ERROR_WIX: i32 = -7;
-
-/// Provided output buffer size is insufficient (`-8`).
-pub const MSI_ERROR_BUFFER_TOO_SMALL: i32 = -8;
-
-/// Unhandled panic intercepted at the FFI boundary (`-99`).
-pub const MSI_ERROR_PANIC: i32 = -99;
-
-thread_local! {
-    /// Thread-local storage holding the most recent error code and diagnostic message.
-    static LAST_ERROR: RefCell<(i32, String)> = const { RefCell::new((MSI_SUCCESS, String::new())) };
+/// Thread-local diagnostic record holding the most recent FFI status code and message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LastErrorState {
+    /// Numeric status code (`MSI_SUCCESS` or `MSI_ERROR_*`).
+    pub code: i32,
+    /// Human-readable diagnostic message describing the failure.
+    pub message: String,
 }
 
-/// Sets the thread-local error state.
+impl LastErrorState {
+    /// Constructs a clean `MSI_SUCCESS` thread-local error state.
+    ///
+    /// # Returns
+    ///
+    /// [`LastErrorState`] initialized to `MSI_SUCCESS` with an empty message.
+    #[must_use]
+    pub const fn clear() -> Self {
+        Self {
+            code: MSI_SUCCESS,
+            message: String::new(),
+        }
+    }
+}
+
+thread_local! {
+    /// Thread-local storage holding the calling thread's most recent [`LastErrorState`].
+    static LAST_ERROR: RefCell<LastErrorState> = const { RefCell::new(LastErrorState::clear()) };
+}
+
+/// Records an error status code and diagnostic message in thread-local storage.
 ///
 /// # Arguments
 ///
-/// * `code` - Numeric status code.
-/// * `msg` - Diagnostic description.
+/// * `code` - Numeric `MSI_ERROR_*` or Win32 error code.
+/// * `msg` - Human-readable diagnostic description.
 pub fn set_last_error(code: i32, msg: impl Into<String>) {
     LAST_ERROR.with(|cell| {
-        *cell.borrow_mut() = (code, msg.into());
+        *cell.borrow_mut() = LastErrorState {
+            code,
+            message: msg.into(),
+        };
     });
 }
 
-/// Retrieves the thread-local error state.
+/// Returns a snapshot of the calling thread's [`LastErrorState`].
 ///
 /// # Returns
 ///
-/// Tuple of status code and diagnostic message.
+/// Cloned [`LastErrorState`] containing the latest status code and message.
 #[must_use]
-pub fn get_last_error() -> (i32, String) {
+pub fn get_last_error() -> LastErrorState {
     LAST_ERROR.with(|cell| cell.borrow().clone())
 }
 
-/// Clears the thread-local error state.
+/// Resets the calling thread's [`LastErrorState`] to `MSI_SUCCESS`.
 pub fn clear_last_error() {
     LAST_ERROR.with(|cell| {
-        *cell.borrow_mut() = (MSI_SUCCESS, String::new());
+        *cell.borrow_mut() = LastErrorState::clear();
     });
 }
 
-/// Copies the most recent error message into a caller-supplied buffer.
+/// Copies the calling thread's most recent error message as a NUL-terminated UTF-8 string.
 ///
-/// If `buffer` is NULL or `capacity` is too small, the total required buffer length
-/// (including null terminator) is written to `*out_written` and
-/// [`MSI_ERROR_BUFFER_TOO_SMALL`] is returned.
+/// When `buffer` is NULL or `capacity` is smaller than `message.len() + 1`, writes the
+/// required byte capacity (including the trailing NUL byte) to `*out_written` (if non-null)
+/// and returns [`MSI_ERROR_BUFFER_TOO_SMALL`].
 ///
 /// # Arguments
 ///
-/// * `buffer` - Destination character buffer (caller allocated).
+/// * `buffer` - Caller-allocated destination byte buffer, or NULL to query required length.
 /// * `capacity` - Capacity of `buffer` in bytes.
-/// * `out_written` - Optional pointer receiving the number of bytes written.
+/// * `out_written` - Optional pointer receiving required length on size query or bytes written (excluding NUL) on success.
 ///
 /// # Returns
 ///
-/// [`MSI_SUCCESS`] on success, or [`MSI_ERROR_BUFFER_TOO_SMALL`].
+/// [`MSI_SUCCESS`] when copied, or [`MSI_ERROR_BUFFER_TOO_SMALL`] when `buffer` is NULL or too small.
 ///
 /// # Safety
 ///
-/// `buffer` must point to valid writable memory of at least `capacity` bytes if non-null.
-/// `out_written` must point to valid writable memory if non-null.
+/// If `buffer` is non-null, it must point to writable memory of at least `capacity` bytes.
+/// If `out_written` is non-null, it must point to a valid writable `usize`.
 #[cfg_attr(not(test), no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn msi_get_last_error_message(
@@ -97,130 +102,132 @@ pub unsafe extern "C" fn msi_get_last_error_message(
     capacity: usize,
     out_written: *mut usize,
 ) -> i32 {
-    unsafe {
-        let (_, msg) = get_last_error();
-        let msg_bytes = msg.as_bytes();
-        let required_len = msg_bytes.len().saturating_add(1);
+    let state = get_last_error();
+    let msg_bytes = state.message.as_bytes();
+    let required_len = msg_bytes.len().saturating_add(1);
 
+    if buffer.is_null() || capacity < required_len {
         if !out_written.is_null() {
-            *out_written = required_len;
+            // SAFETY: Caller guarantees `out_written` points to writable `usize` memory when non-null.
+            unsafe {
+                *out_written = required_len;
+            }
         }
+        return MSI_ERROR_BUFFER_TOO_SMALL;
+    }
 
-        if buffer.is_null() || capacity < required_len {
-            return MSI_ERROR_BUFFER_TOO_SMALL;
-        }
-
+    // SAFETY: `buffer` is non-null and `capacity >= msg_bytes.len() + 1`, so copying `msg_bytes.len()`
+    // bytes and writing the trailing NUL terminator stays within caller-owned writable bounds.
+    unsafe {
         ptr::copy_nonoverlapping(msg_bytes.as_ptr(), buffer.cast::<u8>(), msg_bytes.len());
         *buffer.add(msg_bytes.len()) = 0;
-
-        MSI_SUCCESS
+        if !out_written.is_null() {
+            *out_written = msg_bytes.len();
+        }
     }
+
+    MSI_SUCCESS
 }
 
-/// Retrieves the status code of the most recent error on the calling thread.
+/// Returns the numeric status code of the calling thread's most recent error.
 ///
 /// # Returns
 ///
-/// Numeric error code, or [`MSI_SUCCESS`] if no error has occurred.
+/// Latest `MSI_ERROR_*` code, or [`MSI_SUCCESS`] if no error is active.
 #[cfg_attr(not(test), no_mangle)]
 #[inline(never)]
 #[must_use]
 pub extern "C" fn msi_get_last_error_code() -> i32 {
-    let (code, _) = get_last_error();
-    code
+    get_last_error().code
 }
 
-/// Resets the thread-local error state to [`MSI_SUCCESS`].
+/// Clears the calling thread's error state back to [`MSI_SUCCESS`].
 #[cfg_attr(not(test), no_mangle)]
 #[inline(never)]
 pub extern "C" fn msi_clear_last_error() {
     clear_last_error();
 }
 
-/// Maps an internal [`msi::MsiError`] to an FFI error code.
+/// Translates [`msi::MsiError`] into a C-ABI `MSI_ERROR_*` status integer.
 ///
 /// # Arguments
 ///
-/// * `err` - Reference to internal error.
+/// * `err` - Workspace error to classify.
 ///
 /// # Returns
 ///
-/// Corresponding FFI error code constant.
+/// Negative `MSI_ERROR_*` status constant.
 #[must_use]
 pub const fn map_msi_error(err: &msi::MsiError) -> i32 {
-    match err {
-        msi::MsiError::Validation { .. } => MSI_ERROR_VALIDATION,
-        msi::MsiError::Io(_) => MSI_ERROR_IO,
-        msi::MsiError::InvalidCabSignature { .. }
-        | msi::MsiError::InvalidCabVersion { .. }
-        | msi::MsiError::InvalidCabChecksum { .. }
-        | msi::MsiError::InvalidCabData { .. }
-        | msi::MsiError::LzxDecompressionFailed { .. }
-        | msi::MsiError::InvalidMszipSignature { .. }
-        | msi::MsiError::DecompressedSizeMismatch { .. }
-        | msi::MsiError::InvalidCabinetFolderIndex { .. }
-        | msi::MsiError::CabinetDeduplicationConflict { .. }
-        | msi::MsiError::MszipDecompressionFailed { .. }
-        | msi::MsiError::LzxCompressionFailed { .. }
-        | msi::MsiError::MszipCompressionFailed { .. }
-        | msi::MsiError::CabinetFileNotFound { .. } => MSI_ERROR_CABINET,
-        msi::MsiError::MissingTable { .. }
-        | msi::MsiError::RecordLengthMismatch { .. }
-        | msi::MsiError::InvalidStringPool { .. }
-        | msi::MsiError::StringPoolIndexOutOfBounds { .. }
-        | msi::MsiError::InvalidSummaryInfo { .. }
-        | msi::MsiError::InvalidColumnType { .. } => MSI_ERROR_DATABASE,
-        msi::MsiError::Preprocessor { .. }
-        | msi::MsiError::XmlParse { .. }
-        | msi::MsiError::WixCompiler { .. }
-        | msi::MsiError::InvalidWixObject { .. }
-        | msi::MsiError::WixLinker { .. }
-        | msi::MsiError::IceValidation { .. }
-        | msi::MsiError::PatchXmlParse { .. }
-        | msi::MsiError::PatchCorruptCab { .. } => MSI_ERROR_WIX,
-        _ => MSI_ERROR_INVALID_ARGUMENT,
-    }
+    err.to_ffi_code()
 }
 
-/// Handles a successful FFI operation by clearing errors and returning the success code.
+/// Translates [`msi::MsiError`] into a COM `HRESULT` status code.
 ///
 /// # Arguments
 ///
-/// * `code` - Numeric status, error, or product code.
+/// * `err` - Workspace error to classify.
 ///
 /// # Returns
 ///
-/// Computed `i32` numeric result or status code.
+/// Standard COM `HRESULT` or MSI patch/transform error code.
+#[must_use]
+pub const fn map_msi_error_to_hresult(err: &msi::MsiError) -> i32 {
+    err.to_hresult()
+}
+
+/// Translates [`msi::MsiError`] into a Win32 `LSTATUS` / `UINT` installer error code.
+///
+/// # Arguments
+///
+/// * `err` - Workspace error to classify.
+///
+/// # Returns
+///
+/// Standard Win32 `ERROR_*` integer.
+#[must_use]
+pub const fn map_msi_error_to_lstatus(err: &msi::MsiError) -> u32 {
+    err.to_win32_lstatus()
+}
+
+/// Clears thread-local error state after a successful FFI call and returns `code`.
+///
+/// # Arguments
+///
+/// * `code` - Success return value to pass back to the C caller.
+///
+/// # Returns
+///
+/// Unmodified `code`.
 fn handle_success(code: i32) -> i32 {
     clear_last_error();
     code
 }
 
-/// Handles an operational error by recording it in thread-local storage and returning its code.
+/// Stores [`msi::MsiError`] in thread-local storage and returns its C-ABI error code.
 ///
 /// # Arguments
 ///
-/// * `code` - Numeric status, error, or product code.
-/// * `msg` - Diagnostic or log message text.
+/// * `err` - Workspace error returned by the FFI operation.
 ///
 /// # Returns
 ///
-/// Computed `i32` numeric result or status code.
-fn handle_error(code: i32, msg: String) -> i32 {
-    set_last_error(code, msg);
+/// Mapped `MSI_ERROR_*` status code.
+fn handle_error(err: &msi::MsiError) -> i32 {
+    let code = err.to_ffi_code();
+    set_last_error(code, err.to_string());
     code
 }
 
-/// Handles an uncaught panic across the FFI boundary, safely converting the panic payload
-/// into a diagnostic error message and returning [`MSI_ERROR_PANIC`].
+/// Records an intercepted panic payload in thread-local storage and returns [`MSI_ERROR_PANIC`].
 ///
 /// # Arguments
 ///
-/// * `panic_payload` - The panic payload value.
+/// * `panic_payload` - Erased panic object captured by [`std::panic::catch_unwind`].
 ///
 /// # Returns
 ///
-/// Computed `i32` numeric result or status code.
+/// [`MSI_ERROR_PANIC`].
 fn handle_panic(panic_payload: &(dyn std::any::Any + Send + 'static)) -> i32 {
     let msg = panic_payload.downcast_ref::<&str>().map_or_else(
         || {
@@ -231,844 +238,255 @@ fn handle_panic(panic_payload: &(dyn std::any::Any + Send + 'static)) -> i32 {
         },
         ToString::to_string,
     );
-    set_last_error(MSI_ERROR_PANIC, msg);
-    MSI_ERROR_PANIC
+    let err = msi::MsiError::PanicBoundary { message: msg };
+    handle_error(&err)
 }
 
-/// Trampoline helper to invoke a [`FnOnce`] closure passed as an untyped pointer.
+/// Type-erased trampoline reading and invoking a stack-held [`FnOnce`] closure exactly once.
+///
+/// # Arguments
+///
+/// * `data` - Erased pointer to a `ManuallyDrop<F>` slot.
+///
+/// # Returns
+///
+/// Closure [`msi::Result<i32>`] outcome.
+///
+/// # Errors
+///
+/// Propagates any [`msi::MsiError`] returned by `F`.
 ///
 /// # Safety
 ///
-/// `data` must point to a valid [`std::mem::ManuallyDrop<F>`] and must be read exactly once.
-unsafe fn trampoline<F: FnOnce() -> Result<i32, (i32, String)>>(
-    data: *mut (),
-) -> Result<i32, (i32, String)> {
+/// `data` must point to a valid, initialized `ManuallyDrop<F>` and must be read at most once.
+unsafe fn trampoline<F: FnOnce() -> msi::Result<i32>>(data: *mut ()) -> msi::Result<i32> {
+    // SAFETY: Caller guarantees `data` points to an unconsumed `ManuallyDrop<F>`.
     let actual_f = unsafe { ptr::read(data.cast::<F>()) };
     actual_f()
 }
 
-/// Internal non-generic executor for [`ffi_boundary`] that captures panics and error states.
+/// Non-generic boundary executor isolating panics and recording [`msi::MsiError`] diagnostics.
 ///
 /// # Arguments
 ///
-/// * `caller` - The caller value.
+/// * `caller` - Trampoline function pointer invoking the erased closure.
+/// * `data` - Opaque pointer forwarded to `caller`.
 ///
 /// # Returns
 ///
-/// `Ok(i32)` on success, or an error if the operation fails.
-fn ffi_boundary_impl(caller: fn(*mut ()) -> Result<i32, (i32, String)>, data: *mut ()) -> i32 {
-    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| caller(data)));
-    match res {
+/// C-ABI status integer (`MSI_SUCCESS` or `MSI_ERROR_*`).
+fn ffi_boundary_impl(caller: fn(*mut ()) -> msi::Result<i32>, data: *mut ()) -> i32 {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| caller(data))) {
         Ok(Ok(code)) => handle_success(code),
-        Ok(Err((code, msg))) => handle_error(code, msg),
-        Err(panic_payload) => handle_panic(&*panic_payload),
+        Ok(Err(ref err)) => handle_error(err),
+        Err(panic_payload) => handle_panic(panic_payload.as_ref()),
     }
 }
 
-/// Encloses an FFI operation within a panic catch boundary and records errors.
+/// Executes a fallible FFI closure inside [`std::panic::catch_unwind`], translating
+/// [`msi::MsiError`] and panics into deterministic C status codes and thread-local messages.
 ///
 /// # Arguments
 ///
-/// * `f` - Closure executing the FFI operation.
+/// * `f` - Fallible FFI operation returning [`msi::Result<i32>`].
 ///
 /// # Returns
 ///
-/// Numeric status code.
+/// `MSI_SUCCESS` (or positive count) on `Ok`, mapped `MSI_ERROR_*` on `Err`, or `MSI_ERROR_PANIC` on panic.
 pub fn ffi_boundary<F>(f: F) -> i32
 where
-    F: FnOnce() -> Result<i32, (i32, String)> + std::panic::UnwindSafe,
+    F: FnOnce() -> msi::Result<i32> + std::panic::UnwindSafe,
 {
     let mut slot = std::mem::ManuallyDrop::new(f);
     ffi_boundary_impl(
-        |data| unsafe { trampoline::<F>(data) },
+        |data| {
+            // SAFETY: `data` points to `slot` on this stack frame and is consumed once here.
+            unsafe { trampoline::<F>(data) }
+        },
         (&raw mut slot).cast::<()>(),
     )
 }
 
-/// Converts a raw C string pointer into a borrowed UTF-8 string slice.
+/// Borrows a required NUL-terminated UTF-8 C string as `&str`.
 ///
 /// # Arguments
 ///
-/// * `ptr` - Pointer to null-terminated C string.
-/// * `name` - Descriptive argument identifier for diagnostic messages.
+/// * `ptr` - Raw C string pointer passed by caller.
+/// * `name` - Static parameter name recorded in [`msi::MsiError`] diagnostics.
 ///
 /// # Returns
 ///
-/// Borrowed string slice on success.
+/// Validated UTF-8 string slice tied to caller lifetime `'a`.
 ///
 /// # Errors
 ///
-/// Returns `(MSI_ERROR_NULL_POINTER, msg)` if null, or `(MSI_ERROR_INVALID_ARGUMENT, msg)`
-/// if non-UTF-8.
+/// Returns [`msi::MsiError::FfiNullPointer`] if `ptr` is NULL, or [`msi::MsiError::FfiUtf8`]
+/// if the bytes before the NUL terminator are not valid UTF-8.
 ///
 /// # Safety
 ///
-/// `ptr` must point to valid memory up to and including the null terminator if non-null.
-pub unsafe fn c_str_to_str<'a>(
-    ptr: *const c_char,
-    name: &'static str,
-) -> Result<&'a str, (i32, String)> {
-    unsafe {
-        if ptr.is_null() {
-            return Err((
-                MSI_ERROR_NULL_POINTER,
-                format!("Argument '{name}' must not be null"),
-            ));
-        }
-        CStr::from_ptr(ptr).to_str().map_err(|e| {
-            (
-                MSI_ERROR_INVALID_ARGUMENT,
-                format!("Argument '{name}' is not valid UTF-8: {e}"),
-            )
-        })
+/// When non-null, `ptr` must point to readable memory terminated by a `0` byte.
+pub unsafe fn c_str_to_str<'a>(ptr: *const c_char, name: &'static str) -> msi::Result<&'a str> {
+    if ptr.is_null() {
+        return Err(msi::MsiError::FfiNullPointer { parameter: name });
     }
+    // SAFETY: `ptr` was verified non-null; caller guarantees valid NUL-terminated memory.
+    unsafe { CStr::from_ptr(ptr) }
+        .to_str()
+        .map_err(|source| msi::MsiError::FfiUtf8 {
+            parameter: name,
+            source,
+        })
 }
 
-/// Converts an optional raw C string pointer into an optional borrowed UTF-8 string slice.
-///
-/// If `ptr` is NULL, returns `Ok(None)`.
+/// Borrows an optional NUL-terminated UTF-8 C string as `Option<&str>`, mapping NULL to `Ok(None)`.
 ///
 /// # Arguments
 ///
-/// * `ptr` - Pointer to null-terminated C string or NULL.
-/// * `name` - Descriptive argument identifier for diagnostic messages.
+/// * `ptr` - Optional raw C string pointer (may be NULL).
+/// * `name` - Static parameter name recorded in [`msi::MsiError::FfiUtf8`] diagnostics.
 ///
 /// # Returns
 ///
-/// `Some(&str)` if non-null, `None` if null.
+/// `Ok(None)` if `ptr` is NULL, or `Ok(Some(&str))` when valid UTF-8.
 ///
 /// # Errors
 ///
-/// Returns `(MSI_ERROR_INVALID_ARGUMENT, msg)` if non-UTF-8.
+/// Returns [`msi::MsiError::FfiUtf8`] if `ptr` is non-null and contains invalid UTF-8 bytes.
 ///
 /// # Safety
 ///
-/// `ptr` must point to valid memory up to and including the null terminator if non-null.
+/// When non-null, `ptr` must point to readable memory terminated by a `0` byte.
 pub unsafe fn c_str_to_opt_str<'a>(
     ptr: *const c_char,
     name: &'static str,
-) -> Result<Option<&'a str>, (i32, String)> {
-    unsafe {
-        if ptr.is_null() {
-            return Ok(None);
-        }
-        CStr::from_ptr(ptr).to_str().map(Some).map_err(|e| {
-            (
-                MSI_ERROR_INVALID_ARGUMENT,
-                format!("Argument '{name}' is not valid UTF-8: {e}"),
-            )
-        })
+) -> msi::Result<Option<&'a str>> {
+    if ptr.is_null() {
+        return Ok(None);
     }
-}
-
-/// Generic failure.
-pub const E_FAIL: i32 = -2_147_467_259; // 0x80004005
-
-/// Invalid argument.
-pub const E_INVALIDARG: i32 = -2_147_024_809; // 0x80070057
-
-/// File not found.
-pub const STG_E_FILENOTFOUND: i32 = -2_147_287_038; // 0x80030002
-
-/// Read fault.
-pub const STG_E_READFAULT: i32 = -2_147_287_010; // 0x8003001E
-
-/// Not implemented.
-pub const E_NOTIMPL: i32 = -2_147_467_263; // 0x80004001
-
-/// COM class string error.
-pub const CO_E_CLASSSTRING: i32 = -2_147_221_005; // 0x800401F3
-
-/// Returns `true` if `err` represents a structural CFB, CAB, WIM, or schema format error.
-const fn is_data_format_error(err: &msi::MsiError) -> bool {
-    matches!(
-        err,
-        msi::MsiError::InvalidCfbSignature { .. }
-            | msi::MsiError::InvalidCfbClsid { .. }
-            | msi::MsiError::InvalidCfbMinorVersion { .. }
-            | msi::MsiError::InvalidCfbMajorVersion { .. }
-            | msi::MsiError::InvalidCfbByteOrder { .. }
-            | msi::MsiError::InvalidCfbSectorShift { .. }
-            | msi::MsiError::InvalidCfbMiniSectorShift { .. }
-            | msi::MsiError::InvalidCfbReserved { .. }
-            | msi::MsiError::InvalidCfbDirectorySectors { .. }
-            | msi::MsiError::InvalidCfbMiniStreamCutoff { .. }
-            | msi::MsiError::InvalidSector { .. }
-            | msi::MsiError::InvalidDirectoryEntry { .. }
-            | msi::MsiError::InvalidStreamName { .. }
-            | msi::MsiError::StreamSizeMismatch { .. }
-            | msi::MsiError::InvalidCabSignature { .. }
-            | msi::MsiError::InvalidCabVersion { .. }
-            | msi::MsiError::InvalidCabChecksum { .. }
-            | msi::MsiError::InvalidCabData { .. }
-            | msi::MsiError::InvalidColumnType { .. }
-            | msi::MsiError::InvalidStringPool { .. }
-            | msi::MsiError::StringPoolIndexOutOfBounds { .. }
-            | msi::MsiError::InvalidSummaryInfo { .. }
-            | msi::MsiError::RecordLengthMismatch { .. }
-            | msi::MsiError::InvalidWixObject { .. }
-            | msi::MsiError::TransactionStateMismatch { .. }
-            | msi::MsiError::InvalidArchitecture { .. }
-            | msi::MsiError::UnsupportedArchitecture { .. }
-            | msi::MsiError::ArchitectureMismatch { .. }
-            | msi::MsiError::InvalidBitness { .. }
-            | msi::MsiError::InvalidInstallerVersion { .. }
-            | msi::MsiError::InvalidSummaryTemplate { .. }
-            | msi::MsiError::InvalidStorageClsid { .. }
-            | msi::MsiError::WimInvalidMagic { .. }
-            | msi::MsiError::WimChecksumMismatch { .. }
-    )
-}
-
-/// Maps an internal [`msi::MsiError`] to an FFI HRESULT error code.
-///
-/// # Arguments
-///
-/// * `err` - Reference to internal error.
-///
-/// # Returns
-///
-/// Corresponding COM HRESULT.
-#[must_use]
-pub const fn map_msi_error_to_hresult(err: &msi::MsiError) -> i32 {
-    if is_data_format_error(err) {
-        return E_INVALIDARG;
-    }
-    match err {
-        msi::MsiError::Io { .. }
-        | msi::MsiError::FileOperationError { .. }
-        | msi::MsiError::PatchCorruptCab { .. } => STG_E_READFAULT,
-        msi::MsiError::MissingTable { .. }
-        | msi::MsiError::FileNotFound { .. }
-        | msi::MsiError::StreamNotFound { .. }
-        | msi::MsiError::CabinetFileNotFound { .. } => STG_E_FILENOTFOUND,
-        msi::MsiError::Unsupported { .. }
-        | msi::MsiError::UnsupportedPlatform { .. }
-        | msi::MsiError::UnsupportedPlatformFeature { .. } => E_NOTIMPL,
-        msi::MsiError::ComRpcError { .. }
-        | msi::MsiError::DispatchBridgeError { .. }
-        | msi::MsiError::ActiveXError { .. } => CO_E_CLASSSTRING,
-        msi::MsiError::TransformConflict { .. } | msi::MsiError::InvalidTransform { .. } => 1624,
-        msi::MsiError::PatchSuperseded(_) => 1648,
-        msi::MsiError::WrongPatchBaseline(_) => 1642,
-        msi::MsiError::InvalidPatchSequence(_) => 1643,
-        msi::MsiError::InvalidArgument { .. } => E_INVALIDARG,
-        _ => E_FAIL,
-    }
-}
-
-/// Maps an internal [`msi::MsiError`] to an FFI LSTATUS (Win32 Error) code.
-///
-/// # Arguments
-///
-/// * `err` - Reference to internal error.
-///
-/// # Returns
-///
-/// Corresponding Win32 LSTATUS code.
-#[must_use]
-pub const fn map_msi_error_to_lstatus(err: &msi::MsiError) -> u32 {
-    if is_data_format_error(err) {
-        return crate::win32::ERROR_INVALID_DATA;
-    }
-    match err {
-        msi::MsiError::Io { .. } | msi::MsiError::FileOperationError { .. } => {
-            crate::win32::ERROR_OPEN_FAILED
-        }
-        msi::MsiError::InvalidArgument { .. } => crate::win32::ERROR_INVALID_PARAMETER,
-        msi::MsiError::MissingTable { .. }
-        | msi::MsiError::FileNotFound { .. }
-        | msi::MsiError::StreamNotFound { .. }
-        | msi::MsiError::CabinetFileNotFound { .. } => crate::win32::ERROR_FILE_NOT_FOUND,
-        msi::MsiError::Unsupported { .. }
-        | msi::MsiError::UnsupportedPlatform { .. }
-        | msi::MsiError::UnsupportedPlatformFeature { .. } => crate::win32::ERROR_NOT_SUPPORTED,
-        msi::MsiError::TransformConflict { .. } | msi::MsiError::InvalidTransform { .. } => 1624,
-        msi::MsiError::PatchSuperseded(_) => 1648,
-        msi::MsiError::WrongPatchBaseline(_) => 1642,
-        msi::MsiError::InvalidPatchSequence(_) => 1643,
-        msi::MsiError::PatchXmlParse { .. }
-        | msi::MsiError::PatchCorruptCab { .. }
-        | msi::MsiError::PhysicalLayoutMismatch { .. }
-        | msi::MsiError::IntegerEncodingError { .. }
-        | msi::MsiError::StreamNameEncodingError { .. }
-        | msi::MsiError::CabinetCompressionError { .. } => crate::win32::ERROR_INVALID_DATA,
-        _ => crate::win32::ERROR_INSTALL_FAILURE,
-    }
+    // SAFETY: `ptr` is non-null and caller guarantees NUL-termination.
+    unsafe { c_str_to_str(ptr, name) }.map(Some)
 }
 
 #[cfg(test)]
-#[allow(clippy::too_many_lines)]
-#[allow(clippy::cognitive_complexity)]
 mod tests {
     use super::*;
     use std::ffi::CString;
 
+    /// Verifies thread-local error storage, buffer size probing, NUL-terminated copy, and clearing.
     #[test]
-    fn test_error_lifecycle_and_clear() {
+    fn test_error_lifecycle_and_message_copy() -> msi::Result<()> {
         clear_last_error();
-        assert_eq!(msi_get_last_error_code(), MSI_SUCCESS);
+        msi::check_eq!(msi_get_last_error_code(), MSI_SUCCESS);
 
         set_last_error(MSI_ERROR_VALIDATION, "validation test failure");
-        assert_eq!(msi_get_last_error_code(), MSI_ERROR_VALIDATION);
+        msi::check_eq!(msi_get_last_error_code(), MSI_ERROR_VALIDATION);
 
-        // Test with null out_written pointer
-        // SAFETY: Testing null buffer and null out_written is supported and returns buffer too small without crash.
-        let res_null_written =
-            unsafe { msi_get_last_error_message(ptr::null_mut(), 0, ptr::null_mut()) };
-        assert_eq!(res_null_written, MSI_ERROR_BUFFER_TOO_SMALL);
+        let mut required: usize = 0;
+        // SAFETY: Passing NULL buffer with valid writable `required` pointer queries required length.
+        let query_code =
+            unsafe { msi_get_last_error_message(ptr::null_mut(), 0, &raw mut required) };
+        msi::check_eq!(query_code, MSI_ERROR_BUFFER_TOO_SMALL);
+        msi::check_eq!(required, "validation test failure".len() + 1);
 
-        let mut out_len = 0;
-        // SAFETY: Pointer to out_len is valid.
-        let res = unsafe { msi_get_last_error_message(ptr::null_mut(), 0, &raw mut out_len) };
-        assert_eq!(res, MSI_ERROR_BUFFER_TOO_SMALL);
-        assert_eq!(out_len, "validation test failure".len() + 1);
+        let mut tiny: [c_char; 4] = [0; 4];
+        // SAFETY: `tiny` has 4 writable bytes; passing NULL `out_written` exercises optional branch.
+        let tiny_code =
+            unsafe { msi_get_last_error_message(tiny.as_mut_ptr(), tiny.len(), ptr::null_mut()) };
+        msi::check_eq!(tiny_code, MSI_ERROR_BUFFER_TOO_SMALL);
 
-        // Test capacity too small with non-null buffer
-        let mut tiny_buf = [0_i8; 2];
-        // SAFETY: Buffer has capacity 2, which is smaller than out_len.
-        let res_tiny = unsafe {
-            msi_get_last_error_message(tiny_buf.as_mut_ptr(), tiny_buf.len(), &raw mut out_len)
-        };
-        assert_eq!(res_tiny, MSI_ERROR_BUFFER_TOO_SMALL);
+        let mut buf: Vec<c_char> = vec![0; required];
+        let mut written: usize = 0;
+        // SAFETY: `buf` has `required` writable bytes and `written` is valid writable memory.
+        let copy_code =
+            unsafe { msi_get_last_error_message(buf.as_mut_ptr(), buf.len(), &raw mut written) };
+        msi::check_eq!(copy_code, MSI_SUCCESS);
+        msi::check_eq!(written, "validation test failure".len());
 
-        let mut buf = vec![0_i8; out_len];
-        // SAFETY: Buffer has sufficient capacity out_len.
-        let res2 =
-            unsafe { msi_get_last_error_message(buf.as_mut_ptr(), buf.len(), &raw mut out_len) };
-        assert_eq!(res2, MSI_SUCCESS);
-        // SAFETY: buf is a valid null-terminated C string written by msi_get_last_error_message.
-        let c_str = unsafe { CStr::from_ptr(buf.as_ptr()) };
-        assert_eq!(c_str.to_str().unwrap_or(""), "validation test failure");
+        // SAFETY: `msi_get_last_error_message` wrote a NUL-terminated string into `buf`.
+        let copied = unsafe { CStr::from_ptr(buf.as_ptr()) }.to_str()?;
+        msi::check_eq!(copied, "validation test failure");
+
+        // SAFETY: `buf` remains valid when `out_written` is NULL.
+        let copy_no_out =
+            unsafe { msi_get_last_error_message(buf.as_mut_ptr(), buf.len(), ptr::null_mut()) };
+        msi::check_eq!(copy_no_out, MSI_SUCCESS);
 
         msi_clear_last_error();
-        assert_eq!(msi_get_last_error_code(), MSI_SUCCESS);
+        msi::check_eq!(msi_get_last_error_code(), MSI_SUCCESS);
+        msi::check_eq!(get_last_error(), LastErrorState::clear());
+        Ok(())
     }
 
+    /// Verifies `ffi_boundary` success, `MsiError` translation, and `&str`/`String`/non-string panic isolation.
     #[test]
-    fn test_ffi_boundary_success_and_error() {
-        let ok_code = ffi_boundary(|| Ok(MSI_SUCCESS));
-        assert_eq!(ok_code, MSI_SUCCESS);
+    fn test_ffi_boundary_results_and_panics() {
+        assert_eq!(ffi_boundary(|| Ok(MSI_SUCCESS)), MSI_SUCCESS);
 
-        let err_code = ffi_boundary(|| Err((MSI_ERROR_IO, "disk I/O error".to_string())));
-        assert_eq!(err_code, MSI_ERROR_IO);
-        assert_eq!(msi_get_last_error_code(), MSI_ERROR_IO);
+        let io_code = ffi_boundary(|| Err(msi::MsiError::from(std::io::Error::other("disk io"))));
+        assert_eq!(io_code, MSI_ERROR_IO);
+        assert!(get_last_error().message.contains("disk io"));
+
+        let str_panic = ffi_boundary(|| std::panic::resume_unwind(Box::new("str panic payload")));
+        assert_eq!(str_panic, MSI_ERROR_PANIC);
+        assert!(get_last_error().message.contains("str panic payload"));
+
+        let string_panic = ffi_boundary(|| {
+            std::panic::resume_unwind(Box::new(String::from("owned string panic payload")))
+        });
+        assert_eq!(string_panic, MSI_ERROR_PANIC);
+        assert!(get_last_error()
+            .message
+            .contains("owned string panic payload"));
+
+        let int_panic = ffi_boundary(|| std::panic::resume_unwind(Box::new(42_i32)));
+        assert_eq!(int_panic, MSI_ERROR_PANIC);
+        assert!(get_last_error()
+            .message
+            .contains("Panic occurred inside native msi-ffi"));
     }
 
+    /// Verifies `c_str_to_str`, `c_str_to_opt_str`, and C/HRESULT/LSTATUS error mapping wrappers.
     #[test]
-    fn test_ffi_boundary_panic_catch() {
-        // Panic with &str
-        let code_str = ffi_boundary(|| std::panic::panic_any("str panic payload"));
-        assert_eq!(code_str, MSI_ERROR_PANIC);
-        let (_, msg_str) = get_last_error();
-        assert!(msg_str.contains("str panic payload"));
+    fn test_c_str_helpers_and_status_wrappers() -> msi::Result<()> {
+        let valid = CString::new("hello")?;
+        // SAFETY: `valid` is a valid NUL-terminated CString.
+        msi::check_eq!(unsafe { c_str_to_str(valid.as_ptr(), "arg") }?, "hello");
+        msi::check_eq!(
+            // SAFETY: `valid` is a valid NUL-terminated CString.
+            unsafe { c_str_to_opt_str(valid.as_ptr(), "arg") }?,
+            Some("hello")
+        );
+        // SAFETY: NULL is explicitly handled by both helpers.
+        msi::check_eq!(unsafe { c_str_to_opt_str(ptr::null(), "opt") }?, None);
+        // SAFETY: NULL pointer returns `FfiNullPointer`.
+        let null_res = unsafe { c_str_to_str(ptr::null(), "req") };
+        msi::check_eq!(
+            null_res,
+            Err(msi::MsiError::FfiNullPointer { parameter: "req" })
+        );
 
-        // Panic with String
-        let code_string =
-            ffi_boundary(|| std::panic::panic_any(String::from("owned string panic payload")));
-        assert_eq!(code_string, MSI_ERROR_PANIC);
-        let (_, msg_string) = get_last_error();
-        assert!(msg_string.contains("owned string panic payload"));
-
-        // Panic with non-string payload
-        let code_int = ffi_boundary(|| std::panic::panic_any(42_i32));
-        assert_eq!(code_int, MSI_ERROR_PANIC);
-        let (_, msg_int) = get_last_error();
-        assert!(msg_int.contains("Panic occurred inside native msi-ffi library boundary"));
-    }
-
-    #[test]
-    fn test_c_str_helpers() {
-        let valid = CString::new("hello world").unwrap_or_default();
-        // SAFETY: Pointer is a valid CString.
-        let s = unsafe { c_str_to_str(valid.as_ptr(), "test").unwrap_or("") };
-        assert_eq!(s, "hello world");
-
-        // SAFETY: Null pointer to c_str_to_str returns MSI_ERROR_NULL_POINTER.
-        let null_res = unsafe { c_str_to_str(ptr::null(), "null_arg") };
-        assert!(matches!(null_res, Err((MSI_ERROR_NULL_POINTER, _))));
-
-        // Invalid UTF-8 in c_str_to_str
-        let invalid_utf8 = [0xFF_u8, 0xFE, 0xFD, 0x00];
-        // SAFETY: Valid null-terminated non-UTF8 bytes.
-        let invalid_res =
-            unsafe { c_str_to_str(invalid_utf8.as_ptr().cast::<c_char>(), "invalid_utf8_arg") };
-        assert!(matches!(invalid_res, Err((MSI_ERROR_INVALID_ARGUMENT, _))));
-
-        // SAFETY: Null pointer to c_str_to_opt_str returns Ok(None).
-        let opt_null = unsafe { c_str_to_opt_str(ptr::null(), "opt_arg").unwrap_or(None) };
-        assert!(opt_null.is_none());
-
-        // SAFETY: Valid pointer to c_str_to_opt_str returns Ok(Some(...)).
-        let opt_some = unsafe { c_str_to_opt_str(valid.as_ptr(), "opt_arg").unwrap_or(None) };
-        assert_eq!(opt_some, Some("hello world"));
-
-        // Invalid UTF-8 in c_str_to_opt_str
-        // SAFETY: Valid null-terminated non-UTF8 bytes.
-        let opt_invalid_res = unsafe {
-            c_str_to_opt_str(
-                invalid_utf8.as_ptr().cast::<c_char>(),
-                "invalid_opt_utf8_arg",
-            )
-        };
-        assert!(matches!(
-            opt_invalid_res,
-            Err((MSI_ERROR_INVALID_ARGUMENT, _))
+        let bad_byte = c_char::from_ne_bytes([0xFF]);
+        let bad_utf8: [c_char; 2] = [bad_byte, 0];
+        // SAFETY: `bad_utf8` is NUL-terminated at index 1.
+        let bad_res = unsafe { c_str_to_str(bad_utf8.as_ptr(), "bad") };
+        msi::check!(matches!(
+            bad_res,
+            Err(msi::MsiError::FfiUtf8 {
+                parameter: "bad",
+                ..
+            })
         ));
-    }
+        // SAFETY: `bad_utf8` is NUL-terminated at index 1.
+        msi::check!(unsafe { c_str_to_opt_str(bad_utf8.as_ptr(), "bad") }.is_err());
 
-    #[test]
-    fn test_map_msi_error() {
-        assert_eq!(
-            map_msi_error(&msi::MsiError::InvalidArgument {
-                argument: "test".to_string(),
-                reason: "bad".to_string()
-            }),
-            MSI_ERROR_INVALID_ARGUMENT
-        );
-        assert_eq!(
-            map_msi_error(&msi::MsiError::Validation {
-                element: "test".to_string(),
-                reason: "bad".to_string()
-            }),
-            MSI_ERROR_VALIDATION
-        );
-        assert_eq!(
-            map_msi_error(&msi::MsiError::Io(msi::error::IoContext::from_string(
-                "io".to_string()
-            ))),
-            MSI_ERROR_IO
-        );
-        assert_eq!(
-            map_msi_error(&msi::MsiError::InvalidCabSignature { found: [0; 4] }),
-            MSI_ERROR_CABINET
-        );
-        assert_eq!(
-            map_msi_error(&msi::MsiError::MissingTable {
-                name: "test".to_string()
-            }),
-            MSI_ERROR_DATABASE
-        );
-        assert_eq!(
-            map_msi_error(&msi::MsiError::WixLinker {
-                message: "err".to_string()
-            }),
-            MSI_ERROR_WIX
-        );
-    }
-
-    #[test]
-    fn test_map_msi_error_to_hresult_all() {
-        let errs = vec![
-            msi::MsiError::Io(msi::error::IoContext::from_string("io".to_string())),
-            msi::MsiError::InvalidArgument {
-                argument: String::new(),
-                reason: String::new(),
-            },
-            msi::MsiError::MissingTable {
-                name: String::new(),
-            },
-            msi::MsiError::FileNotFound {
-                path: String::new(),
-            },
-            msi::MsiError::Validation {
-                element: String::new(),
-                reason: String::new(),
-            },
-            msi::MsiError::Unsupported {
-                name: String::new(),
-            },
-            msi::MsiError::Sql {
-                message: String::new(),
-            },
-            msi::MsiError::InvalidCfbSignature { found: [0; 8] },
-            msi::MsiError::InvalidCfbClsid { found: [0; 16] },
-            msi::MsiError::InvalidCfbMinorVersion { found: 0 },
-            msi::MsiError::InvalidCfbMajorVersion { found: 0 },
-            msi::MsiError::InvalidCfbByteOrder { found: 0 },
-            msi::MsiError::InvalidCfbSectorShift {
-                major_version: 0,
-                shift: 0,
-            },
-            msi::MsiError::InvalidCfbMiniSectorShift { shift: 0 },
-            msi::MsiError::InvalidCfbReserved { found: [0; 6] },
-            msi::MsiError::InvalidCfbDirectorySectors {
-                major_version: 0,
-                count: 0,
-            },
-            msi::MsiError::InvalidCfbMiniStreamCutoff { cutoff: 0 },
-            msi::MsiError::InvalidSector {
-                sector: 0,
-                reason: String::new(),
-            },
-            msi::MsiError::SectorChainCycle { sector: 0 },
-            msi::MsiError::InvalidDirectoryEntry {
-                index: 0,
-                reason: String::new(),
-            },
-            msi::MsiError::StreamNotFound {
-                name: String::new(),
-            },
-            msi::MsiError::DuplicateDirectoryEntry {
-                name: String::new(),
-            },
-            msi::MsiError::CfbCorrupted {
-                offset: 0,
-                reason: String::new(),
-            },
-            msi::MsiError::InvalidStreamName {
-                name: String::new(),
-                reason: String::new(),
-            },
-            msi::MsiError::StreamSizeMismatch {
-                expected: 0,
-                actual: 0,
-            },
-            msi::MsiError::InvalidCabSignature { found: [0; 4] },
-            msi::MsiError::InvalidCabVersion { major: 0, minor: 0 },
-            msi::MsiError::InvalidCabChecksum {
-                expected: 0,
-                actual: 0,
-            },
-            msi::MsiError::InvalidCabData {
-                reason: String::new(),
-            },
-            msi::MsiError::MszipDecompressionFailed {
-                reason: String::new(),
-            },
-            msi::MsiError::MszipCompressionFailed {
-                reason: String::new(),
-            },
-            msi::MsiError::CabinetFileNotFound {
-                name: String::new(),
-            },
-            msi::MsiError::InvalidColumnType { raw: 0 },
-            msi::MsiError::InvalidStringPool {
-                reason: String::new(),
-            },
-            msi::MsiError::StringPoolIndexOutOfBounds { index: 0, max: 0 },
-            msi::MsiError::InvalidSummaryInfo {
-                reason: String::new(),
-            },
-            msi::MsiError::RecordLengthMismatch {
-                expected: 0,
-                actual: 0,
-            },
-            msi::MsiError::Preprocessor {
-                line: 0,
-                column: 0,
-                message: String::new(),
-            },
-            msi::MsiError::XmlParse {
-                line: 0,
-                column: 0,
-                message: String::new(),
-            },
-            msi::MsiError::WixCompiler {
-                element: String::new(),
-                message: String::new(),
-            },
-            msi::MsiError::InvalidWixObject {
-                reason: String::new(),
-            },
-            msi::MsiError::WixLinker {
-                message: String::new(),
-            },
-            msi::MsiError::WixExtension {
-                extension: String::new(),
-                message: String::new(),
-            },
-            msi::MsiError::ExtensionXmlParse {
-                extension: String::new(),
-                reason: String::new(),
-            },
-            msi::MsiError::LinkerPayloadError {
-                payload_id: String::new(),
-                reason: String::new(),
-            },
-            msi::MsiError::CustomActionBridgeError {
-                action: String::new(),
-                reason: String::new(),
-            },
-            msi::MsiError::IceValidation {
-                ice: String::new(),
-                message: String::new(),
-            },
-            msi::MsiError::ExecutionFailed {
-                action: String::new(),
-                return_code: 0,
-                message: String::new(),
-            },
-            msi::MsiError::RollbackFailed {
-                action: String::new(),
-                reason: String::new(),
-            },
-            msi::MsiError::TransactionStateMismatch {
-                expected: String::new(),
-                actual: String::new(),
-            },
-            msi::MsiError::DiskCostExceeded {
-                volume: String::new(),
-                required_bytes: 0,
-                available_bytes: 0,
-            },
-            msi::MsiError::CustomActionFailed {
-                action: String::new(),
-                reason: String::new(),
-            },
-            msi::MsiError::ScriptError {
-                opcode: String::new(),
-                reason: String::new(),
-            },
-            msi::MsiError::UiError {
-                dialog: String::new(),
-                control: String::new(),
-                reason: String::new(),
-            },
-            msi::MsiError::ScriptRuntimeError {
-                line: 0,
-                col: 0,
-                message: String::new(),
-            },
-            msi::MsiError::WorkerIpcError {
-                reason: String::new(),
-            },
-            msi::MsiError::BootHarnessError {
-                recipe: String::new(),
-                reason: String::new(),
-            },
-            msi::MsiError::ConsoleInitError {
-                device: String::new(),
-                reason: String::new(),
-            },
-            msi::MsiError::UkiPackageError {
-                reason: String::new(),
-            },
-            msi::MsiError::BlockDeviceError {
-                path: String::new(),
-                reason: String::new(),
-            },
-            msi::MsiError::PartitionError {
-                reason: String::new(),
-            },
-            msi::MsiError::FileSystemFormatError {
-                fs_type: String::new(),
-                reason: String::new(),
-            },
-            msi::MsiError::SysrootMountError {
-                path: String::new(),
-                reason: String::new(),
-            },
-            msi::MsiError::RegistryHiveError {
-                hive: String::new(),
-                reason: String::new(),
-            },
-            msi::MsiError::DriverServicingError {
-                inf: String::new(),
-                reason: String::new(),
-            },
-            msi::MsiError::BootloaderError {
-                target: String::new(),
-                reason: String::new(),
-            },
-            msi::MsiError::UnattendError {
-                reason: String::new(),
-            },
-            msi::MsiError::UnsupportedPlatform {
-                platform: String::new(),
-                reason: String::new(),
-            },
-            msi::MsiError::UnsupportedPlatformFeature {
-                feature: String::new(),
-                target_os: msi::platform::TargetOs::Windows,
-                reason: String::new(),
-            },
-            msi::MsiError::GuiError {
-                reason: String::new(),
-            },
-            msi::MsiError::NetworkConfigError {
-                reason: String::new(),
-            },
-            msi::MsiError::UserProvisioningError {
-                reason: String::new(),
-            },
-            msi::MsiError::LiveMediaError {
-                reason: String::new(),
-            },
-            msi::MsiError::BurnBundleError {
-                reason: String::new(),
-            },
-            msi::MsiError::Chainer(String::new()),
-            msi::MsiError::SqlProvisioning(String::new()),
-            msi::MsiError::ServiceConfiguration(String::new()),
-            msi::MsiError::InvalidArchitecture {
-                name: String::new(),
-            },
-            msi::MsiError::UnsupportedArchitecture { raw: String::new() },
-            msi::MsiError::ArchitectureMismatch {
-                expected: String::new(),
-                actual: String::new(),
-                context: String::new(),
-            },
-            msi::MsiError::InvalidBitness {
-                element: String::new(),
-                value: String::new(),
-            },
-            msi::MsiError::InvalidInstallerVersion {
-                version: 100,
-                architecture: String::new(),
-                minimum_required: 200,
-            },
-            msi::MsiError::InvalidSummaryTemplate {
-                template: String::new(),
-                reason: String::new(),
-            },
-            msi::MsiError::InvalidStorageClsid {
-                clsid: String::new(),
-            },
-            msi::MsiError::WimInvalidMagic { magic: [0; 8] },
-            msi::MsiError::WimChecksumMismatch {
-                expected: String::new(),
-                actual: String::new(),
-            },
-            msi::MsiError::WimDecompressionError {
-                algorithm: String::new(),
-                reason: String::new(),
-            },
-            msi::MsiError::WimXmlParseError {
-                reason: String::new(),
-            },
-            msi::MsiError::PhysicalLayoutError {
-                reason: String::new(),
-            },
-            msi::MsiError::DataIntegrityError {
-                reason: String::new(),
-            },
-            msi::MsiError::SystemConfigurationError(String::new()),
-            msi::MsiError::OdbcError(String::new()),
-            msi::MsiError::FontRegistrationError(String::new()),
-            msi::MsiError::SystemdError(String::new()),
-            msi::MsiError::LaunchdError(String::new()),
-            msi::MsiError::SmfError(String::new()),
-            msi::MsiError::RcError(String::new()),
-            msi::MsiError::IpcError(String::new()),
-            msi::MsiError::RegistryError(String::new()),
-            msi::MsiError::FileOperationError(String::new()),
-            msi::MsiError::OdbcConfigError(String::new()),
-            msi::MsiError::ComRpcError(String::new()),
-            msi::MsiError::MsiServerError(String::new()),
-            msi::MsiError::AssemblyError(String::new()),
-            msi::MsiError::SxSError(String::new()),
-            msi::MsiError::User32RenderError(String::new()),
-            msi::MsiError::DispatchBridgeError(String::new()),
-            msi::MsiError::ActiveXError(String::new()),
-            msi::MsiError::PatchApplyError(String::new()),
-            msi::MsiError::DeltaDecodeError(String::new()),
-            msi::MsiError::ActionExecutionError(String::new()),
-            msi::MsiError::LocatorError(String::new()),
-            msi::MsiError::AssemblyResolutionError(String::new()),
-            msi::MsiError::DatabaseMergeError(String::new()),
-            msi::MsiError::DatabaseExportError(String::new()),
-            msi::MsiError::SourceListError(String::new()),
-            msi::MsiError::AdvertisementError(String::new()),
-            msi::MsiError::PatchApplicationError(String::new()),
-            msi::MsiError::UiPreviewError(String::new()),
-            msi::MsiError::LoggingCallbackError(String::new()),
-            msi::MsiError::ComRegistrationError(String::new()),
-            msi::MsiError::IisConfigurationError(String::new()),
-            msi::MsiError::FirewallConfigError(String::new()),
-            msi::MsiError::UserManagementError(String::new()),
-            msi::MsiError::TransformConflict {
-                reason: String::new(),
-            },
-            msi::MsiError::InvalidTransform {
-                reason: String::new(),
-            },
-            msi::MsiError::PatchSuperseded(String::new()),
-            msi::MsiError::WrongPatchBaseline(String::new()),
-            msi::MsiError::InvalidPatchSequence(String::new()),
-            msi::MsiError::PatchXmlParse {
-                reason: String::new(),
-            },
-            msi::MsiError::PatchCorruptCab {
-                reason: String::new(),
-            },
-        ];
-        for err in &errs {
-            let _ = map_msi_error_to_hresult(err);
-            let _ = map_msi_error_to_lstatus(err);
-        }
-    }
-
-    #[test]
-    fn test_map_msi_error_to_hresult() {
-        assert_eq!(
-            map_msi_error_to_hresult(&msi::MsiError::InvalidArgument {
-                argument: "test".to_string(),
-                reason: "bad".to_string()
-            }),
-            E_INVALIDARG
-        );
-        assert_eq!(
-            map_msi_error_to_hresult(&msi::MsiError::CabinetFileNotFound {
-                name: "test".to_string(),
-            }),
-            STG_E_FILENOTFOUND
-        );
-        assert_eq!(
-            map_msi_error_to_hresult(&msi::MsiError::Io(msi::error::IoContext::from_string(
-                "io".to_string()
-            ))),
-            STG_E_READFAULT
-        );
-        assert_eq!(
-            map_msi_error_to_hresult(&msi::MsiError::Unsupported {
-                name: "test".to_string(),
-            }),
-            E_NOTIMPL
-        );
-        assert_eq!(
-            map_msi_error_to_hresult(&msi::MsiError::CabinetCompressionError {
-                cab: "test".to_string(),
-                reason: "fail".to_string()
-            }),
-            E_FAIL
-        );
-    }
-
-    #[test]
-    fn test_map_msi_error_to_lstatus() {
-        assert_eq!(
-            map_msi_error_to_lstatus(&msi::MsiError::InvalidArgument {
-                argument: "test".to_string(),
-                reason: "bad".to_string()
-            }),
-            crate::win32::ERROR_INVALID_PARAMETER
-        );
-        assert_eq!(
-            map_msi_error_to_lstatus(&msi::MsiError::CabinetFileNotFound {
-                name: "test".to_string(),
-            }),
-            crate::win32::ERROR_FILE_NOT_FOUND
-        );
-        assert_eq!(
-            map_msi_error_to_lstatus(&msi::MsiError::Io(msi::error::IoContext::from_string(
-                "io".to_string()
-            ))),
+        let io_err = msi::MsiError::from(std::io::Error::other("io"));
+        msi::check_eq!(map_msi_error(&io_err), MSI_ERROR_IO);
+        msi::check_eq!(map_msi_error_to_hresult(&io_err), STG_E_READFAULT);
+        msi::check_eq!(
+            map_msi_error_to_lstatus(&io_err),
             crate::win32::ERROR_OPEN_FAILED
         );
-        assert_eq!(
-            map_msi_error_to_lstatus(&msi::MsiError::Unsupported {
-                name: "test".to_string(),
-            }),
-            crate::win32::ERROR_NOT_SUPPORTED
-        );
-        assert_eq!(
-            map_msi_error_to_lstatus(&msi::MsiError::CabinetCompressionError {
-                cab: "test".to_string(),
-                reason: "fail".to_string()
-            }),
-            crate::win32::ERROR_INVALID_DATA
-        );
+        Ok(())
     }
 }

@@ -119,6 +119,10 @@ impl MsiLogQueue {
     ///
     /// * `capacity` - Max bounded capacity for the queue before blocking the producer.
     /// * `sink` - A callback or channel to receive formatted logs.
+    ///
+    /// # Returns
+    ///
+    /// Tuple of `(MsiLogQueue, JoinHandle<()>)` containing the producer queue handle and background worker thread [`JoinHandle`].
     #[must_use]
     pub fn new<F>(capacity: usize, mut sink: F) -> (Self, JoinHandle<()>)
     where
@@ -150,7 +154,7 @@ impl MsiLogQueue {
     /// Enqueues a message into the lock-free logging ring.
     ///
     /// # Errors
-    /// Returns `MsiError::LoggingCallbackError` if the queue is disconnected.
+    /// Returns [`MsiError::LoggingCallback`] if the logger is inactive or the queue is full/disconnected.
     ///
     /// # Arguments
     ///
@@ -162,15 +166,19 @@ impl MsiLogQueue {
     /// `Ok(())` when the message is queued.
     pub fn log(&self, mode: InstallLogMode, payload: &str) -> Result<()> {
         if !self.active.load(Ordering::Acquire) {
-            return Err(MsiError::LoggingCallbackError(
-                "Logger is inactive".to_string(),
-            ));
+            return Err(MsiError::LoggingCallback {
+                sink: "log_queue",
+                reason: "Logger is inactive".to_string(),
+            });
         }
 
         let msg = LogMessage::new(mode, payload);
-        self.sender.try_send(msg).map_err(|_| {
-            MsiError::LoggingCallbackError("Logging queue full or disconnected".to_string())
-        })
+        self.sender
+            .try_send(msg)
+            .map_err(|_| MsiError::LoggingCallback {
+                sink: "log_queue",
+                reason: "Logging queue full or disconnected".to_string(),
+            })
     }
 
     /// Signals the logging thread to flush and exit.
@@ -187,7 +195,7 @@ mod tests {
     fn test_logger_timeout_and_inactive() {
         let (sender, _receiver) = mpsc::channel();
         let (logger, handle) = MsiLogQueue::new(10, move |msg| {
-            let _ = sender.send(msg);
+            drop(sender.send(msg));
         });
 
         assert!(logger.log(InstallLogMode::Info, "hit 167").is_ok());
@@ -210,7 +218,7 @@ mod tests {
     fn test_logger_disconnected() {
         let (sender, _receiver) = mpsc::channel();
         let (logger, handle) = MsiLogQueue::new(10, move |msg| {
-            let _ = sender.send(msg);
+            drop(sender.send(msg));
         });
 
         assert!(logger.log(InstallLogMode::Info, "hit 188").is_ok());
@@ -251,24 +259,27 @@ mod tests {
     }
 
     #[test]
-    fn test_logging_queue() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    fn test_logging_queue() -> Result<()> {
         let (tx, rx) = mpsc::channel();
 
         let (queue, handle) = MsiLogQueue::new(100, move |formatted| {
-            let _ = tx.send(formatted);
+            drop(tx.send(formatted));
         });
 
         // Test normal logging
         queue.log(InstallLogMode::Verbose, "Test message")?;
 
-        let received = rx.recv_timeout(Duration::from_secs(1))?;
-        assert_eq!(received, "MSI (c) (XX:XX) [XX:XX:XX:XXX]: Test message\n");
+        let received = rx.recv_timeout(Duration::from_secs(1)).ok();
+        crate::check_eq!(
+            received.as_deref(),
+            Some("MSI (c) (XX:XX) [XX:XX:XX:XXX]: Test message\n")
+        );
 
         // Test shutdown
         queue.shutdown();
 
         // Wait for thread to exit
-        let _ = handle.join();
+        drop(handle.join());
         Ok(())
     }
 
@@ -281,7 +292,7 @@ mod tests {
         });
 
         // First one might succeed
-        let _ = queue.log(InstallLogMode::Info, "msg 1");
+        drop(queue.log(InstallLogMode::Info, "msg 1"));
 
         // Next ones will fill it quickly and then try_send will fail
         let mut full = false;

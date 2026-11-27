@@ -265,7 +265,7 @@ mod tests {
     #[test]
     fn test_extension_registry() {
         let mut registry = ExtensionRegistry::new();
-        let _ = ExtensionRegistry::default();
+        ExtensionRegistry::default();
         let mock: Arc<dyn WixExtension> = Arc::new(MockExtension);
         registry.register(Arc::clone(&mock));
 
@@ -297,7 +297,7 @@ mod tests {
 
         let all_exts: Vec<_> = registry.iter().collect();
         assert_eq!(all_exts.len(), 1);
-        assert_eq!(all_exts[0].id(), "MockExtension");
+        assert_eq!(all_exts.first().map(|e| e.id()), Some("MockExtension"));
 
         // Verify trait methods on MockExtension
         let xml_node = XmlNode {

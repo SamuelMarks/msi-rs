@@ -225,7 +225,7 @@ impl PathResolver {
     ///
     /// # Arguments
     ///
-    /// * `vendor` - The vendor value.
+    /// * `vendor` - Software vendor or manufacturer directory name.
     ///
     /// # Returns
     ///
@@ -240,7 +240,7 @@ impl PathResolver {
     ///
     /// # Arguments
     ///
-    /// * `home` - The home value.
+    /// * `home` - Current user home directory path used to resolve per-user folders.
     ///
     /// # Returns
     ///
@@ -372,7 +372,7 @@ impl PathResolver {
         if let Some(idx) = upper_path.rfind(r"\WINDOWS\SYSTEM32") {
             // Replace the last occurrence of SYSTEM32 (case insensitive) with SysWOW64
             let start = &path_str[..idx];
-            let end = &path_str[idx + 17..]; // len of "\WINDOWS\SYSTEM32"
+            let end = &path_str[idx.saturating_add(17)..]; // len of "\WINDOWS\SYSTEM32"
             return PathBuf::from(format!(r"{start}\Windows\SysWOW64{end}"));
         }
 
@@ -389,39 +389,38 @@ impl PathResolver {
     ///
     /// Absolute target platform [`PathBuf`].
     #[must_use]
-    #[allow(clippy::too_many_lines)]
     pub fn resolve(&self, dir_id: StandardDirectoryId) -> PathBuf {
         if let Some(ref sysroot) = self.sysroot {
             return self.resolve_offline_sysroot(dir_id, sysroot);
         }
 
-        match (self.target_os, dir_id) {
-            (_, StandardDirectoryId::TargetDir) => self.root_prefix.clone(),
+        match dir_id {
+            StandardDirectoryId::LocalAppDataFolder
+            | StandardDirectoryId::AppDataFolder
+            | StandardDirectoryId::DesktopFolder
+            | StandardDirectoryId::ProgramMenuFolder
+            | StandardDirectoryId::TempFolder => self.resolve_user_or_temp_dir(dir_id),
+            _ => self.resolve_system_dir(dir_id),
+        }
+    }
 
-            (TargetOs::Windows, StandardDirectoryId::WindowsFolder) => PathBuf::from(r"C:\Windows"),
-            (
-                TargetOs::Windows,
-                StandardDirectoryId::SystemFolder | StandardDirectoryId::System64Folder,
-            ) => PathBuf::from(r"C:\Windows\System32"),
-            (TargetOs::Windows, StandardDirectoryId::ProgramFilesFolder) => {
-                PathBuf::from(r"C:\Program Files (x86)")
-            }
-            (TargetOs::Windows, StandardDirectoryId::ProgramFiles64Folder) => {
-                PathBuf::from(r"C:\Program Files")
-            }
-            (TargetOs::Windows, StandardDirectoryId::CommonFilesFolder) => {
-                PathBuf::from(r"C:\Program Files\Common Files")
-            }
-            (TargetOs::Windows, StandardDirectoryId::CommonAppDataFolder) => {
-                PathBuf::from(r"C:\ProgramData").join(&self.product)
-            }
+    /// Resolves user-profile and temporary standard directories on the live target OS.
+    ///
+    /// # Arguments
+    ///
+    /// * `dir_id` - User-profile or temporary [`StandardDirectoryId`].
+    ///
+    /// # Returns
+    ///
+    /// Resolved host [`PathBuf`].
+    fn resolve_user_or_temp_dir(&self, dir_id: StandardDirectoryId) -> PathBuf {
+        match (self.target_os, dir_id) {
             (TargetOs::Windows, StandardDirectoryId::LocalAppDataFolder) => {
                 self.home_dir.join(r"AppData\Local").join(&self.product)
             }
             (TargetOs::Windows, StandardDirectoryId::AppDataFolder) => {
                 self.home_dir.join(r"AppData\Roaming").join(&self.product)
             }
-            (TargetOs::Windows, StandardDirectoryId::ProfilesFolder) => PathBuf::from(r"C:\Users"),
             (TargetOs::Windows | TargetOs::MacOs, StandardDirectoryId::DesktopFolder) => {
                 if self.per_machine && self.target_os == TargetOs::Windows {
                     PathBuf::from(r"C:\Users\Public\Desktop")
@@ -448,23 +447,6 @@ impl PathResolver {
                     || PathBuf::from(r"C:\Users\user\AppData\Local\Temp"),
                     PathBuf::from,
                 ),
-
-            (
-                TargetOs::MacOs,
-                StandardDirectoryId::ProgramFilesFolder | StandardDirectoryId::ProgramFiles64Folder,
-            ) => PathBuf::from("/Applications"),
-            (TargetOs::MacOs, StandardDirectoryId::CommonFilesFolder) => {
-                PathBuf::from("/Library/Application Support")
-            }
-            (
-                TargetOs::MacOs | TargetOs::FreeBsd,
-                StandardDirectoryId::SystemFolder | StandardDirectoryId::System64Folder,
-            ) => PathBuf::from("/usr/local/bin"),
-            (TargetOs::MacOs, StandardDirectoryId::WindowsFolder) => PathBuf::from("/Library"),
-            (TargetOs::MacOs, StandardDirectoryId::ProfilesFolder) => PathBuf::from("/Users"),
-            (TargetOs::MacOs, StandardDirectoryId::CommonAppDataFolder) => {
-                PathBuf::from("/Library/Application Support").join(&self.product)
-            }
             (TargetOs::MacOs, StandardDirectoryId::LocalAppDataFolder) => self
                 .home_dir
                 .join("Library/Application Support")
@@ -477,49 +459,6 @@ impl PathResolver {
                 .env_vars
                 .get("TMPDIR")
                 .map_or_else(|| PathBuf::from("/tmp"), PathBuf::from),
-
-            (
-                TargetOs::FreeBsd,
-                StandardDirectoryId::ProgramFilesFolder | StandardDirectoryId::ProgramFiles64Folder,
-            ) => self.vendor.as_ref().map_or_else(
-                || PathBuf::from("/usr/local"),
-                |v| PathBuf::from("/usr/local").join(v),
-            ),
-            (TargetOs::FreeBsd, StandardDirectoryId::CommonFilesFolder) => {
-                PathBuf::from("/usr/local/share")
-            }
-            (TargetOs::FreeBsd, StandardDirectoryId::CommonAppDataFolder) => {
-                PathBuf::from("/var/db").join(&self.product)
-            }
-
-            (
-                TargetOs::SunOs | TargetOs::Linux,
-                StandardDirectoryId::ProgramFilesFolder | StandardDirectoryId::ProgramFiles64Folder,
-            ) => self
-                .vendor
-                .as_ref()
-                .map_or_else(|| PathBuf::from("/opt"), |v| PathBuf::from("/opt").join(v)),
-            (TargetOs::SunOs | TargetOs::Linux, StandardDirectoryId::CommonFilesFolder) => {
-                PathBuf::from("/usr/share")
-            }
-            (
-                TargetOs::SunOs | TargetOs::Linux,
-                StandardDirectoryId::SystemFolder | StandardDirectoryId::System64Folder,
-            ) => PathBuf::from("/usr/bin"),
-            (TargetOs::SunOs, StandardDirectoryId::CommonAppDataFolder) => {
-                PathBuf::from("/etc/opt").join(&self.product)
-            }
-
-            // Linux CommonAppDataFolder
-            (TargetOs::Linux, StandardDirectoryId::CommonAppDataFolder) => {
-                PathBuf::from("/var/lib").join(&self.product)
-            }
-
-            // Linux/FreeBSD/SunOS WindowsFolder and ProfilesFolder
-            (_, StandardDirectoryId::WindowsFolder) => PathBuf::from("/etc"),
-            (_, StandardDirectoryId::ProfilesFolder) => PathBuf::from("/home"),
-
-            // Shared XDG user directories for Linux, FreeBSD, SunOS
             (_, StandardDirectoryId::LocalAppDataFolder) => {
                 self.env_vars.get("XDG_DATA_HOME").map_or_else(
                     || self.home_dir.join(".local/share").join(&self.product),
@@ -542,10 +481,94 @@ impl PathResolver {
                     |xdg_data| PathBuf::from(xdg_data).join("applications"),
                 )
             }
-            (_, StandardDirectoryId::TempFolder) => self
+            _ => self
                 .env_vars
                 .get("TMPDIR")
                 .map_or_else(|| PathBuf::from("/tmp"), PathBuf::from),
+        }
+    }
+
+    /// Resolves system-wide standard directories on the live target OS.
+    ///
+    /// # Arguments
+    ///
+    /// * `dir_id` - System-scoped [`StandardDirectoryId`].
+    ///
+    /// # Returns
+    ///
+    /// Resolved host [`PathBuf`].
+    fn resolve_system_dir(&self, dir_id: StandardDirectoryId) -> PathBuf {
+        match (self.target_os, dir_id) {
+            (_, StandardDirectoryId::TargetDir) => self.root_prefix.clone(),
+            (TargetOs::Windows, StandardDirectoryId::WindowsFolder) => PathBuf::from(r"C:\Windows"),
+            (
+                TargetOs::Windows,
+                StandardDirectoryId::SystemFolder | StandardDirectoryId::System64Folder,
+            ) => PathBuf::from(r"C:\Windows\System32"),
+            (TargetOs::Windows, StandardDirectoryId::ProgramFilesFolder) => {
+                PathBuf::from(r"C:\Program Files (x86)")
+            }
+            (TargetOs::Windows, StandardDirectoryId::ProgramFiles64Folder) => {
+                PathBuf::from(r"C:\Program Files")
+            }
+            (TargetOs::Windows, StandardDirectoryId::CommonFilesFolder) => {
+                PathBuf::from(r"C:\Program Files\Common Files")
+            }
+            (TargetOs::Windows, StandardDirectoryId::CommonAppDataFolder) => {
+                PathBuf::from(r"C:\ProgramData").join(&self.product)
+            }
+            (TargetOs::Windows, StandardDirectoryId::ProfilesFolder) => PathBuf::from(r"C:\Users"),
+            (
+                TargetOs::MacOs,
+                StandardDirectoryId::ProgramFilesFolder | StandardDirectoryId::ProgramFiles64Folder,
+            ) => PathBuf::from("/Applications"),
+            (TargetOs::MacOs, StandardDirectoryId::CommonFilesFolder) => {
+                PathBuf::from("/Library/Application Support")
+            }
+            (
+                TargetOs::MacOs | TargetOs::FreeBsd,
+                StandardDirectoryId::SystemFolder | StandardDirectoryId::System64Folder,
+            ) => PathBuf::from("/usr/local/bin"),
+            (TargetOs::MacOs, StandardDirectoryId::WindowsFolder) => PathBuf::from("/Library"),
+            (TargetOs::MacOs, StandardDirectoryId::ProfilesFolder) => PathBuf::from("/Users"),
+            (TargetOs::MacOs, StandardDirectoryId::CommonAppDataFolder) => {
+                PathBuf::from("/Library/Application Support").join(&self.product)
+            }
+            (
+                TargetOs::FreeBsd,
+                StandardDirectoryId::ProgramFilesFolder | StandardDirectoryId::ProgramFiles64Folder,
+            ) => self.vendor.as_ref().map_or_else(
+                || PathBuf::from("/usr/local"),
+                |v| PathBuf::from("/usr/local").join(v),
+            ),
+            (TargetOs::FreeBsd, StandardDirectoryId::CommonFilesFolder) => {
+                PathBuf::from("/usr/local/share")
+            }
+            (TargetOs::FreeBsd, StandardDirectoryId::CommonAppDataFolder) => {
+                PathBuf::from("/var/db").join(&self.product)
+            }
+            (
+                TargetOs::SunOs | TargetOs::Linux,
+                StandardDirectoryId::ProgramFilesFolder | StandardDirectoryId::ProgramFiles64Folder,
+            ) => self
+                .vendor
+                .as_ref()
+                .map_or_else(|| PathBuf::from("/opt"), |v| PathBuf::from("/opt").join(v)),
+            (TargetOs::SunOs | TargetOs::Linux, StandardDirectoryId::CommonFilesFolder) => {
+                PathBuf::from("/usr/share")
+            }
+            (
+                TargetOs::SunOs | TargetOs::Linux,
+                StandardDirectoryId::SystemFolder | StandardDirectoryId::System64Folder,
+            ) => PathBuf::from("/usr/bin"),
+            (TargetOs::SunOs, StandardDirectoryId::CommonAppDataFolder) => {
+                PathBuf::from("/etc/opt").join(&self.product)
+            }
+            (TargetOs::Linux, StandardDirectoryId::CommonAppDataFolder) => {
+                PathBuf::from("/var/lib").join(&self.product)
+            }
+            (_, StandardDirectoryId::WindowsFolder) => PathBuf::from("/etc"),
+            _ => PathBuf::from("/home"),
         }
     }
 
@@ -554,11 +577,11 @@ impl PathResolver {
     /// # Arguments
     ///
     /// * `dir_id` - Identifier of the dir.
-    /// * `sysroot` - The sysroot value.
+    /// * `sysroot` - Offline target root filesystem path.
     ///
     /// # Returns
     ///
-    /// Computed `PathBuf` value.
+    /// Resolved standard directory path rooted inside `sysroot`.
     fn resolve_offline_sysroot(&self, dir_id: StandardDirectoryId, sysroot: &Path) -> PathBuf {
         match (self.target_os, dir_id) {
             (_, StandardDirectoryId::TargetDir) => sysroot.to_path_buf(),
@@ -867,7 +890,7 @@ mod tests {
         );
 
         // Host OS detection
-        let _ = TargetOs::host();
+        std::hint::black_box(TargetOs::host());
     }
 
     /// Tests path resolution on Windows across all standard directory identifiers and temp overrides.

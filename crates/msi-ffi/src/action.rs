@@ -1,6 +1,6 @@
 //! C-ABI implementation of the Windows Installer Execution API for actions and sequences.
 
-use msi::execution::custom_action::MSIHANDLE;
+use crate::handles::RawMsiHandle;
 use std::ffi::c_char;
 
 /// Represents a 16-bit wide string sequence name from the FFI boundary.
@@ -44,9 +44,27 @@ pub struct ProductCodeA(pub *const c_char);
 pub struct ReinstallMode(pub u32);
 
 /// Shared helper executing a single action on an installation or database handle while persisting properties.
-fn execute_action_on_handle(h_install: MSIHANDLE, action_name: &str) -> u32 {
+fn execute_action_on_handle(h_install: RawMsiHandle, action_name: &str) -> u32 {
     crate::handles::with_handle_mut(h_install, |obj| {
         let res = match obj {
+            crate::handles::MsiObject::Session(sess) => {
+                let db = sess.database.clone().unwrap_or_default();
+                let mut txn = msi::execution::transaction::Transaction::new(
+                    db,
+                    sess.context.clone(),
+                    msi::execution::costing::DiskCostEngine::new(),
+                );
+                let r = {
+                    let mut dispatcher =
+                        msi::execution::dispatcher::ActionDispatcher::new(&mut txn);
+                    dispatcher.dispatch_action(action_name)
+                };
+                sess.context = txn.context().clone();
+                if let Some(ref mut session_db) = sess.database {
+                    session_db.sync_from_evaluation_context(&sess.context);
+                }
+                r
+            }
             crate::handles::MsiObject::Database(db_handle) => {
                 let ctx = db_handle.inner.to_evaluation_context();
                 let mut txn = msi::execution::transaction::Transaction::new(
@@ -82,7 +100,7 @@ fn execute_action_on_handle(h_install: MSIHANDLE, action_name: &str) -> u32 {
 }
 
 /// Shared helper executing a sequence table on an installation or database handle while persisting properties.
-fn execute_sequence_on_handle(h_install: MSIHANDLE, sequence_name: &str) -> u32 {
+fn execute_sequence_on_handle(h_install: RawMsiHandle, sequence_name: &str) -> u32 {
     crate::handles::with_handle_mut(h_install, |obj| match obj {
         crate::handles::MsiObject::Database(db_handle) => {
             let ctx = db_handle.inner.to_evaluation_context();
@@ -143,18 +161,21 @@ fn execute_sequence_on_handle(h_install: MSIHANDLE, sequence_name: &str) -> u32 
 #[cfg_attr(not(test), no_mangle)]
 #[inline(never)]
 #[must_use]
-pub unsafe extern "system" fn MsiDoActionW(h_install: MSIHANDLE, sz_action: ActionNameW) -> u32 {
+pub unsafe extern "system" fn MsiDoActionW(h_install: RawMsiHandle, sz_action: ActionNameW) -> u32 {
     std::panic::catch_unwind(|| {
-        if sz_action.0.is_null() {
-            return crate::win32::ERROR_INVALID_PARAMETER;
+        // SAFETY: Caller upholds the FFI pointer and buffer validity contract; null cases are checked.
+        unsafe {
+            if sz_action.0.is_null() {
+                return crate::win32::ERROR_INVALID_PARAMETER;
+            }
+
+            let action_name = match crate::win32::strings::lpcwstr_to_string(sz_action.0) {
+                Some(name) if !name.trim().is_empty() => name,
+                _ => return crate::win32::ERROR_INVALID_PARAMETER,
+            };
+
+            execute_action_on_handle(h_install, &action_name)
         }
-
-        let action_name = match crate::win32::strings::lpcwstr_to_string(sz_action.0) {
-            Some(name) if !name.trim().is_empty() => name,
-            _ => return crate::win32::ERROR_INVALID_PARAMETER,
-        };
-
-        execute_action_on_handle(h_install, &action_name)
     })
     .unwrap_or(crate::win32::ERROR_INSTALL_FAILURE)
 }
@@ -181,18 +202,21 @@ pub unsafe extern "system" fn MsiDoActionW(h_install: MSIHANDLE, sz_action: Acti
 #[cfg_attr(not(test), no_mangle)]
 #[inline(never)]
 #[must_use]
-pub unsafe extern "system" fn MsiDoActionA(h_install: MSIHANDLE, sz_action: ActionNameA) -> u32 {
+pub unsafe extern "system" fn MsiDoActionA(h_install: RawMsiHandle, sz_action: ActionNameA) -> u32 {
     std::panic::catch_unwind(|| {
-        if sz_action.0.is_null() {
-            return crate::win32::ERROR_INVALID_PARAMETER;
+        // SAFETY: Caller upholds the FFI pointer and buffer validity contract; null cases are checked.
+        unsafe {
+            if sz_action.0.is_null() {
+                return crate::win32::ERROR_INVALID_PARAMETER;
+            }
+
+            let action_name = match crate::win32::strings::lpcstr_to_string(sz_action.0) {
+                Some(name) if !name.trim().is_empty() => name,
+                _ => return crate::win32::ERROR_INVALID_PARAMETER,
+            };
+
+            execute_action_on_handle(h_install, &action_name)
         }
-
-        let action_name = match crate::win32::strings::lpcstr_to_string(sz_action.0) {
-            Some(name) if !name.trim().is_empty() => name,
-            _ => return crate::win32::ERROR_INVALID_PARAMETER,
-        };
-
-        execute_action_on_handle(h_install, &action_name)
     })
     .unwrap_or(crate::win32::ERROR_INSTALL_FAILURE)
 }
@@ -221,21 +245,24 @@ pub unsafe extern "system" fn MsiDoActionA(h_install: MSIHANDLE, sz_action: Acti
 #[inline(never)]
 #[must_use]
 pub unsafe extern "system" fn MsiSequenceW(
-    h_install: MSIHANDLE,
+    h_install: RawMsiHandle,
     sz_table: SequenceNameW,
     _i_sequence_mode: i32,
 ) -> u32 {
     std::panic::catch_unwind(|| {
-        if sz_table.0.is_null() {
-            return crate::win32::ERROR_INVALID_PARAMETER;
+        // SAFETY: Caller upholds the FFI pointer and buffer validity contract; null cases are checked.
+        unsafe {
+            if sz_table.0.is_null() {
+                return crate::win32::ERROR_INVALID_PARAMETER;
+            }
+
+            let sequence_name = match crate::win32::strings::lpcwstr_to_string(sz_table.0) {
+                Some(name) if !name.trim().is_empty() => name,
+                _ => return crate::win32::ERROR_INVALID_PARAMETER,
+            };
+
+            execute_sequence_on_handle(h_install, &sequence_name)
         }
-
-        let sequence_name = match crate::win32::strings::lpcwstr_to_string(sz_table.0) {
-            Some(name) if !name.trim().is_empty() => name,
-            _ => return crate::win32::ERROR_INVALID_PARAMETER,
-        };
-
-        execute_sequence_on_handle(h_install, &sequence_name)
     })
     .unwrap_or(crate::win32::ERROR_INSTALL_FAILURE)
 }
@@ -264,21 +291,24 @@ pub unsafe extern "system" fn MsiSequenceW(
 #[inline(never)]
 #[must_use]
 pub unsafe extern "system" fn MsiSequenceA(
-    h_install: MSIHANDLE,
+    h_install: RawMsiHandle,
     sz_table: SequenceNameA,
     _i_sequence_mode: i32,
 ) -> u32 {
     std::panic::catch_unwind(|| {
-        if sz_table.0.is_null() {
-            return crate::win32::ERROR_INVALID_PARAMETER;
+        // SAFETY: Caller upholds the FFI pointer and buffer validity contract; null cases are checked.
+        unsafe {
+            if sz_table.0.is_null() {
+                return crate::win32::ERROR_INVALID_PARAMETER;
+            }
+
+            let sequence_name = match crate::win32::strings::lpcstr_to_string(sz_table.0) {
+                Some(name) if !name.trim().is_empty() => name,
+                _ => return crate::win32::ERROR_INVALID_PARAMETER,
+            };
+
+            execute_sequence_on_handle(h_install, &sequence_name)
         }
-
-        let sequence_name = match crate::win32::strings::lpcstr_to_string(sz_table.0) {
-            Some(name) if !name.trim().is_empty() => name,
-            _ => return crate::win32::ERROR_INVALID_PARAMETER,
-        };
-
-        execute_sequence_on_handle(h_install, &sequence_name)
     })
     .unwrap_or(crate::win32::ERROR_INSTALL_FAILURE)
 }
@@ -349,11 +379,14 @@ pub unsafe extern "system" fn MsiConfigureProductW(
     e_install_state: i32,
 ) -> u32 {
     std::panic::catch_unwind(|| {
-        configure_product_inner(
-            crate::win32::strings::lpcwstr_to_string(sz_product.0),
-            i_install_level,
-            e_install_state,
-        )
+        // SAFETY: Caller upholds the FFI pointer and buffer validity contract; null cases are checked.
+        unsafe {
+            configure_product_inner(
+                crate::win32::strings::lpcwstr_to_string(sz_product.0),
+                i_install_level,
+                e_install_state,
+            )
+        }
     })
     .unwrap_or(1603)
 }
@@ -386,11 +419,14 @@ pub unsafe extern "system" fn MsiConfigureProductA(
     e_install_state: i32,
 ) -> u32 {
     std::panic::catch_unwind(|| {
-        configure_product_inner(
-            crate::win32::strings::lpcstr_to_string(sz_product.0),
-            i_install_level,
-            e_install_state,
-        )
+        // SAFETY: Caller upholds the FFI pointer and buffer validity contract; null cases are checked.
+        unsafe {
+            configure_product_inner(
+                crate::win32::strings::lpcstr_to_string(sz_product.0),
+                i_install_level,
+                e_install_state,
+            )
+        }
     })
     .unwrap_or(1603)
 }
@@ -421,10 +457,13 @@ pub unsafe extern "system" fn MsiReinstallProductW(
     sz_reinstall_mode: ReinstallMode,
 ) -> u32 {
     std::panic::catch_unwind(|| {
-        reinstall_product_inner(
-            crate::win32::strings::lpcwstr_to_string(sz_product.0),
-            sz_reinstall_mode,
-        )
+        // SAFETY: Caller upholds the FFI pointer and buffer validity contract; null cases are checked.
+        unsafe {
+            reinstall_product_inner(
+                crate::win32::strings::lpcwstr_to_string(sz_product.0),
+                sz_reinstall_mode,
+            )
+        }
     })
     .unwrap_or(1603)
 }
@@ -455,10 +494,13 @@ pub unsafe extern "system" fn MsiReinstallProductA(
     sz_reinstall_mode: ReinstallMode,
 ) -> u32 {
     std::panic::catch_unwind(|| {
-        reinstall_product_inner(
-            crate::win32::strings::lpcstr_to_string(sz_product.0),
-            sz_reinstall_mode,
-        )
+        // SAFETY: Caller upholds the FFI pointer and buffer validity contract; null cases are checked.
+        unsafe {
+            reinstall_product_inner(
+                crate::win32::strings::lpcstr_to_string(sz_product.0),
+                sz_reinstall_mode,
+            )
+        }
     })
     .unwrap_or(1603)
 }
@@ -466,7 +508,6 @@ pub unsafe extern "system" fn MsiReinstallProductA(
 /// Win32 GUID representation.
 #[repr(C)]
 #[derive(Debug)]
-#[allow(non_snake_case)]
 pub struct GUID {
     /// Data1
     pub Data1: u32,
@@ -498,7 +539,6 @@ pub struct GUID {
 /// `guid` must be a valid pointer to a [`GUID`] or null.
 #[cfg_attr(not(test), no_mangle)]
 #[inline(never)]
-#[allow(non_snake_case)]
 #[must_use]
 pub unsafe extern "C" fn __wine_msi_call_dll_function(client_pid: u32, guid: *const GUID) -> u32 {
     std::panic::catch_unwind(|| {
@@ -532,8 +572,6 @@ pub unsafe extern "C" fn __wine_msi_call_dll_function(client_pid: u32, guid: *co
 }
 
 #[cfg(test)]
-#[allow(clippy::too_many_lines)]
-#[allow(clippy::cognitive_complexity)]
 mod tests {
     use super::*;
     use std::ptr;
@@ -544,36 +582,61 @@ mod tests {
         let dummy_a = [100_i32, 0];
 
         assert_eq!(
-            unsafe { MsiDoActionW(9999, ActionNameW(dummy_w.as_ptr())) },
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
+            unsafe { MsiDoActionW(RawMsiHandle::from_raw(9999), ActionNameW(dummy_w.as_ptr())) },
             6
         );
         assert_eq!(
-            unsafe { MsiDoActionA(9999, ActionNameA(dummy_a.as_ptr().cast())) },
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
+            unsafe {
+                MsiDoActionA(
+                    RawMsiHandle::from_raw(9999),
+                    ActionNameA(dummy_a.as_ptr().cast()),
+                )
+            },
             6
         );
         assert_eq!(
-            unsafe { MsiSequenceW(9999, SequenceNameW(dummy_w.as_ptr()), 0) },
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
+            unsafe {
+                MsiSequenceW(
+                    RawMsiHandle::from_raw(9999),
+                    SequenceNameW(dummy_w.as_ptr()),
+                    0,
+                )
+            },
             6
         );
         assert_eq!(
-            unsafe { MsiSequenceA(9999, SequenceNameA(dummy_a.as_ptr().cast()), 0) },
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
+            unsafe {
+                MsiSequenceA(
+                    RawMsiHandle::from_raw(9999),
+                    SequenceNameA(dummy_a.as_ptr().cast()),
+                    0,
+                )
+            },
             6
         );
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe { MsiConfigureProductW(ProductCodeW(dummy_w.as_ptr()), InstallLevel(9999), 0) },
             0
         );
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe {
                 MsiConfigureProductA(ProductCodeA(dummy_a.as_ptr().cast()), InstallLevel(9999), 0)
             },
             0
         );
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe { MsiReinstallProductW(ProductCodeW(dummy_w.as_ptr()), ReinstallMode(9999)) },
             0
         );
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe {
                 MsiReinstallProductA(ProductCodeA(dummy_a.as_ptr().cast()), ReinstallMode(9999))
             },
@@ -581,210 +644,165 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_msi_action_stubs() {
-        assert_eq!(unsafe { MsiDoActionW(0, ActionNameW(ptr::null())) }, 87);
-        assert_eq!(unsafe { MsiDoActionA(0, ActionNameA(ptr::null())) }, 87);
-        assert_eq!(
-            unsafe { MsiSequenceW(0, SequenceNameW(ptr::null()), 0) },
-            87
-        );
-        assert_eq!(
-            unsafe { MsiSequenceA(0, SequenceNameA(ptr::null()), 0) },
-            87
-        );
-
+    /// Exercises null-pointer and invalid UTF-8/UTF-16 string rejection across `MsiDoAction*`, `MsiSequence*`, `MsiConfigureProduct*`, and `MsiReinstallProduct*`.
+    fn assert_action_null_and_invalid_string_errors() {
         let guid = GUID {
             Data1: 0,
             Data2: 0,
             Data3: 0,
             Data4: [0; 8],
         };
-        assert_eq!(
-            unsafe { __wine_msi_call_dll_function(1234, &raw const guid) },
-            0
-        );
-        assert_eq!(
-            unsafe { __wine_msi_call_dll_function(0, &raw const guid) },
-            87
-        );
-        assert_eq!(
-            unsafe { __wine_msi_call_dll_function(1234, ptr::null()) },
-            87
-        );
-
-        assert_eq!(
-            unsafe { MsiConfigureProductW(ProductCodeW(ptr::null()), InstallLevel(0), 0) },
-            87
-        );
-        assert_eq!(
-            unsafe { MsiConfigureProductA(ProductCodeA(ptr::null()), InstallLevel(0), 0) },
-            87
-        );
-        assert_eq!(
-            unsafe { MsiReinstallProductW(ProductCodeW(ptr::null()), ReinstallMode(0)) },
-            87
-        );
-        assert_eq!(
-            unsafe { MsiReinstallProductA(ProductCodeA(ptr::null()), ReinstallMode(0)) },
-            87
-        );
-
-        let dummy_w = [u16::from(b'A'), 0];
-        let dummy_a = [i32::from(b'A'), 0];
-        let invalid_w = [0xD800, 0];
+        let invalid_w = [0xD800_u16, 0];
         let invalid_a = [i32::from(0xFF_u8), 0];
-
-        // Invalid strings should yield 87 (ERROR_INVALID_PARAMETER)
-        assert_eq!(
-            unsafe { MsiDoActionW(0, ActionNameW(invalid_w.as_ptr())) },
-            87
-        );
-        assert_eq!(
-            unsafe { MsiDoActionA(0, ActionNameA(invalid_a.as_ptr().cast())) },
-            87
-        );
-        assert_eq!(
-            unsafe { MsiSequenceW(0, SequenceNameW(invalid_w.as_ptr()), 0) },
-            87
-        );
-        assert_eq!(
-            unsafe { MsiSequenceA(0, SequenceNameA(invalid_a.as_ptr().cast()), 0) },
-            87
-        );
-        assert_eq!(
-            unsafe { MsiConfigureProductW(ProductCodeW(invalid_w.as_ptr()), InstallLevel(0), 0) },
-            87
-        );
-        assert_eq!(
-            unsafe {
-                MsiConfigureProductA(ProductCodeA(invalid_a.as_ptr().cast()), InstallLevel(0), 0)
-            },
-            87
-        );
-        assert_eq!(
-            unsafe { MsiReinstallProductW(ProductCodeW(invalid_w.as_ptr()), ReinstallMode(0)) },
-            87
-        );
-        assert_eq!(
-            unsafe {
-                MsiReinstallProductA(ProductCodeA(invalid_a.as_ptr().cast()), ReinstallMode(0))
-            },
-            87
-        );
-
-        assert_eq!(
-            unsafe { MsiDoActionW(0, ActionNameW(dummy_w.as_ptr())) },
-            6 // ERROR_INVALID_HANDLE
-        );
-        assert_eq!(
-            unsafe { MsiDoActionA(0, ActionNameA(dummy_a.as_ptr().cast())) },
-            6 // ERROR_INVALID_HANDLE
-        );
-        assert_eq!(
-            unsafe { MsiSequenceW(0, SequenceNameW(dummy_w.as_ptr()), 0) },
-            6 // ERROR_INVALID_HANDLE
-        );
-        assert_eq!(
-            unsafe { MsiSequenceA(0, SequenceNameA(dummy_a.as_ptr().cast()), 0) },
-            6 // ERROR_INVALID_HANDLE
-        );
-
-        // MsiConfigureProduct valid calls
-        assert_eq!(
-            unsafe { MsiConfigureProductW(ProductCodeW(dummy_w.as_ptr()), InstallLevel(0), 0) },
-            0
-        );
-        assert_eq!(
-            unsafe { MsiConfigureProductW(ProductCodeW(dummy_w.as_ptr()), InstallLevel(0), 2) },
-            0
-        );
-        assert_eq!(
-            unsafe { MsiConfigureProductW(ProductCodeW(dummy_w.as_ptr()), InstallLevel(0), 5) },
-            0
-        );
-        assert_eq!(
-            unsafe {
-                MsiConfigureProductA(ProductCodeA(dummy_a.as_ptr().cast()), InstallLevel(0), 0)
-            },
-            0
-        );
-        assert_eq!(
-            unsafe {
-                MsiConfigureProductA(ProductCodeA(dummy_a.as_ptr().cast()), InstallLevel(0), 2)
-            },
-            0
-        );
-        assert_eq!(
-            unsafe {
-                MsiConfigureProductA(ProductCodeA(dummy_a.as_ptr().cast()), InstallLevel(0), 5)
-            },
-            0
-        );
-
-        // MsiReinstallProduct valid calls
-        assert_eq!(
-            unsafe { MsiReinstallProductW(ProductCodeW(dummy_w.as_ptr()), ReinstallMode(0)) },
-            0
-        );
-        assert_eq!(
-            unsafe {
-                MsiReinstallProductA(ProductCodeA(dummy_a.as_ptr().cast()), ReinstallMode(0))
-            },
-            0
-        );
-
-        // empty string testing for errors propagating from configure_product / reinstall_product
         let empty_w = [0_u16];
         let empty_a = [0_i32];
-        assert_eq!(
-            unsafe { MsiConfigureProductW(ProductCodeW(empty_w.as_ptr()), InstallLevel(0), 0) },
-            87
-        );
-        assert_eq!(
-            unsafe {
-                MsiConfigureProductA(ProductCodeA(empty_a.as_ptr().cast()), InstallLevel(0), 0)
+
+        // SAFETY: Null pointers, invalid UTF-8/UTF-16 buffers, and empty strings are rejected by FFI guards before dereference.
+        unsafe {
+            assert_eq!(
+                MsiDoActionW(RawMsiHandle::NULL, ActionNameW(ptr::null())),
+                87
+            );
+            assert_eq!(
+                MsiDoActionA(RawMsiHandle::NULL, ActionNameA(ptr::null())),
+                87
+            );
+            assert_eq!(
+                MsiSequenceW(RawMsiHandle::NULL, SequenceNameW(ptr::null()), 0),
+                87
+            );
+            assert_eq!(
+                MsiSequenceA(RawMsiHandle::NULL, SequenceNameA(ptr::null()), 0),
+                87
+            );
+
+            assert_eq!(__wine_msi_call_dll_function(1234, &raw const guid), 0);
+            assert_eq!(__wine_msi_call_dll_function(0, &raw const guid), 87);
+            assert_eq!(__wine_msi_call_dll_function(1234, ptr::null()), 87);
+
+            assert_eq!(
+                MsiConfigureProductW(ProductCodeW(ptr::null()), InstallLevel(0), 0),
+                87
+            );
+            assert_eq!(
+                MsiConfigureProductA(ProductCodeA(ptr::null()), InstallLevel(0), 0),
+                87
+            );
+            assert_eq!(
+                MsiReinstallProductW(ProductCodeW(ptr::null()), ReinstallMode(0)),
+                87
+            );
+            assert_eq!(
+                MsiReinstallProductA(ProductCodeA(ptr::null()), ReinstallMode(0)),
+                87
+            );
+
+            assert_eq!(
+                MsiDoActionW(RawMsiHandle::NULL, ActionNameW(invalid_w.as_ptr())),
+                87
+            );
+            assert_eq!(
+                MsiDoActionA(RawMsiHandle::NULL, ActionNameA(invalid_a.as_ptr().cast())),
+                87
+            );
+            assert_eq!(
+                MsiSequenceW(RawMsiHandle::NULL, SequenceNameW(invalid_w.as_ptr()), 0),
+                87
+            );
+            assert_eq!(
+                MsiSequenceA(
+                    RawMsiHandle::NULL,
+                    SequenceNameA(invalid_a.as_ptr().cast()),
+                    0
+                ),
+                87
+            );
+            assert_eq!(
+                MsiConfigureProductW(ProductCodeW(invalid_w.as_ptr()), InstallLevel(0), 0),
+                87
+            );
+            assert_eq!(
+                MsiConfigureProductA(ProductCodeA(invalid_a.as_ptr().cast()), InstallLevel(0), 0),
+                87
+            );
+            assert_eq!(
+                MsiReinstallProductW(ProductCodeW(invalid_w.as_ptr()), ReinstallMode(0)),
+                87
+            );
+            assert_eq!(
+                MsiReinstallProductA(ProductCodeA(invalid_a.as_ptr().cast()), ReinstallMode(0)),
+                87
+            );
+
+            assert_eq!(
+                MsiConfigureProductW(ProductCodeW(empty_w.as_ptr()), InstallLevel(0), 0),
+                87
+            );
+            assert_eq!(
+                MsiConfigureProductA(ProductCodeA(empty_a.as_ptr().cast()), InstallLevel(0), 0),
+                87
+            );
+            assert_eq!(
+                MsiReinstallProductW(ProductCodeW(empty_w.as_ptr()), ReinstallMode(0)),
+                87
+            );
+            assert_eq!(
+                MsiReinstallProductA(ProductCodeA(empty_a.as_ptr().cast()), ReinstallMode(0)),
+                87
+            );
+        }
+    }
+
+    /// Exercises non-session `Record` handle and whitespace rejection on `MsiDoAction*` and `MsiSequence*`.
+    fn assert_action_record_handle_errors(dummy_w: &[u16], dummy_a: &[i32]) {
+        let record_handle = crate::handles::alloc_handle(crate::handles::MsiObject::Record(
+            crate::types::MsiRecordHandle {
+                inner: msi::database::tables::record::Record::new(),
             },
-            87
-        );
-        assert_eq!(
-            unsafe { MsiReinstallProductW(ProductCodeW(empty_w.as_ptr()), ReinstallMode(0)) },
-            87
-        );
-        assert_eq!(
-            unsafe {
-                MsiReinstallProductA(ProductCodeA(empty_a.as_ptr().cast()), ReinstallMode(0))
-            },
-            87
-        );
+        ));
+        let ws_w: Vec<u16> = "   \0".encode_utf16().collect();
+        let ws_a = b"   \0";
+        // SAFETY: Valid NUL-terminated strings passed with `record_handle` to verify handle-type and whitespace checks.
+        unsafe {
+            assert_eq!(
+                MsiDoActionW(record_handle, ActionNameW(dummy_w.as_ptr())),
+                6
+            );
+            assert_eq!(
+                MsiDoActionA(record_handle, ActionNameA(dummy_a.as_ptr().cast())),
+                6
+            );
+            assert_eq!(
+                MsiSequenceW(record_handle, SequenceNameW(dummy_w.as_ptr()), 0),
+                6
+            );
+            assert_eq!(
+                MsiSequenceA(record_handle, SequenceNameA(dummy_a.as_ptr().cast()), 0),
+                6
+            );
 
-        // Test with valid handle
-        let handle =
-            msi::execution::transaction::MultiPackageTransactionManager::begin_transaction("t")
-                .map_or(0, |mgr| {
-                    crate::handles::alloc_handle(crate::handles::MsiObject::Transaction(Box::new(
-                        crate::types::MsiTransactionHandle { inner: mgr },
-                    )))
-                });
+            assert_eq!(
+                MsiDoActionW(record_handle, ActionNameW(ws_w.as_ptr())),
+                crate::win32::ERROR_INVALID_PARAMETER
+            );
+            assert_eq!(
+                MsiDoActionA(record_handle, ActionNameA(ws_a.as_ptr().cast())),
+                crate::win32::ERROR_INVALID_PARAMETER
+            );
+            assert_eq!(
+                MsiSequenceW(record_handle, SequenceNameW(ws_w.as_ptr()), 0),
+                crate::win32::ERROR_INVALID_PARAMETER
+            );
+            assert_eq!(
+                MsiSequenceA(record_handle, SequenceNameA(ws_a.as_ptr().cast()), 0),
+                crate::win32::ERROR_INVALID_PARAMETER
+            );
+        }
+        assert!(crate::handles::close_handle(record_handle));
+    }
 
-        assert_eq!(
-            unsafe { MsiDoActionW(handle, ActionNameW(dummy_w.as_ptr())) },
-            0
-        );
-        assert_eq!(
-            unsafe { MsiDoActionA(handle, ActionNameA(dummy_a.as_ptr().cast())) },
-            0
-        );
-        assert_eq!(
-            unsafe { MsiSequenceW(handle, SequenceNameW(dummy_w.as_ptr()), 0) },
-            1603
-        );
-        assert_eq!(
-            unsafe { MsiSequenceA(handle, SequenceNameA(dummy_a.as_ptr().cast()), 0) },
-            1603
-        );
-
-        // Test error propagation via Type 19 Error CustomAction and real sequence execution
+    /// Exercises `MsiDoAction*` and `MsiSequence*` against a live `Database` handle and non-session `Record` handle.
+    fn assert_action_database_and_record_handles(tx_handle: u32, dummy_w: &[u16], dummy_a: &[i32]) {
         let mut db = msi::wix::linker::LinkedDatabase::default();
         db.add_record(
             "CustomAction",
@@ -812,78 +830,158 @@ mod tests {
 
         let abort_w: Vec<u16> = "AbortCA".encode_utf16().chain(std::iter::once(0)).collect();
         let abort_a = b"AbortCA\0";
-        assert_eq!(
-            unsafe { MsiDoActionW(db_handle, ActionNameW(abort_w.as_ptr())) },
-            1603
-        );
-        assert_eq!(
-            unsafe { MsiDoActionA(db_handle, ActionNameA(abort_a.as_ptr().cast())) },
-            1603
-        );
-        assert_eq!(
-            unsafe { MsiDoActionW(db_handle, ActionNameW(dummy_w.as_ptr())) },
-            0
-        );
-        assert_eq!(
-            unsafe { MsiDoActionA(db_handle, ActionNameA(dummy_a.as_ptr().cast())) },
-            0
-        );
-
         let ies_w: Vec<u16> = "InstallExecuteSequence"
             .encode_utf16()
             .chain(std::iter::once(0))
             .collect();
         let ies_a = b"InstallExecuteSequence\0";
-        assert_eq!(
-            unsafe { MsiSequenceW(db_handle, SequenceNameW(ies_w.as_ptr()), 0) },
-            0
-        );
-        assert_eq!(
-            unsafe { MsiSequenceA(db_handle, SequenceNameA(ies_a.as_ptr().cast()), 0) },
-            0
-        );
-        assert_eq!(
-            unsafe { MsiSequenceW(db_handle, SequenceNameW(dummy_w.as_ptr()), 0) },
-            1603
-        );
-        assert_eq!(
-            unsafe { MsiSequenceA(db_handle, SequenceNameA(dummy_a.as_ptr().cast()), 0) },
-            1603
-        );
-        assert_eq!(
-            unsafe { MsiSequenceW(handle, SequenceNameW(ies_w.as_ptr()), 0) },
-            0
-        );
-        assert_eq!(
-            unsafe { MsiSequenceA(handle, SequenceNameA(ies_a.as_ptr().cast()), 0) },
-            0
-        );
-        let _ = crate::handles::close_handle(db_handle);
 
-        // Test with non-transaction handle
-        let record = crate::types::MsiRecordHandle {
-            inner: msi::database::tables::record::Record::new(),
-        };
-        let record_handle = crate::handles::alloc_handle(crate::handles::MsiObject::Record(record));
+        // SAFETY: All NUL-terminated UTF-16 and ASCII buffers remain live for the duration of each FFI call.
+        unsafe {
+            assert_eq!(MsiDoActionW(db_handle, ActionNameW(abort_w.as_ptr())), 1603);
+            assert_eq!(
+                MsiDoActionA(db_handle, ActionNameA(abort_a.as_ptr().cast())),
+                1603
+            );
+            assert_eq!(MsiDoActionW(db_handle, ActionNameW(dummy_w.as_ptr())), 0);
+            assert_eq!(
+                MsiDoActionA(db_handle, ActionNameA(dummy_a.as_ptr().cast())),
+                0
+            );
 
-        assert_eq!(
-            unsafe { MsiDoActionW(record_handle, ActionNameW(dummy_w.as_ptr())) },
-            6
-        ); // ERROR_INVALID_HANDLE
-        assert_eq!(
-            unsafe { MsiDoActionA(record_handle, ActionNameA(dummy_a.as_ptr().cast())) },
-            6
-        );
-        assert_eq!(
-            unsafe { MsiSequenceW(record_handle, SequenceNameW(dummy_w.as_ptr()), 0) },
-            6
-        );
-        assert_eq!(
-            unsafe { MsiSequenceA(record_handle, SequenceNameA(dummy_a.as_ptr().cast()), 0) },
-            6
-        );
+            assert_eq!(MsiSequenceW(db_handle, SequenceNameW(ies_w.as_ptr()), 0), 0);
+            assert_eq!(
+                MsiSequenceA(db_handle, SequenceNameA(ies_a.as_ptr().cast()), 0),
+                0
+            );
+            assert_eq!(
+                MsiSequenceW(db_handle, SequenceNameW(dummy_w.as_ptr()), 0),
+                1603
+            );
+            assert_eq!(
+                MsiSequenceA(db_handle, SequenceNameA(dummy_a.as_ptr().cast()), 0),
+                1603
+            );
+            assert_eq!(
+                MsiSequenceW(
+                    RawMsiHandle::from_raw(tx_handle),
+                    SequenceNameW(ies_w.as_ptr()),
+                    0
+                ),
+                0
+            );
+            assert_eq!(
+                MsiSequenceA(
+                    RawMsiHandle::from_raw(tx_handle),
+                    SequenceNameA(ies_a.as_ptr().cast()),
+                    0
+                ),
+                0
+            );
+        }
+        assert!(crate::handles::close_handle(db_handle));
+        assert_action_record_handle_errors(dummy_w, dummy_a);
+    }
 
-        let _ = crate::handles::close_handle(record_handle);
-        let _ = crate::handles::close_handle(handle);
+    /// Tests Win32 action dispatch, sequence execution, and product configuration/reinstall FFI exports.
+    #[test]
+    fn test_msi_action_stubs() {
+        assert_action_null_and_invalid_string_errors();
+
+        let dummy_w = [u16::from(b'A'), 0];
+        let dummy_a = [i32::from(b'A'), 0];
+
+        // SAFETY: Valid NUL-terminated UTF-16 and ASCII buffers passed to Win32 FFI functions.
+        unsafe {
+            assert_eq!(
+                MsiDoActionW(RawMsiHandle::NULL, ActionNameW(dummy_w.as_ptr())),
+                6
+            );
+            assert_eq!(
+                MsiDoActionA(RawMsiHandle::NULL, ActionNameA(dummy_a.as_ptr().cast())),
+                6
+            );
+            assert_eq!(
+                MsiSequenceW(RawMsiHandle::NULL, SequenceNameW(dummy_w.as_ptr()), 0),
+                6
+            );
+            assert_eq!(
+                MsiSequenceA(
+                    RawMsiHandle::NULL,
+                    SequenceNameA(dummy_a.as_ptr().cast()),
+                    0
+                ),
+                6
+            );
+
+            for state in [0, 2, 5] {
+                assert_eq!(
+                    MsiConfigureProductW(ProductCodeW(dummy_w.as_ptr()), InstallLevel(0), state),
+                    0
+                );
+                assert_eq!(
+                    MsiConfigureProductA(
+                        ProductCodeA(dummy_a.as_ptr().cast()),
+                        InstallLevel(0),
+                        state
+                    ),
+                    0
+                );
+            }
+            assert_eq!(
+                MsiReinstallProductW(ProductCodeW(dummy_w.as_ptr()), ReinstallMode(0)),
+                0
+            );
+            assert_eq!(
+                MsiReinstallProductA(ProductCodeA(dummy_a.as_ptr().cast()), ReinstallMode(0)),
+                0
+            );
+        }
+
+        let handle =
+            msi::execution::transaction::MultiPackageTransactionManager::begin_transaction("t")
+                .map_or(0, |mgr| {
+                    crate::handles::alloc_handle(crate::handles::MsiObject::Transaction(Box::new(
+                        crate::types::MsiTransactionHandle { inner: mgr },
+                    )))
+                    .as_u32()
+                });
+
+        // SAFETY: Valid transaction handle and NUL-terminated strings passed to `MsiDoAction*` and `MsiSequence*`.
+        unsafe {
+            assert_eq!(
+                MsiDoActionW(
+                    RawMsiHandle::from_raw(handle),
+                    ActionNameW(dummy_w.as_ptr())
+                ),
+                0
+            );
+            assert_eq!(
+                MsiDoActionA(
+                    RawMsiHandle::from_raw(handle),
+                    ActionNameA(dummy_a.as_ptr().cast())
+                ),
+                0
+            );
+            assert_eq!(
+                MsiSequenceW(
+                    RawMsiHandle::from_raw(handle),
+                    SequenceNameW(dummy_w.as_ptr()),
+                    0
+                ),
+                1603
+            );
+            assert_eq!(
+                MsiSequenceA(
+                    RawMsiHandle::from_raw(handle),
+                    SequenceNameA(dummy_a.as_ptr().cast()),
+                    0
+                ),
+                1603
+            );
+        }
+
+        assert_action_database_and_record_handles(handle, &dummy_w, &dummy_a);
+        assert!(crate::handles::close_handle(RawMsiHandle::from_raw(handle)));
     }
 }

@@ -32,11 +32,15 @@ fn is_elevated_impl() -> bool {
 }
 
 /// Checks if the current process is running with elevated privileges (Administrator/root).
+///
+/// # Returns
+///
+/// `true` when the active process holds `root` (`euid == 0`) or elevated Administrator privileges.
 #[must_use]
 pub fn is_elevated() -> bool {
     #[cfg(test)]
-    if std::env::var("MSI_TEST_ELEVATED").is_ok() {
-        return true;
+    if let Ok(val) = std::env::var("MSI_TEST_ELEVATED") {
+        return val == "1";
     }
 
     is_elevated_impl()
@@ -65,7 +69,7 @@ impl UserName {
     ///
     /// # Returns
     ///
-    /// The resolved or formatted string value.
+    /// Borrowed local user account name slice.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
@@ -101,7 +105,7 @@ impl GroupName {
     ///
     /// # Returns
     ///
-    /// The resolved or formatted string value.
+    /// Borrowed local group account name slice.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
@@ -123,7 +127,7 @@ impl SecurityIdentifier {
     ///
     /// # Arguments
     ///
-    /// * `sid` - The sid value.
+    /// * `sid` - Textual Windows Security Identifier (e.g., `"S-1-5-18"`).
     ///
     /// # Returns
     ///
@@ -137,7 +141,7 @@ impl SecurityIdentifier {
     ///
     /// # Returns
     ///
-    /// The resolved or formatted string value.
+    /// Borrowed textual Windows Security Identifier (SID) slice.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
@@ -159,13 +163,13 @@ pub trait LocalAccountManager {
     /// context is elevated before invocation, otherwise execution will fail gracefully.
     ///
     /// # Errors
-    /// Returns [`MsiError::UserManagementError`] if the operation fails, or if the user already exists
+    /// Returns [`MsiError::UserManagement`] if the operation fails, or if the user already exists
     /// and `fail_if_exists` is true.
     ///
     /// # Arguments
     ///
     /// * `name` - Identifier or name of the target entity.
-    /// * `password` - The password value.
+    /// * `password` - Optional initial plaintext password for the new user account.
     /// * `fail_if_exists` - Whether to return an error if the destination already exists.
     ///
     /// # Returns
@@ -184,7 +188,7 @@ pub trait LocalAccountManager {
     /// Requires elevated execution context.
     ///
     /// # Errors
-    /// Returns [`MsiError::UserManagementError`] if the operation fails, or if the group already exists
+    /// Returns [`MsiError::UserManagement`] if the operation fails, or if the group already exists
     /// and `fail_if_exists` is true.
     ///
     /// # Arguments
@@ -200,7 +204,7 @@ pub trait LocalAccountManager {
     /// Adds a user to a local group.
     ///
     /// # Errors
-    /// Returns [`MsiError::UserManagementError`] if the operation fails.
+    /// Returns [`MsiError::UserManagement`] if the operation fails.
     ///
     /// # Arguments
     ///
@@ -225,9 +229,10 @@ impl LocalAccountManager for PosixAccountManager {
         fail_if_exists: bool,
     ) -> Result<String> {
         if name.as_str().is_empty() {
-            return Err(MsiError::UserManagementError(
-                "User name cannot be empty".to_string(),
-            ));
+            return Err(MsiError::UserManagement {
+                account: String::new(),
+                reason: "User name cannot be empty".to_string(),
+            });
         }
 
         let mut cmd = format!("useradd {name}");
@@ -240,9 +245,10 @@ impl LocalAccountManager for PosixAccountManager {
 
     fn create_group(&self, name: &GroupName, fail_if_exists: bool) -> Result<String> {
         if name.as_str().is_empty() {
-            return Err(MsiError::UserManagementError(
-                "Group name cannot be empty".to_string(),
-            ));
+            return Err(MsiError::UserManagement {
+                account: String::new(),
+                reason: "Group name cannot be empty".to_string(),
+            });
         }
 
         let mut cmd = format!("groupadd {name}");
@@ -255,9 +261,10 @@ impl LocalAccountManager for PosixAccountManager {
 
     fn add_user_to_group(&self, user: &UserName, group: &GroupName) -> Result<String> {
         if user.as_str().is_empty() || group.as_str().is_empty() {
-            return Err(MsiError::UserManagementError(
-                "User and group names cannot be empty".to_string(),
-            ));
+            return Err(MsiError::UserManagement {
+                account: user.as_str().to_string(),
+                reason: "User and group names cannot be empty".to_string(),
+            });
         }
 
         Ok(format!("usermod -a -G {group} {user}"))
@@ -276,9 +283,10 @@ impl LocalAccountManager for WindowsAccountManager {
         fail_if_exists: bool,
     ) -> Result<String> {
         if name.as_str().is_empty() {
-            return Err(MsiError::UserManagementError(
-                "User name cannot be empty".to_string(),
-            ));
+            return Err(MsiError::UserManagement {
+                account: String::new(),
+                reason: "User name cannot be empty".to_string(),
+            });
         }
 
         let has_pwd = password.is_some_and(|p| !p.is_empty());
@@ -289,9 +297,10 @@ impl LocalAccountManager for WindowsAccountManager {
 
     fn create_group(&self, name: &GroupName, fail_if_exists: bool) -> Result<String> {
         if name.as_str().is_empty() {
-            return Err(MsiError::UserManagementError(
-                "Group name cannot be empty".to_string(),
-            ));
+            return Err(MsiError::UserManagement {
+                account: String::new(),
+                reason: "Group name cannot be empty".to_string(),
+            });
         }
 
         Ok(format!(
@@ -301,9 +310,10 @@ impl LocalAccountManager for WindowsAccountManager {
 
     fn add_user_to_group(&self, user: &UserName, group: &GroupName) -> Result<String> {
         if user.as_str().is_empty() || group.as_str().is_empty() {
-            return Err(MsiError::UserManagementError(
-                "User and group names cannot be empty".to_string(),
-            ));
+            return Err(MsiError::UserManagement {
+                account: user.as_str().to_string(),
+                reason: "User and group names cannot be empty".to_string(),
+            });
         }
 
         Ok(format!(
@@ -352,7 +362,7 @@ mod tests {
         assert_eq!(cmd2, "id -u testuser >/dev/null 2>&1 || useradd testuser");
 
         let user_err = mgr.create_user(&UserName::new(""), None, true);
-        assert!(matches!(user_err, Err(MsiError::UserManagementError(_))));
+        assert!(matches!(user_err, Err(MsiError::UserManagement { .. })));
 
         let cmd3 = mgr.create_group(&group, true).unwrap_or_default();
         assert_eq!(cmd3, "groupadd testgroup");
@@ -364,13 +374,15 @@ mod tests {
         );
 
         let group_err = mgr.create_group(&GroupName::new(""), true);
-        assert!(matches!(group_err, Err(MsiError::UserManagementError(_))));
+        assert!(matches!(group_err, Err(MsiError::UserManagement { .. })));
 
         let cmd5 = mgr.add_user_to_group(&user, &group).unwrap_or_default();
         assert_eq!(cmd5, "usermod -a -G testgroup testuser");
 
         let ug_err = mgr.add_user_to_group(&UserName::new(""), &group);
-        assert!(matches!(ug_err, Err(MsiError::UserManagementError(_))));
+        assert!(matches!(ug_err, Err(MsiError::UserManagement { .. })));
+        let ug_err2 = mgr.add_user_to_group(&user, &GroupName::new(""));
+        assert!(matches!(ug_err2, Err(MsiError::UserManagement { .. })));
     }
 
     #[test]
@@ -388,7 +400,7 @@ mod tests {
         );
 
         let user_err = mgr.create_user(&UserName::new(""), None, true);
-        assert!(matches!(user_err, Err(MsiError::UserManagementError(_))));
+        assert!(matches!(user_err, Err(MsiError::UserManagement { .. })));
 
         let cmd2 = mgr.create_group(&group, false).unwrap_or_default();
         assert_eq!(
@@ -397,7 +409,7 @@ mod tests {
         );
 
         let group_err = mgr.create_group(&GroupName::new(""), true);
-        assert!(matches!(group_err, Err(MsiError::UserManagementError(_))));
+        assert!(matches!(group_err, Err(MsiError::UserManagement { .. })));
 
         let cmd3 = mgr.add_user_to_group(&user, &group).unwrap_or_default();
         assert_eq!(
@@ -406,7 +418,9 @@ mod tests {
         );
 
         let ug_err = mgr.add_user_to_group(&user, &GroupName::new(""));
-        assert!(matches!(ug_err, Err(MsiError::UserManagementError(_))));
+        assert!(matches!(ug_err, Err(MsiError::UserManagement { .. })));
+        let ug_err2 = mgr.add_user_to_group(&UserName::new(""), &group);
+        assert!(matches!(ug_err2, Err(MsiError::UserManagement { .. })));
     }
 
     #[test]

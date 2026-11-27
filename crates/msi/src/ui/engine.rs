@@ -8,7 +8,7 @@
 //!   - Control event dispatching handling clicks, text changes, selections, tree state toggles.
 //!   - Deterministic frame simulation testable in headless CI environments.
 
-use crate::database::tables::record::FieldValue;
+use crate::database::tables::record::{FieldValue, Record};
 use crate::error::{MsiError, Result};
 use crate::execution::custom_action::{CustomActionDefinition, CustomActionExecutor};
 use crate::execution::properties::EvaluationContext;
@@ -63,7 +63,7 @@ impl DialogDefinition {
     ///
     /// # Returns
     ///
-    /// Computed `DluRect` value.
+    /// Origin-anchored [`DluRect`] `(0, 0, width, height)` for this dialog.
     #[must_use]
     pub const fn rect(&self) -> DluRect {
         DluRect::new(0, 0, self.width, self.height)
@@ -99,7 +99,7 @@ impl DialogDefinition {
     ///
     /// # Returns
     ///
-    /// `true` if the check succeeds or state matches, `false` otherwise.
+    /// `true` when `DIALOG_ATTR_MODAL` is set on this dialog.
     #[must_use]
     pub const fn is_modal(&self) -> bool {
         self.attributes & DIALOG_ATTR_MODAL != 0
@@ -191,7 +191,7 @@ impl UiEngine {
     ///
     /// # Arguments
     ///
-    /// * `def` - The def value.
+    /// * `def` - [`ControlDefinition`] to register under its enclosing dialog.
     pub fn add_control(&mut self, def: ControlDefinition) {
         let state = ControlRuntimeState::from_definition(&def);
         let key = (def.dialog().to_string(), def.control().to_string());
@@ -206,7 +206,7 @@ impl UiEngine {
     ///
     /// # Arguments
     ///
-    /// * `condition` - The condition value.
+    /// * `condition` - Dynamic [`ControlCondition`] rule governing control state transitions.
     pub fn add_condition(&mut self, condition: ControlCondition) {
         self.conditions.push(condition);
     }
@@ -224,7 +224,7 @@ impl UiEngine {
     ///
     /// # Arguments
     ///
-    /// * `mapping` - The mapping value.
+    /// * `mapping` - [`EventMapping`] subscription routing action data/text updates to a control attribute.
     pub fn add_event_mapping(&mut self, mapping: EventMapping) {
         self.event_mappings.push(mapping);
     }
@@ -253,7 +253,7 @@ impl UiEngine {
     ///
     /// # Returns
     ///
-    /// `Ok(())` on success, or an [`MsiError`] if the operation fails.
+    /// `Ok(())` once `dialog_name` is active and its initial control conditions are evaluated.
     pub fn set_active_dialog(&mut self, dialog_name: &str) -> Result<()> {
         if !self.dialogs.contains_key(dialog_name) {
             return Err(MsiError::UiError {
@@ -272,7 +272,7 @@ impl UiEngine {
     ///
     /// # Returns
     ///
-    /// Computed `&EvaluationContext` value.
+    /// Immutable reference to the session [`EvaluationContext`].
     #[must_use]
     pub const fn context(&self) -> &EvaluationContext {
         &self.context
@@ -282,7 +282,7 @@ impl UiEngine {
     ///
     /// # Returns
     ///
-    /// Computed `&mut EvaluationContext` value.
+    /// Mutable reference to the session [`EvaluationContext`].
     pub const fn context_mut(&mut self) -> &mut EvaluationContext {
         &mut self.context
     }
@@ -335,7 +335,7 @@ impl UiEngine {
     ///
     /// # Returns
     ///
-    /// Computed `&[ControlDefinition]` value.
+    /// Slice of [`ControlDefinition`] entries registered for `dialog` (empty if unregistered).
     #[must_use]
     pub fn get_dialog_controls(&self, dialog: &str) -> &[ControlDefinition] {
         self.controls.get(dialog).map_or(&[], Vec::as_slice)
@@ -349,7 +349,7 @@ impl UiEngine {
     ///
     /// # Returns
     ///
-    /// `Ok(())` on success, or an [`MsiError`] if the operation fails.
+    /// `Ok(())` once formatted labels and `ControlCondition` states are synchronized.
     pub fn evaluate_conditions_and_formatting(&mut self) -> Result<()> {
         let Some(active_dlg) = self.active_dialog.clone() else {
             return Ok(());
@@ -550,7 +550,7 @@ impl UiEngine {
     ///
     /// # Returns
     ///
-    /// `Ok(())` on success, or an [`MsiError`] if the operation fails.
+    /// `Ok(())` once the control state, bound MSI property, and dependent conditions are updated.
     pub fn update_control_value(&mut self, dialog: &str, control: &str, value: &str) -> Result<()> {
         let key = (dialog.to_string(), control.to_string());
         if let Some(state) = self.control_states.get_mut(&key) {
@@ -586,7 +586,7 @@ impl UiEngine {
     ///
     /// # Returns
     ///
-    /// `Ok(())` on success, or an [`MsiError`] if the operation fails.
+    /// `Ok(())` once the checkbox state is inverted and bound conditions are re-evaluated.
     pub fn toggle_checkbox(&mut self, dialog: &str, control: &str) -> Result<()> {
         let key = (dialog.to_string(), control.to_string());
         let cur_val = self
@@ -612,7 +612,7 @@ impl UiEngine {
     ///
     /// # Returns
     ///
-    /// `Ok(())` on success, or an [`MsiError`] if the operation fails.
+    /// `Ok(())` once the radio group property is set to `value` and conditions are updated.
     pub fn select_radio_button(&mut self, dialog: &str, control: &str, value: &str) -> Result<()> {
         self.update_control_value(dialog, control, value)
     }
@@ -626,13 +626,7 @@ impl UiEngine {
     /// # Errors
     ///
     /// Returns [`crate::MsiError`] if loading or initial condition formatting fails.
-    #[allow(clippy::too_many_lines)]
-    #[allow(clippy::cast_possible_truncation)]
-    #[allow(clippy::many_single_char_names)]
-    #[allow(clippy::cast_sign_loss)]
-    #[allow(clippy::cognitive_complexity)]
     pub fn load_from_database(&mut self, db: &LinkedDatabase) -> Result<()> {
-        // 0. Load Property table defaults if not already overridden in context
         for rec in db.get_records("Property") {
             if let (Some(FieldValue::String(k)), Some(FieldValue::String(v))) =
                 (rec.get(0), rec.get(1))
@@ -643,72 +637,84 @@ impl UiEngine {
             }
         }
 
-        // 1. Load Dialog table
+        self.load_dialogs_from_db(db);
+        self.load_controls_from_db(db);
+        self.load_events_and_conditions_from_db(db);
+        self.load_custom_actions_from_db(db);
+        self.populate_features_from_database(db);
+
+        if let Some(dlg_name) = self.resolve_initial_dialog_name(db) {
+            self.set_active_dialog(&dlg_name)?;
+        }
+
+        Ok(())
+    }
+
+    /// Loads all `Dialog` rows from `db` into `self.dialogs`.
+    ///
+    /// # Arguments
+    ///
+    /// * `db` - Source MSI database.
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "Bounded binary format or domain value fits within target integer width; Bitwise representation or verified non-negative value intentionally reinterpreted as unsigned"
+    )]
+    fn load_dialogs_from_db(&mut self, db: &LinkedDatabase) {
+        let field_i16 = |rec: &Record, idx: usize, default: i16| match rec.get(idx) {
+            Some(FieldValue::Short(v)) => *v,
+            Some(FieldValue::Long(v)) => *v as i16,
+            _ => default,
+        };
         for rec in db.get_records("Dialog") {
             let Some(FieldValue::String(name)) = rec.get(0) else {
                 continue;
-            };
-            let h_centering = match rec.get(1) {
-                Some(FieldValue::Short(v)) => *v,
-                Some(FieldValue::Long(v)) => *v as i16,
-                _ => 50,
-            };
-            let v_centering = match rec.get(2) {
-                Some(FieldValue::Short(v)) => *v,
-                Some(FieldValue::Long(v)) => *v as i16,
-                _ => 50,
-            };
-            let width = match rec.get(3) {
-                Some(FieldValue::Short(v)) => *v,
-                Some(FieldValue::Long(v)) => *v as i16,
-                _ => 370,
-            };
-            let height = match rec.get(4) {
-                Some(FieldValue::Short(v)) => *v,
-                Some(FieldValue::Long(v)) => *v as i16,
-                _ => 270,
             };
             let attributes = match rec.get(5) {
                 Some(FieldValue::Long(v)) => *v as u32,
                 Some(FieldValue::Short(v)) => *v as u32,
                 _ => 3,
             };
-            let title = match rec.get(6) {
-                Some(FieldValue::String(s)) => Some(s.clone()),
-                _ => None,
-            };
-            let control_first = match rec.get(7) {
-                Some(FieldValue::String(s)) => s.clone(),
-                _ => String::new(),
-            };
-            let control_default = match rec.get(8) {
-                Some(FieldValue::String(s)) => Some(s.clone()),
-                _ => None,
-            };
-            let control_cancel = match rec.get(9) {
+            let opt_str = |idx: usize| match rec.get(idx) {
                 Some(FieldValue::String(s)) => Some(s.clone()),
                 _ => None,
             };
             self.add_dialog(DialogDefinition {
                 name: name.clone(),
-                h_centering,
-                v_centering,
-                width,
-                height,
+                h_centering: field_i16(rec, 1, 50),
+                v_centering: field_i16(rec, 2, 50),
+                width: field_i16(rec, 3, 370),
+                height: field_i16(rec, 4, 270),
                 attributes,
-                title,
-                control_first,
-                control_default,
-                control_cancel,
+                title: opt_str(6),
+                control_first: opt_str(7).unwrap_or_default(),
+                control_default: opt_str(8),
+                control_cancel: opt_str(9),
             });
         }
+    }
 
-        // 2. Load Control table
+    /// Loads all `Control` rows from `db` into `self.controls`.
+    ///
+    /// # Arguments
+    ///
+    /// * `db` - Source MSI database.
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::many_single_char_names,
+        reason = "Bounded binary format or domain value fits within target integer width; Bitwise representation or verified non-negative value intentionally reinterpreted as unsigned; Cryptographic, geometric, or codec state variables follow standard specification notation"
+    )]
+    fn load_controls_from_db(&mut self, db: &LinkedDatabase) {
+        let field_i16 = |rec: &Record, idx: usize, default: i16| match rec.get(idx) {
+            Some(FieldValue::Short(v)) => *v,
+            Some(FieldValue::Long(v)) => *v as i16,
+            _ => default,
+        };
         for rec in db.get_records("Control") {
-            let Some(FieldValue::String(dialog)) = rec.get(0) else {
-                continue;
-            };
-            let Some(FieldValue::String(control)) = rec.get(1) else {
+            let (Some(FieldValue::String(dialog)), Some(FieldValue::String(control))) =
+                (rec.get(0), rec.get(1))
+            else {
                 continue;
             };
             let ctype_str = match rec.get(2) {
@@ -716,71 +722,44 @@ impl UiEngine {
                 _ => "PushButton",
             };
             let control_type = ControlType::from_name(ctype_str).unwrap_or(ControlType::PushButton);
-            let x = match rec.get(3) {
-                Some(FieldValue::Short(v)) => *v,
-                Some(FieldValue::Long(v)) => *v as i16,
-                _ => 0,
-            };
-            let y = match rec.get(4) {
-                Some(FieldValue::Short(v)) => *v,
-                Some(FieldValue::Long(v)) => *v as i16,
-                _ => 0,
-            };
-            let w = match rec.get(5) {
-                Some(FieldValue::Short(v)) => *v,
-                Some(FieldValue::Long(v)) => *v as i16,
-                _ => 56,
-            };
-            let h = match rec.get(6) {
-                Some(FieldValue::Short(v)) => *v,
-                Some(FieldValue::Long(v)) => *v as i16,
-                _ => 17,
-            };
+            let rect = DluRect::new(
+                field_i16(rec, 3, 0),
+                field_i16(rec, 4, 0),
+                field_i16(rec, 5, 56),
+                field_i16(rec, 6, 17),
+            );
             let attributes = match rec.get(7) {
                 Some(FieldValue::Long(v)) => *v as u32,
                 Some(FieldValue::Short(v)) => *v as u32,
                 _ => 3,
             };
-            let property = match rec.get(8) {
-                Some(FieldValue::String(s)) => Some(s.clone()),
-                _ => None,
-            };
-            let text = match rec.get(9) {
-                Some(FieldValue::String(s)) => Some(s.clone()),
-                _ => None,
-            };
-            let control_next = match rec.get(10) {
-                Some(FieldValue::String(s)) => Some(s.clone()),
-                _ => None,
-            };
-            let help = match rec.get(11) {
-                Some(FieldValue::String(s)) => Some(s.clone()),
-                _ => None,
-            };
-
-            let mut def = ControlDefinition::new(
-                dialog,
-                control,
-                control_type,
-                DluRect::new(x, y, w, h),
-                attributes,
-            );
-            if let Some(p) = property {
-                def = def.property(p);
+            let mut def = ControlDefinition::new(dialog, control, control_type, rect, attributes);
+            if let Some(FieldValue::String(p)) = rec.get(8) {
+                def = def.property(p.clone());
             }
-            if let Some(t) = text {
-                def = def.text(t);
+            if let Some(FieldValue::String(t)) = rec.get(9) {
+                def = def.text(t.clone());
             }
-            if let Some(n) = control_next {
-                def = def.control_next(n);
+            if let Some(FieldValue::String(n)) = rec.get(10) {
+                def = def.control_next(n.clone());
             }
-            if let Some(hp) = help {
-                def = def.help(hp);
+            if let Some(FieldValue::String(hp)) = rec.get(11) {
+                def = def.help(hp.clone());
             }
             self.add_control(def);
         }
+    }
 
-        // 3. Load ControlCondition table
+    /// Loads `ControlCondition`, `ControlEvent`, and `EventMapping` rows from `db`.
+    ///
+    /// # Arguments
+    ///
+    /// * `db` - Source MSI database.
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "Bounded binary format or domain value fits within target integer width"
+    )]
+    fn load_events_and_conditions_from_db(&mut self, db: &LinkedDatabase) {
         for rec in db.get_records("ControlCondition") {
             let (
                 Some(FieldValue::String(dialog)),
@@ -801,7 +780,6 @@ impl UiEngine {
             }
         }
 
-        // 4. Load ControlEvent table
         for rec in db.get_records("ControlEvent") {
             let (
                 Some(FieldValue::String(dialog)),
@@ -826,7 +804,6 @@ impl UiEngine {
             }
         }
 
-        // 5. Load EventMapping table
         for rec in db.get_records("EventMapping") {
             let (
                 Some(FieldValue::String(dialog)),
@@ -844,8 +821,18 @@ impl UiEngine {
                 attribute: attr.clone(),
             });
         }
+    }
 
-        // 6. Load Binary table payloads and CustomAction table records
+    /// Loads `Binary` payloads and `CustomAction` definitions from `db`.
+    ///
+    /// # Arguments
+    ///
+    /// * `db` - Source MSI database.
+    #[allow(
+        clippy::cast_sign_loss,
+        reason = "Bitwise representation or verified non-negative value intentionally reinterpreted as unsigned"
+    )]
+    fn load_custom_actions_from_db(&mut self, db: &LinkedDatabase) {
         let mut executor = self.custom_action_executor.take().unwrap_or_default();
         for b in db.get_records("Binary") {
             if let Some(FieldValue::String(b_name)) = b.get(0) {
@@ -875,11 +862,18 @@ impl UiEngine {
             }
         }
         self.custom_action_executor = Some(executor);
+    }
 
-        // 6b. Populate Feature tree nodes and VolumeCostList from Feature, FeatureComponents, and File tables
-        self.populate_features_from_database(db);
-
-        // 7. Determine initial active dialog from InstallUISequence or standard fallbacks
+    /// Determines the initial active dialog from `InstallUISequence` or standard `WelcomeDlg` fallbacks.
+    ///
+    /// # Arguments
+    ///
+    /// * `db` - Source MSI database.
+    ///
+    /// # Returns
+    ///
+    /// Initial dialog name if at least one dialog exists in `self.dialogs`.
+    fn resolve_initial_dialog_name(&self, db: &LinkedDatabase) -> Option<String> {
         let mut initial_dialog = None;
         let mut min_seq = i32::MAX;
         for rec in db.get_records("InstallUISequence") {
@@ -902,12 +896,7 @@ impl UiEngine {
                 initial_dialog = self.dialogs.keys().next().cloned();
             }
         }
-
-        if let Some(ref dlg_name) = initial_dialog {
-            self.set_active_dialog(dlg_name)?;
-        }
-
-        Ok(())
+        initial_dialog
     }
 
     /// Computes cumulative byte sizes per `Feature` from `File` and `FeatureComponents` tables.
@@ -919,7 +908,10 @@ impl UiEngine {
     /// # Returns
     ///
     /// Map of `Feature` ID to cumulative byte size.
-    #[allow(clippy::cast_sign_loss)]
+    #[allow(
+        clippy::cast_sign_loss,
+        reason = "Bitwise representation or verified non-negative value intentionally reinterpreted as unsigned"
+    )]
     fn compute_feature_sizes(db: &LinkedDatabase) -> HashMap<String, u64> {
         let mut comp_sizes: HashMap<String, u64> = HashMap::new();
         for rec in db.get_records("File") {
@@ -931,7 +923,10 @@ impl UiEngine {
                 Some(FieldValue::Short(v)) if *v > 0 => *v as u64,
                 _ => 65_536,
             };
-            *comp_sizes.entry(comp_id.clone()).or_insert(0) += f_size;
+            {
+                let slot_ref = comp_sizes.entry(comp_id.clone()).or_insert(0);
+                *slot_ref = slot_ref.saturating_add(f_size);
+            }
         }
 
         let mut feat_sizes: HashMap<String, u64> = HashMap::new();
@@ -942,7 +937,10 @@ impl UiEngine {
                 continue;
             };
             let c_size = comp_sizes.get(comp_id).copied().unwrap_or(65_536);
-            *feat_sizes.entry(feat_id.clone()).or_insert(0) += c_size;
+            {
+                let slot_ref = feat_sizes.entry(feat_id.clone()).or_insert(0);
+                *slot_ref = slot_ref.saturating_add(c_size);
+            }
         }
         feat_sizes
     }
@@ -1041,9 +1039,9 @@ impl UiEngine {
         use crate::ui::controls::VolumeCostEntry;
 
         let roots = Self::extract_feature_hierarchy(db);
-        if roots.is_empty() {
+        let Some(first) = roots.first() else {
             return;
-        }
+        };
 
         let total_required: u64 = roots
             .iter()
@@ -1055,14 +1053,13 @@ impl UiEngine {
                     .map(|c| c.size_bytes)
                     .sum();
                 if r.install_state == InstallState::Local {
-                    r.size_bytes + kids_sum
+                    r.size_bytes.saturating_add(kids_sum)
                 } else {
                     kids_sum
                 }
             })
             .sum();
 
-        let first = &roots[0];
         let desc = first
             .description
             .clone()
@@ -1122,7 +1119,7 @@ impl UiEngine {
     ///
     /// # Returns
     ///
-    /// Computed `&[String]` value.
+    /// Chronological slice of executed UI action telemetry lines.
     #[must_use]
     pub fn action_log(&self) -> &[String] {
         &self.action_log
@@ -1143,123 +1140,8 @@ mod tests {
     use super::*;
     use crate::ui::controls::ControlType;
 
-    /// Helper to set up a standard Welcome -> License -> `InstallDir` dialog wizard workflow.
-    ///
-    /// # Returns
-    ///
-    /// Computed `UiEngine` value.
-    #[allow(clippy::too_many_lines)]
-    fn setup_test_wizard() -> UiEngine {
-        let mut context = EvaluationContext::new();
-        context.set_property("ProductName", "AcmeApp");
-        context.set_property("ACCEPT_EULA", "0");
-
-        let mut engine = UiEngine::new(context);
-
-        // WelcomeDlg
-        engine.add_dialog(DialogDefinition {
-            name: "WelcomeDlg".to_string(),
-            h_centering: 50,
-            v_centering: 50,
-            width: 370,
-            height: 270,
-            attributes: DIALOG_ATTR_VISIBLE | DIALOG_ATTR_MODAL,
-            title: Some("Welcome to [ProductName] Setup".to_string()),
-            control_first: "NextBtn".to_string(),
-            control_default: Some("NextBtn".to_string()),
-            control_cancel: Some("CancelBtn".to_string()),
-        });
-        engine.add_control(
-            ControlDefinition::new(
-                "WelcomeDlg",
-                "NextBtn",
-                ControlType::PushButton,
-                DluRect::new(236, 243, 56, 17),
-                3,
-            )
-            .text("Next >"),
-        );
-        engine.add_control(
-            ControlDefinition::new(
-                "WelcomeDlg",
-                "CancelBtn",
-                ControlType::PushButton,
-                DluRect::new(304, 243, 56, 17),
-                3,
-            )
-            .text("Cancel"),
-        );
-
-        // LicenseDlg
-        engine.add_dialog(DialogDefinition {
-            name: "LicenseDlg".to_string(),
-            h_centering: 50,
-            v_centering: 50,
-            width: 370,
-            height: 270,
-            attributes: DIALOG_ATTR_VISIBLE | DIALOG_ATTR_MODAL,
-            title: Some("License Agreement".to_string()),
-            control_first: "AgreementCheckBox".to_string(),
-            control_default: Some("NextBtn".to_string()),
-            control_cancel: Some("CancelBtn".to_string()),
-        });
-        engine.add_control(
-            ControlDefinition::new(
-                "LicenseDlg",
-                "NextBtn",
-                ControlType::PushButton,
-                DluRect::new(236, 243, 56, 17),
-                1, // Initially visible but disabled!
-            )
-            .text("Next >"),
-        );
-        engine.add_control(
-            ControlDefinition::new(
-                "LicenseDlg",
-                "AgreementCheckBox",
-                ControlType::CheckBox,
-                DluRect::new(20, 210, 200, 14),
-                3,
-            )
-            .property("ACCEPT_EULA")
-            .text("I accept the license terms"),
-        );
-
-        // Cancel modal dialog
-        engine.add_dialog(DialogDefinition {
-            name: "CancelDlg".to_string(),
-            h_centering: 50,
-            v_centering: 50,
-            width: 260,
-            height: 85,
-            attributes: DIALOG_ATTR_VISIBLE | DIALOG_ATTR_MODAL,
-            title: Some("Exit Setup".to_string()),
-            control_first: "NoBtn".to_string(),
-            control_default: Some("NoBtn".to_string()),
-            control_cancel: Some("NoBtn".to_string()),
-        });
-        engine.add_control(
-            ControlDefinition::new(
-                "CancelDlg",
-                "YesBtn",
-                ControlType::PushButton,
-                DluRect::new(70, 50, 56, 17),
-                3,
-            )
-            .text("Yes"),
-        );
-        engine.add_control(
-            ControlDefinition::new(
-                "CancelDlg",
-                "NoBtn",
-                ControlType::PushButton,
-                DluRect::new(134, 50, 56, 17),
-                3,
-            )
-            .text("No"),
-        );
-
-        // Conditions on LicenseDlg: Enable NextBtn when ACCEPT_EULA = "1"
+    /// Registers dialog conditions and navigation events on `engine` for [`setup_test_wizard`].
+    fn attach_test_wizard_events_and_conditions(engine: &mut UiEngine) {
         engine.add_condition(ControlCondition {
             dialog: "LicenseDlg".to_string(),
             control: "NextBtn".to_string(),
@@ -1272,49 +1154,122 @@ mod tests {
             action: ControlConditionAction::Disable,
             condition: r#"ACCEPT_EULA = "0""#.to_string(),
         });
+        for (dlg, ctrl, ev) in [
+            (
+                "WelcomeDlg",
+                "NextBtn",
+                ControlEventType::NewDialog("LicenseDlg".to_string()),
+            ),
+            (
+                "WelcomeDlg",
+                "CancelBtn",
+                ControlEventType::SpawnDialog("CancelDlg".to_string()),
+            ),
+            (
+                "CancelDlg",
+                "YesBtn",
+                ControlEventType::EndDialog(DialogReturnCode::Exit),
+            ),
+            (
+                "CancelDlg",
+                "NoBtn",
+                ControlEventType::EndDialog(DialogReturnCode::Return),
+            ),
+            (
+                "LicenseDlg",
+                "NextBtn",
+                ControlEventType::EndDialog(DialogReturnCode::Return),
+            ),
+        ] {
+            engine.add_event(ControlEvent::new(dlg, ctrl, ev, None, 1));
+        }
+    }
 
-        // Events:
-        // WelcomeDlg NextBtn -> NewDialog(LicenseDlg)
-        engine.add_event(ControlEvent::new(
-            "WelcomeDlg",
-            "NextBtn",
-            ControlEventType::NewDialog("LicenseDlg".to_string()),
-            None,
-            1,
-        ));
-        // WelcomeDlg CancelBtn -> SpawnDialog(CancelDlg)
-        engine.add_event(ControlEvent::new(
-            "WelcomeDlg",
-            "CancelBtn",
-            ControlEventType::SpawnDialog("CancelDlg".to_string()),
-            None,
-            1,
-        ));
-        // CancelDlg YesBtn -> EndDialog(Exit)
-        engine.add_event(ControlEvent::new(
-            "CancelDlg",
-            "YesBtn",
-            ControlEventType::EndDialog(DialogReturnCode::Exit),
-            None,
-            1,
-        ));
-        // CancelDlg NoBtn -> EndDialog(Return)
-        engine.add_event(ControlEvent::new(
-            "CancelDlg",
-            "NoBtn",
-            ControlEventType::EndDialog(DialogReturnCode::Return),
-            None,
-            1,
-        ));
-        // LicenseDlg NextBtn -> EndDialog(Return)
-        engine.add_event(ControlEvent::new(
-            "LicenseDlg",
-            "NextBtn",
-            ControlEventType::EndDialog(DialogReturnCode::Return),
-            None,
-            1,
-        ));
+    /// Adds pushbuttons and EULA checkbox to `engine` for [`setup_test_wizard`].
+    fn populate_test_wizard_controls(engine: &mut UiEngine) {
+        for (dlg, name, x, y, attr, txt) in [
+            ("WelcomeDlg", "NextBtn", 236, 243, 3, "Next >"),
+            ("WelcomeDlg", "CancelBtn", 304, 243, 3, "Cancel"),
+            ("LicenseDlg", "NextBtn", 236, 243, 1, "Next >"),
+            ("CancelDlg", "YesBtn", 70, 50, 3, "Yes"),
+            ("CancelDlg", "NoBtn", 134, 50, 3, "No"),
+        ] {
+            engine.add_control(
+                ControlDefinition::new(
+                    dlg,
+                    name,
+                    ControlType::PushButton,
+                    DluRect::new(x, y, 56, 17),
+                    attr,
+                )
+                .text(txt),
+            );
+        }
+        engine.add_control(
+            ControlDefinition::new(
+                "LicenseDlg",
+                "AgreementCheckBox",
+                ControlType::CheckBox,
+                DluRect::new(20, 210, 200, 14),
+                3,
+            )
+            .property("ACCEPT_EULA")
+            .text("I accept the license terms"),
+        );
+    }
 
+    /// Configured [`UiEngine`] test fixture with three linked dialogs.
+    fn setup_test_wizard() -> UiEngine {
+        let mut context = EvaluationContext::new();
+        context.set_property("ProductName", "AcmeApp");
+        context.set_property("ACCEPT_EULA", "0");
+
+        let mut engine = UiEngine::new(context);
+        for (name, w, h, title, first, def, cancel) in [
+            (
+                "WelcomeDlg",
+                370,
+                270,
+                "Welcome to [ProductName] Setup",
+                "NextBtn",
+                "NextBtn",
+                "CancelBtn",
+            ),
+            (
+                "LicenseDlg",
+                370,
+                270,
+                "License Agreement",
+                "AgreementCheckBox",
+                "NextBtn",
+                "CancelBtn",
+            ),
+            (
+                "CancelDlg",
+                260,
+                85,
+                "Exit Setup",
+                "NoBtn",
+                "NoBtn",
+                "NoBtn",
+            ),
+        ] {
+            engine.add_dialog(DialogDefinition {
+                name: name.to_string(),
+                h_centering: 50,
+                v_centering: 50,
+                width: w,
+                height: h,
+                attributes: DIALOG_ATTR_VISIBLE | DIALOG_ATTR_MODAL,
+                title: Some(title.to_string()),
+                control_first: first.to_string(),
+                control_default: Some(def.to_string()),
+                control_cancel: Some(cancel.to_string()),
+            });
+        }
+
+        populate_test_wizard_controls(&mut engine);
+        attach_test_wizard_events_and_conditions(&mut engine);
         engine
     }
 
@@ -1402,7 +1357,7 @@ mod tests {
         );
         engine.events.push(event);
 
-        let _ = engine.click_control("TestDialog", "TestControl");
+        drop(engine.click_control("TestDialog", "TestControl"));
         assert!(engine
             .action_log
             .contains(&"SetTargetPath(TARGETDIR)".to_string()));
@@ -1488,175 +1443,9 @@ mod tests {
         );
     }
 
-    /// Tests edge cases: `is_modal`, unbound properties, `Default` and `Show` conditions, `SpawnWaitDialog`, progress clamping, and state mutations.
-    #[test]
-    #[allow(clippy::too_many_lines)]
-    fn test_ui_engine_edge_cases() {
-        let modal_dlg = DialogDefinition {
-            name: "ModalDlg".to_string(),
-            h_centering: 50,
-            v_centering: 50,
-            width: 200,
-            height: 100,
-            attributes: DIALOG_ATTR_MODAL,
-            title: None,
-            control_first: String::new(),
-            control_default: None,
-            control_cancel: None,
-        };
-        assert!(modal_dlg.is_modal());
-
-        let non_modal = DialogDefinition {
-            name: "NonModal".to_string(),
-            h_centering: 50,
-            v_centering: 50,
-            width: 200,
-            height: 100,
-            attributes: DIALOG_ATTR_VISIBLE,
-            title: None,
-            control_first: String::new(),
-            control_default: None,
-            control_cancel: None,
-        };
-        assert!(!non_modal.is_modal());
-
-        let mut engine = UiEngine::new(EvaluationContext::new());
-        assert!(engine.active_dialog().is_none());
-        assert!(engine.evaluate_conditions_and_formatting().is_ok());
-
-        engine.add_dialog(non_modal);
-
-        // Control with property that does not exist in context (exercises None branch of context.get_property)
-        let unbound_ctrl = ControlDefinition::new(
-            "NonModal",
-            "UnboundEdit",
-            ControlType::Edit,
-            DluRect::new(0, 0, 10, 10),
-            0,
-        )
-        .property("UNSET_PROP");
-        engine.add_control(unbound_ctrl);
-
-        // Control with bound property that exists in context
-        let bound_ctrl = ControlDefinition::new(
-            "NonModal",
-            "BoundEdit",
-            ControlType::Edit,
-            DluRect::new(0, 0, 10, 10),
-            0,
-        )
-        .property("BOUND_PROP");
-        engine.add_control(bound_ctrl);
-
-        // Control with text template and bound property
-        let templated_ctrl = ControlDefinition::new(
-            "NonModal",
-            "TemplatedText",
-            ControlType::Text,
-            DluRect::new(0, 0, 10, 10),
-            0,
-        )
-        .text("Value is [PROP1]");
-        engine.add_control(templated_ctrl);
-
-        // Control with Default, Show, Hide, and unsatisfied conditions
-        let btn_ctrl = ControlDefinition::new(
-            "NonModal",
-            "Btn",
-            ControlType::PushButton,
-            DluRect::new(0, 0, 10, 10),
-            0,
-        );
-        engine.add_control(btn_ctrl);
-
-        engine.add_condition(ControlCondition {
-            dialog: "NonModal".to_string(),
-            control: "Btn".to_string(),
-            action: ControlConditionAction::Default,
-            condition: "1 = 1".to_string(),
-        });
-        engine.add_condition(ControlCondition {
-            dialog: "NonModal".to_string(),
-            control: "Btn".to_string(),
-            action: ControlConditionAction::Show,
-            condition: "1 = 1".to_string(),
-        });
-        engine.add_condition(ControlCondition {
-            dialog: "NonModal".to_string(),
-            control: "Btn".to_string(),
-            action: ControlConditionAction::Hide,
-            condition: "1 = 1".to_string(),
-        });
-        engine.add_condition(ControlCondition {
-            dialog: "NonModal".to_string(),
-            control: "Btn".to_string(),
-            action: ControlConditionAction::Disable,
-            condition: "1 = 0".to_string(), // unsatisfied
-        });
-
-        // Condition targeting non-existent control in control_states
-        engine.add_condition(ControlCondition {
-            dialog: "NonModal".to_string(),
-            control: "NonExistentControl".to_string(),
-            action: ControlConditionAction::Enable,
-            condition: "1 = 1".to_string(),
-        });
-
-        // Event with unsatisfied condition (condition is false)
-        engine.add_event(ControlEvent::new(
-            "NonModal",
-            "Btn",
-            ControlEventType::DoAction("UnsatisfiedAction".to_string()),
-            Some("1 = 0".to_string()),
-            1,
-        ));
-
-        // SpawnWaitDialog event
-        engine.add_event(ControlEvent::new(
-            "NonModal",
-            "Btn",
-            ControlEventType::SpawnWaitDialog("WaitDlg".to_string()),
-            None,
-            2,
-        ));
-
-        // Event mapping registration
-        engine.add_event_mapping(EventMapping {
-            dialog: "NonModal".to_string(),
-            control: "Btn".to_string(),
-            event: "SetProgress".to_string(),
-            attribute: "Progress".to_string(),
-        });
-
-        // Test invalid dialog activation
-        assert!(engine.set_active_dialog("NoSuchDlg").is_err());
-
-        engine.context_mut().set_property("PROP1", "Hello");
-        engine
-            .context_mut()
-            .set_property("BOUND_PROP", "BoundValue");
-        assert!(engine.set_active_dialog("NonModal").is_ok());
-        assert!(engine.active_dialog().is_some());
-
-        let bound_st = engine.get_control_state("NonModal", "BoundEdit");
-        assert_eq!(
-            bound_st.and_then(|s| s.bound_value.as_deref()),
-            Some("BoundValue")
-        );
-
-        let btn_st = engine.get_control_state("NonModal", "Btn");
-        assert_eq!(btn_st.map(|s| s.is_default), Some(true));
-        assert_eq!(btn_st.map(|s| s.is_visible), Some(false));
-
-        // Trigger SpawnWaitDialog (and skip unsatisfied event)
-        assert_eq!(engine.click_control("NonModal", "Btn"), Ok(None));
-        assert_eq!(
-            engine.action_log().last().map(String::as_str),
-            Some("SpawnWaitDialog(WaitDlg)")
-        );
-
-        // Dialog with NO controls to exercise controls.get(&active_dlg) == None branch
-        let empty_dlg = DialogDefinition {
+    /// Exercises headless `NewDialog`/`SpawnDialog`, progress clamping, and state clearing on `engine`.
+    fn assert_headless_navigation_and_progress_clamping(engine: &mut UiEngine) {
+        engine.add_dialog(DialogDefinition {
             name: "EmptyDlg".to_string(),
             h_centering: 50,
             v_centering: 50,
@@ -1667,232 +1456,198 @@ mod tests {
             control_first: String::new(),
             control_default: None,
             control_cancel: None,
-        };
-        engine.add_dialog(empty_dlg);
+        });
         assert!(engine.set_active_dialog("EmptyDlg").is_ok());
 
-        // Test NewDialog and SpawnDialog when active_dialog is None
-        let mut headless1 = UiEngine::new(EvaluationContext::new());
-        headless1.add_dialog(DialogDefinition {
-            name: "Dlg1".to_string(),
-            h_centering: 50,
-            v_centering: 50,
-            width: 200,
-            height: 100,
-            attributes: DIALOG_ATTR_VISIBLE,
-            title: None,
-            control_first: String::new(),
-            control_default: None,
-            control_cancel: None,
-        });
-        headless1.add_event(ControlEvent::new(
-            "Dummy",
-            "NewBtn",
-            ControlEventType::NewDialog("Dlg1".to_string()),
-            None,
-            1,
-        ));
-        assert!(headless1.click_control("Dummy", "NewBtn").is_ok());
+        for (dlg, btn, ev) in [
+            (
+                "Dlg1",
+                "NewBtn",
+                ControlEventType::NewDialog("Dlg1".to_string()),
+            ),
+            (
+                "Dlg2",
+                "SpawnBtn",
+                ControlEventType::SpawnDialog("Dlg2".to_string()),
+            ),
+        ] {
+            let mut headless = UiEngine::new(EvaluationContext::new());
+            headless.add_dialog(DialogDefinition {
+                name: dlg.to_string(),
+                h_centering: 50,
+                v_centering: 50,
+                width: 200,
+                height: 100,
+                attributes: DIALOG_ATTR_VISIBLE,
+                title: None,
+                control_first: String::new(),
+                control_default: None,
+                control_cancel: None,
+            });
+            headless.add_event(ControlEvent::new("Dummy", btn, ev, None, 1));
+            assert!(headless.click_control("Dummy", btn).is_ok());
+        }
 
-        let mut headless2 = UiEngine::new(EvaluationContext::new());
-        headless2.add_dialog(DialogDefinition {
-            name: "Dlg2".to_string(),
-            h_centering: 50,
-            v_centering: 50,
-            width: 200,
-            height: 100,
-            attributes: DIALOG_ATTR_VISIBLE,
-            title: None,
-            control_first: String::new(),
-            control_default: None,
-            control_cancel: None,
-        });
-        headless2.add_event(ControlEvent::new(
-            "Dummy",
-            "SpawnBtn",
-            ControlEventType::SpawnDialog("Dlg2".to_string()),
-            None,
-            1,
-        ));
-        assert!(headless2.click_control("Dummy", "SpawnBtn").is_ok());
-
-        // Test context and context_mut accessors
         engine.context_mut().set_property("FOO", "BAR");
         assert_eq!(engine.context().get_property("FOO"), Some("BAR"));
-
-        // Test get_control_state_mut
-        let st_mut = engine.get_control_state_mut("NonModal", "Btn");
-        assert!(st_mut.is_some());
+        assert!(engine.get_control_state_mut("NonModal", "Btn").is_some());
         assert!(engine
             .get_control_state_mut("NoSuchDlg", "NoSuchCtrl")
             .is_none());
 
-        // Test progress clamping when percent > 100
         engine.update_progress(150);
-        let clamped_st = engine.get_control_state("NonModal", "Btn");
-        assert_eq!(clamped_st.map(|s| s.progress_percent), Some(100));
+        assert_eq!(
+            engine
+                .get_control_state("NonModal", "Btn")
+                .map(|s| s.progress_percent),
+            Some(100)
+        );
 
-        // Test clear_control_states and evaluation when states are cleared but controls exist
         assert!(engine.set_active_dialog("NonModal").is_ok());
         engine.clear_control_states();
         assert!(engine.get_control_state("NonModal", "Btn").is_none());
         assert!(engine.evaluate_conditions_and_formatting().is_ok());
     }
 
-    /// Tests error branches for invalid property formatting, condition evaluation errors, and missing navigation targets.
-    #[test]
-    #[allow(clippy::too_many_lines)]
-    fn test_ui_engine_error_paths() {
-        // 1. evaluate_conditions_and_formatting format_string error
-        let mut engine1 = UiEngine::new(EvaluationContext::new());
-        let mut dlg1 = DialogDefinition {
-            name: "ErrorDlg".to_string(),
-            h_centering: 50,
-            v_centering: 50,
-            width: 100,
-            height: 100,
-            attributes: DIALOG_ATTR_VISIBLE,
-            title: None,
-            control_first: String::new(),
-            control_default: None,
-            control_cancel: None,
-        };
-        let ctrl_bad_fmt = ControlDefinition::new(
-            "ErrorDlg",
-            "BadFmt",
-            ControlType::Text,
+    /// Populates `NonModal` controls, conditions, events, and event mappings on `engine`.
+    fn populate_non_modal_edge_case_dialog(engine: &mut UiEngine) {
+        engine.add_control(
+            ControlDefinition::new(
+                "NonModal",
+                "UnboundEdit",
+                ControlType::Edit,
+                DluRect::new(0, 0, 10, 10),
+                0,
+            )
+            .property("UNSET_PROP"),
+        );
+        engine.add_control(
+            ControlDefinition::new(
+                "NonModal",
+                "BoundEdit",
+                ControlType::Edit,
+                DluRect::new(0, 0, 10, 10),
+                0,
+            )
+            .property("BOUND_PROP"),
+        );
+        engine.add_control(
+            ControlDefinition::new(
+                "NonModal",
+                "TemplatedText",
+                ControlType::Text,
+                DluRect::new(0, 0, 10, 10),
+                0,
+            )
+            .text("Value is [PROP1]"),
+        );
+        engine.add_control(ControlDefinition::new(
+            "NonModal",
+            "Btn",
+            ControlType::PushButton,
             DluRect::new(0, 0, 10, 10),
             0,
-        )
-        .text("[Unclosed");
-        dlg1.control_first = "BadFmt".to_string();
-        engine1.add_dialog(dlg1);
-        engine1.add_control(ctrl_bad_fmt);
-        assert!(engine1.set_active_dialog("ErrorDlg").is_err());
+        ));
 
-        // 2. evaluate_conditions_and_formatting condition error
-        let mut engine2 = UiEngine::new(EvaluationContext::new());
-        let dlg2 = DialogDefinition {
-            name: "CondErrDlg".to_string(),
-            h_centering: 50,
-            v_centering: 50,
-            width: 100,
-            height: 100,
-            attributes: DIALOG_ATTR_VISIBLE,
-            title: None,
-            control_first: String::new(),
-            control_default: None,
-            control_cancel: None,
-        };
-        engine2.add_dialog(dlg2);
-        engine2.add_condition(ControlCondition {
-            dialog: "CondErrDlg".to_string(),
-            control: "Btn".to_string(),
-            action: ControlConditionAction::Enable,
-            condition: "A === B".to_string(),
-        });
-        assert!(engine2.set_active_dialog("CondErrDlg").is_err());
-
-        // 3. click_control event.is_satisfied error
-        let mut engine3 = UiEngine::new(EvaluationContext::new());
-        let dlg3 = DialogDefinition {
-            name: "SatisfyErrDlg".to_string(),
-            h_centering: 50,
-            v_centering: 50,
-            width: 100,
-            height: 100,
-            attributes: DIALOG_ATTR_VISIBLE,
-            title: None,
-            control_first: String::new(),
-            control_default: None,
-            control_cancel: None,
-        };
-        engine3.add_dialog(dlg3);
-        assert!(engine3.set_active_dialog("SatisfyErrDlg").is_ok());
-        engine3.add_event(ControlEvent::new(
-            "SatisfyErrDlg",
+        for (ctrl, action, cond) in [
+            ("Btn", ControlConditionAction::Default, "1 = 1"),
+            ("Btn", ControlConditionAction::Show, "1 = 1"),
+            ("Btn", ControlConditionAction::Hide, "1 = 1"),
+            ("Btn", ControlConditionAction::Disable, "1 = 0"),
+            (
+                "NonExistentControl",
+                ControlConditionAction::Enable,
+                "1 = 1",
+            ),
+        ] {
+            engine.add_condition(ControlCondition {
+                dialog: "NonModal".to_string(),
+                control: ctrl.to_string(),
+                action,
+                condition: cond.to_string(),
+            });
+        }
+        engine.add_event(ControlEvent::new(
+            "NonModal",
             "Btn",
-            ControlEventType::Reset,
-            Some("A === B".to_string()),
+            ControlEventType::DoAction("UnsatisfiedAction".to_string()),
+            Some("1 = 0".to_string()),
             1,
         ));
-        assert!(engine3.click_control("SatisfyErrDlg", "Btn").is_err());
+        engine.add_event(ControlEvent::new(
+            "NonModal",
+            "Btn",
+            ControlEventType::SpawnWaitDialog("WaitDlg".to_string()),
+            None,
+            2,
+        ));
+        engine.add_event_mapping(EventMapping {
+            dialog: "NonModal".to_string(),
+            control: "Btn".to_string(),
+            event: "SetProgress".to_string(),
+            attribute: "Progress".to_string(),
+        });
+    }
 
-        // 4. click_control NewDialog / SpawnDialog with nonexistent target
-        let mut engine4 = UiEngine::new(EvaluationContext::new());
-        let dlg4 = DialogDefinition {
-            name: "NavErrDlg".to_string(),
+    /// Tests edge cases: `is_modal`, unbound properties, `Default` and `Show` conditions, `SpawnWaitDialog`, progress clamping, and state mutations.
+    #[test]
+    fn test_ui_engine_edge_cases() {
+        assert!(make_minimal_dialog("ModalDlg", DIALOG_ATTR_MODAL).is_modal());
+        let non_modal = make_minimal_dialog("NonModal", DIALOG_ATTR_VISIBLE);
+        assert!(!non_modal.is_modal());
+
+        let mut engine = UiEngine::new(EvaluationContext::new());
+        assert!(engine.active_dialog().is_none());
+        assert!(engine.evaluate_conditions_and_formatting().is_ok());
+        engine.add_dialog(non_modal);
+        populate_non_modal_edge_case_dialog(&mut engine);
+
+        assert!(engine.set_active_dialog("NoSuchDlg").is_err());
+        engine.context_mut().set_property("PROP1", "Hello");
+        engine
+            .context_mut()
+            .set_property("BOUND_PROP", "BoundValue");
+        assert!(engine.set_active_dialog("NonModal").is_ok());
+        assert!(engine.active_dialog().is_some());
+        assert_eq!(
+            engine
+                .get_control_state("NonModal", "BoundEdit")
+                .and_then(|s| s.bound_value.as_deref()),
+            Some("BoundValue")
+        );
+        let btn_st = engine.get_control_state("NonModal", "Btn");
+        assert_eq!(btn_st.map(|s| s.is_default), Some(true));
+        assert_eq!(btn_st.map(|s| s.is_visible), Some(false));
+        assert_eq!(engine.click_control("NonModal", "Btn"), Ok(None));
+        assert_eq!(
+            engine.action_log().last().map(String::as_str),
+            Some("SpawnWaitDialog(WaitDlg)")
+        );
+
+        assert_headless_navigation_and_progress_clamping(&mut engine);
+    }
+
+    /// Constructs a minimal `100x100` [`DialogDefinition`] named `name` with `attributes`.
+    fn make_minimal_dialog(name: &str, attributes: u32) -> DialogDefinition {
+        DialogDefinition {
+            name: name.to_string(),
             h_centering: 50,
             v_centering: 50,
             width: 100,
             height: 100,
-            attributes: DIALOG_ATTR_VISIBLE,
+            attributes,
             title: None,
             control_first: String::new(),
             control_default: None,
             control_cancel: None,
-        };
-        engine4.add_dialog(dlg4);
-        assert!(engine4.set_active_dialog("NavErrDlg").is_ok());
-        engine4.add_event(ControlEvent::new(
-            "NavErrDlg",
-            "NewDlgBtn",
-            ControlEventType::NewDialog("GhostDlg".to_string()),
-            None,
-            1,
-        ));
-        assert!(engine4.click_control("NavErrDlg", "NewDlgBtn").is_err());
+        }
+    }
 
-        engine4.add_event(ControlEvent::new(
-            "NavErrDlg",
-            "SpawnDlgBtn",
-            ControlEventType::SpawnDialog("GhostDlg".to_string()),
-            None,
-            1,
-        ));
-        assert!(engine4.click_control("NavErrDlg", "SpawnDlgBtn").is_err());
-
-        // 5. click_control SetProperty format_string error
-        engine4.add_event(ControlEvent::new(
-            "NavErrDlg",
-            "SetPropBtn",
-            ControlEventType::SetProperty {
-                property: "P".to_string(),
-                value: "[Unclosed".to_string(),
-            },
-            None,
-            1,
-        ));
-        assert!(engine4.click_control("NavErrDlg", "SetPropBtn").is_err());
-
-        // 6. EndDialog return to modal parent that has condition error on re-evaluation
+    /// Exercises modal-return and post-mutation condition evaluation errors in `UiEngine`.
+    fn assert_modal_return_and_set_property_errors() {
         let mut engine5 = UiEngine::new(EvaluationContext::new());
-        let parent_dlg = DialogDefinition {
-            name: "ParentDlg".to_string(),
-            h_centering: 50,
-            v_centering: 50,
-            width: 100,
-            height: 100,
-            attributes: DIALOG_ATTR_VISIBLE,
-            title: None,
-            control_first: String::new(),
-            control_default: None,
-            control_cancel: None,
-        };
-        let child_dlg = DialogDefinition {
-            name: "ChildDlg".to_string(),
-            h_centering: 50,
-            v_centering: 50,
-            width: 100,
-            height: 100,
-            attributes: DIALOG_ATTR_MODAL,
-            title: None,
-            control_first: String::new(),
-            control_default: None,
-            control_cancel: None,
-        };
-        engine5.add_dialog(parent_dlg);
-        engine5.add_dialog(child_dlg);
+        engine5.add_dialog(make_minimal_dialog("ParentDlg", DIALOG_ATTR_VISIBLE));
+        engine5.add_dialog(make_minimal_dialog("ChildDlg", DIALOG_ATTR_MODAL));
         assert!(engine5.set_active_dialog("ParentDlg").is_ok());
         engine5.add_event(ControlEvent::new(
             "ParentDlg",
@@ -1902,7 +1657,6 @@ mod tests {
             1,
         ));
         assert!(engine5.click_control("ParentDlg", "OpenChildBtn").is_ok());
-
         engine5.add_condition(ControlCondition {
             dialog: "ParentDlg".to_string(),
             control: "C".to_string(),
@@ -1918,21 +1672,8 @@ mod tests {
         ));
         assert!(engine5.click_control("ChildDlg", "ExitBtn").is_err());
 
-        // 7. SetProperty and Reset evaluation error when condition fails
         let mut engine6 = UiEngine::new(EvaluationContext::new());
-        let dlg6 = DialogDefinition {
-            name: "SetPropErrDlg".to_string(),
-            h_centering: 50,
-            v_centering: 50,
-            width: 100,
-            height: 100,
-            attributes: DIALOG_ATTR_VISIBLE,
-            title: None,
-            control_first: String::new(),
-            control_default: None,
-            control_cancel: None,
-        };
-        engine6.add_dialog(dlg6);
+        engine6.add_dialog(make_minimal_dialog("SetPropErrDlg", DIALOG_ATTR_VISIBLE));
         assert!(engine6.set_active_dialog("SetPropErrDlg").is_ok());
         engine6.add_condition(ControlCondition {
             dialog: "SetPropErrDlg".to_string(),
@@ -1951,7 +1692,6 @@ mod tests {
             1,
         ));
         assert!(engine6.click_control("SetPropErrDlg", "SetBtn").is_err());
-
         engine6.add_event(ControlEvent::new(
             "SetPropErrDlg",
             "ResetBtn",
@@ -1961,177 +1701,87 @@ mod tests {
         ));
         assert!(engine6.click_control("SetPropErrDlg", "ResetBtn").is_err());
     }
-    #[allow(clippy::cognitive_complexity)]
-    /// Tests two-way data binding, checkbox toggling, radio selection, and custom actions execution.
+
+    /// Tests error branches for invalid property formatting, condition evaluation errors, and missing navigation targets.
     #[test]
-    #[allow(clippy::too_many_lines)]
-    #[allow(clippy::manual_flatten)]
-    fn test_ui_engine_two_way_binding_and_custom_actions() {
-        let mut context = EvaluationContext::new();
-        context.set_property("EDIT_PROP", "InitialText");
-        context.set_property("CHECK_PROP", "0");
-        context.set_property("RADIO_PROP", "OptA");
-
-        let mut engine = UiEngine::new(context);
-        let dlg = DialogDefinition {
-            name: "BindingDlg".to_string(),
-            h_centering: 50,
-            v_centering: 50,
-            width: 300,
-            height: 200,
-            attributes: DIALOG_ATTR_VISIBLE,
-            title: Some("Binding Test".to_string()),
-            control_first: "Edit1".to_string(),
-            control_default: Some("OkBtn".to_string()),
-            control_cancel: Some("CancelBtn".to_string()),
-        };
-        engine.add_dialog(dlg);
-
-        let edit_ctrl = ControlDefinition::new(
-            "BindingDlg",
-            "Edit1",
-            ControlType::Edit,
-            DluRect::new(10, 10, 100, 15),
-            3,
-        )
-        .property("EDIT_PROP")
-        .text("InitialText");
-        engine.add_control(edit_ctrl);
-
-        let check_ctrl = ControlDefinition::new(
-            "BindingDlg",
-            "Check1",
-            ControlType::CheckBox,
-            DluRect::new(10, 30, 100, 15),
-            3,
-        )
-        .property("CHECK_PROP")
-        .text("Enable Feature");
-        engine.add_control(check_ctrl);
-
-        let radio_ctrl = ControlDefinition::new(
-            "BindingDlg",
-            "RadioGroup",
-            ControlType::RadioButtonGroup,
-            DluRect::new(10, 50, 100, 30),
-            3,
-        )
-        .property("RADIO_PROP")
-        .text("OptA");
-        engine.add_control(radio_ctrl);
-
-        assert!(engine.set_active_dialog("BindingDlg").is_ok());
-
-        // 1. Two-way binding for Edit control
-        assert!(engine
-            .update_control_value("BindingDlg", "Edit1", "UpdatedText")
-            .is_ok());
-        assert_eq!(
-            engine.context().get_property("EDIT_PROP"),
-            Some("UpdatedText")
+    fn test_ui_engine_error_paths() {
+        let mut engine1 = UiEngine::new(EvaluationContext::new());
+        let mut dlg1 = make_minimal_dialog("ErrorDlg", DIALOG_ATTR_VISIBLE);
+        dlg1.control_first = "BadFmt".to_string();
+        engine1.add_dialog(dlg1);
+        engine1.add_control(
+            ControlDefinition::new(
+                "ErrorDlg",
+                "BadFmt",
+                ControlType::Text,
+                DluRect::new(0, 0, 10, 10),
+                0,
+            )
+            .text("[Unclosed"),
         );
-        assert_eq!(
-            engine
-                .get_control_state("BindingDlg", "Edit1")
-                .map(|s| s.current_text.as_str()),
-            Some("UpdatedText")
-        );
+        assert!(engine1.set_active_dialog("ErrorDlg").is_err());
 
-        // 2. Checkbox toggling
-        assert!(engine.toggle_checkbox("BindingDlg", "Check1").is_ok());
-        assert_eq!(engine.context().get_property("CHECK_PROP"), Some("1"));
-        assert!(engine.toggle_checkbox("BindingDlg", "Check1").is_ok());
-        assert_eq!(engine.context().get_property("CHECK_PROP"), Some("0"));
+        let mut engine2 = UiEngine::new(EvaluationContext::new());
+        engine2.add_dialog(make_minimal_dialog("CondErrDlg", DIALOG_ATTR_VISIBLE));
+        engine2.add_condition(ControlCondition {
+            dialog: "CondErrDlg".to_string(),
+            control: "Btn".to_string(),
+            action: ControlConditionAction::Enable,
+            condition: "A === B".to_string(),
+        });
+        assert!(engine2.set_active_dialog("CondErrDlg").is_err());
 
-        // 3. Radio button selection
-        assert!(engine
-            .select_radio_button("BindingDlg", "RadioGroup", "OptB")
-            .is_ok());
-        assert_eq!(engine.context().get_property("RADIO_PROP"), Some("OptB"));
-
-        // 4. Custom action registration and synchronous execution on DoAction
-        let mut executor = CustomActionExecutor::new();
-        executor.set_mock_result("ValidateAction", 0);
-        engine.set_custom_action_executor(executor);
-        assert!(engine.custom_action_executor().is_some());
-        assert!(engine.custom_action_executor_mut().is_some());
-
-        for ca_res in [
-            CustomActionDefinition::parse("ValidateAction", 1, "BinarySrc", "ValidateFn"),
-            CustomActionDefinition::parse("", 0, "", ""),
-        ] {
-            if let Ok(ca) = ca_res {
-                engine.add_custom_action(ca);
-            }
-        }
-
-        let action_btn = ControlDefinition::new(
-            "BindingDlg",
-            "ActionBtn",
-            ControlType::PushButton,
-            DluRect::new(10, 90, 50, 15),
-            3,
-        );
-        engine.add_control(action_btn);
-        engine.add_event(ControlEvent::new(
-            "BindingDlg",
-            "ActionBtn",
-            ControlEventType::DoAction("ValidateAction".to_string()),
-            None,
+        let mut engine3 = UiEngine::new(EvaluationContext::new());
+        engine3.add_dialog(make_minimal_dialog("SatisfyErrDlg", DIALOG_ATTR_VISIBLE));
+        assert!(engine3.set_active_dialog("SatisfyErrDlg").is_ok());
+        engine3.add_event(ControlEvent::new(
+            "SatisfyErrDlg",
+            "Btn",
+            ControlEventType::Reset,
+            Some("A === B".to_string()),
             1,
         ));
+        assert!(engine3.click_control("SatisfyErrDlg", "Btn").is_err());
 
-        let res = engine.click_control("BindingDlg", "ActionBtn");
-        assert_eq!(res.as_ref().map(|r| r.as_ref()), Ok(None));
-        assert!(engine
-            .action_log()
-            .iter()
-            .any(|a| a.contains("ValidateAction")));
-
-        // 5. Failing Custom Action on DoAction
-        let mut fail_executor = CustomActionExecutor::new();
-        fail_executor.set_mock_result("FailAction", 1603);
-        engine.set_custom_action_executor(fail_executor);
-
-        for fail_ca_res in [
-            CustomActionDefinition::parse("FailAction", 1, "BinarySrc", "FailFn"),
-            CustomActionDefinition::parse("", 0, "", ""),
+        let mut engine4 = UiEngine::new(EvaluationContext::new());
+        engine4.add_dialog(make_minimal_dialog("NavErrDlg", DIALOG_ATTR_VISIBLE));
+        assert!(engine4.set_active_dialog("NavErrDlg").is_ok());
+        for (btn, ev) in [
+            (
+                "NewDlgBtn",
+                ControlEventType::NewDialog("GhostDlg".to_string()),
+            ),
+            (
+                "SpawnDlgBtn",
+                ControlEventType::SpawnDialog("GhostDlg".to_string()),
+            ),
+            (
+                "SetPropBtn",
+                ControlEventType::SetProperty {
+                    property: "P".to_string(),
+                    value: "[Unclosed".to_string(),
+                },
+            ),
         ] {
-            if let Ok(fail_ca) = fail_ca_res {
-                engine.add_custom_action(fail_ca);
-            }
+            engine4.add_event(ControlEvent::new("NavErrDlg", btn, ev, None, 1));
+            assert!(engine4.click_control("NavErrDlg", btn).is_err());
         }
-        engine.add_event(ControlEvent::new(
-            "BindingDlg",
-            "ActionBtn",
-            ControlEventType::DoAction("FailAction".to_string()),
-            None,
-            2,
-        ));
-        assert!(engine.click_control("BindingDlg", "ActionBtn").is_err());
 
-        // 6. SpawnDialog and modal stack popping via EndDialog
-        let modal_dlg = DialogDefinition {
-            name: "ModalDlg".to_string(),
-            h_centering: 50,
-            v_centering: 50,
-            width: 200,
-            height: 150,
-            attributes: 3,
-            title: Some("Modal".to_string()),
-            control_first: "CloseBtn".to_string(),
-            control_default: None,
-            control_cancel: None,
-        };
+        assert_modal_return_and_set_property_errors();
+    }
+
+    /// Exercises `SpawnDialog` modal stack popping and `SpawnWaitDialog` tracking on `engine`.
+    fn assert_modal_stack_pop_and_wait_dialog(engine: &mut UiEngine) {
+        let mut modal_dlg = make_minimal_dialog("ModalDlg", 3);
+        modal_dlg.control_first = "CloseBtn".to_string();
         engine.add_dialog(modal_dlg);
-        let close_btn = ControlDefinition::new(
+        engine.add_control(ControlDefinition::new(
             "ModalDlg",
             "CloseBtn",
             ControlType::PushButton,
             DluRect::new(10, 10, 50, 15),
             3,
-        );
-        engine.add_control(close_btn);
+        ));
         engine.add_event(ControlEvent::new(
             "ModalDlg",
             "CloseBtn",
@@ -2139,8 +1789,6 @@ mod tests {
             None,
             1,
         ));
-
-        // Event on BindingDlg that spawns ModalDlg and SpawnWaitDialog
         engine.add_event(ControlEvent::new(
             "BindingDlg",
             "ActionBtn",
@@ -2156,41 +1804,92 @@ mod tests {
             4,
         ));
 
-        // Restore working executor so event chain proceeds
         let mut ok_executor = CustomActionExecutor::new();
         ok_executor.set_mock_result("ValidateAction", 0);
         ok_executor.set_mock_result("FailAction", 0);
         engine.set_custom_action_executor(ok_executor);
 
-        let _ = engine.click_control("BindingDlg", "ActionBtn");
+        assert_eq!(engine.click_control("BindingDlg", "ActionBtn"), Ok(None));
         assert_eq!(
             engine.active_dialog().map(|d| d.name.as_str()),
             Some("ModalDlg")
         );
         assert_eq!(engine.wait_dialog.as_deref(), Some("WaitDlg"));
-
-        // Close modal dialog, popping back to BindingDlg
-        let modal_ret = engine.click_control("ModalDlg", "CloseBtn");
-        assert_eq!(modal_ret.as_ref().map(|r| r.as_ref()), Ok(None));
+        assert_eq!(engine.click_control("ModalDlg", "CloseBtn"), Ok(None));
         assert_eq!(
             engine.active_dialog().map(|d| d.name.as_str()),
             Some("BindingDlg")
         );
+    }
 
-        // 7. DoAction when custom_action_executor is None
+    /// Exercises `DoAction` custom action execution, modal dialog stack popping, and no-executor fallback on `engine`.
+    fn assert_custom_action_and_modal_stack_events(engine: &mut UiEngine) {
+        let mut executor = CustomActionExecutor::new();
+        executor.set_mock_result("ValidateAction", 0);
+        engine.set_custom_action_executor(executor);
+        assert!(engine.custom_action_executor().is_some());
+        assert!(engine.custom_action_executor_mut().is_some());
+
+        for ca in [
+            CustomActionDefinition::parse("ValidateAction", 1, "BinarySrc", "ValidateFn"),
+            CustomActionDefinition::parse("", 0, "", ""),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            engine.add_custom_action(ca);
+        }
+
+        engine.add_control(ControlDefinition::new(
+            "BindingDlg",
+            "ActionBtn",
+            ControlType::PushButton,
+            DluRect::new(10, 90, 50, 15),
+            3,
+        ));
+        engine.add_event(ControlEvent::new(
+            "BindingDlg",
+            "ActionBtn",
+            ControlEventType::DoAction("ValidateAction".to_string()),
+            None,
+            1,
+        ));
+        assert_eq!(engine.click_control("BindingDlg", "ActionBtn"), Ok(None));
+        assert!(engine
+            .action_log()
+            .iter()
+            .any(|a| a.contains("ValidateAction")));
+
+        let mut fail_executor = CustomActionExecutor::new();
+        fail_executor.set_mock_result("FailAction", 1603);
+        engine.set_custom_action_executor(fail_executor);
+        for ca in [
+            CustomActionDefinition::parse("FailAction", 1, "BinarySrc", "FailFn"),
+            CustomActionDefinition::parse("", 0, "", ""),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            engine.add_custom_action(ca);
+        }
+        engine.add_event(ControlEvent::new(
+            "BindingDlg",
+            "ActionBtn",
+            ControlEventType::DoAction("FailAction".to_string()),
+            None,
+            2,
+        ));
+        assert!(engine.click_control("BindingDlg", "ActionBtn").is_err());
+
+        assert_modal_stack_pop_and_wait_dialog(engine);
+    }
+
+    /// Exercises `DoAction` when `custom_action_executor` is `None`.
+    fn assert_no_executor_do_action_fallback() {
         let mut no_exec_engine = UiEngine::new(EvaluationContext::new());
-        no_exec_engine.add_dialog(DialogDefinition {
-            name: "NoExecDlg".to_string(),
-            h_centering: 50,
-            v_centering: 50,
-            width: 200,
-            height: 150,
-            attributes: 3,
-            title: None,
-            control_first: "Btn".to_string(),
-            control_default: None,
-            control_cancel: None,
-        });
+        let mut dlg = make_minimal_dialog("NoExecDlg", 3);
+        dlg.control_first = "Btn".to_string();
+        no_exec_engine.add_dialog(dlg);
         no_exec_engine.add_control(ControlDefinition::new(
             "NoExecDlg",
             "Btn",
@@ -2198,13 +1897,14 @@ mod tests {
             DluRect::new(10, 10, 50, 15),
             3,
         ));
-        for no_exec_ca_res in [
+        for ca in [
             CustomActionDefinition::parse("ActionNoExec", 1, "BinarySrc", "Fn"),
             CustomActionDefinition::parse("", 0, "", ""),
-        ] {
-            if let Ok(no_exec_ca) = no_exec_ca_res {
-                no_exec_engine.add_custom_action(no_exec_ca);
-            }
+        ]
+        .into_iter()
+        .flatten()
+        {
+            no_exec_engine.add_custom_action(ca);
         }
         no_exec_engine.add_event(ControlEvent::new(
             "NoExecDlg",
@@ -2214,9 +1914,72 @@ mod tests {
             1,
         ));
         assert!(no_exec_engine.set_active_dialog("NoExecDlg").is_ok());
-        let _ = no_exec_engine.click_control("NoExecDlg", "Btn");
+        assert_eq!(no_exec_engine.click_control("NoExecDlg", "Btn"), Ok(None));
+    }
 
-        // 8. DoAction when evaluate_conditions_and_formatting fails
+    /// Tests two-way data binding, checkbox toggling, radio selection, and custom actions execution.
+    #[test]
+    fn test_ui_engine_two_way_binding_and_custom_actions() {
+        let mut context = EvaluationContext::new();
+        context.set_property("EDIT_PROP", "InitialText");
+        context.set_property("CHECK_PROP", "0");
+        context.set_property("RADIO_PROP", "OptA");
+
+        let mut engine = UiEngine::new(context);
+        let mut dlg = make_minimal_dialog("BindingDlg", DIALOG_ATTR_VISIBLE);
+        dlg.control_first = "Edit1".to_string();
+        engine.add_dialog(dlg);
+        for (name, ctype, y, prop, txt) in [
+            ("Edit1", ControlType::Edit, 10, "EDIT_PROP", "InitialText"),
+            (
+                "Check1",
+                ControlType::CheckBox,
+                30,
+                "CHECK_PROP",
+                "Enable Feature",
+            ),
+            (
+                "RadioGroup",
+                ControlType::RadioButtonGroup,
+                50,
+                "RADIO_PROP",
+                "OptA",
+            ),
+        ] {
+            engine.add_control(
+                ControlDefinition::new("BindingDlg", name, ctype, DluRect::new(10, y, 100, 15), 3)
+                    .property(prop)
+                    .text(txt),
+            );
+        }
+        assert!(engine.set_active_dialog("BindingDlg").is_ok());
+
+        assert!(engine
+            .update_control_value("BindingDlg", "Edit1", "UpdatedText")
+            .is_ok());
+        assert_eq!(
+            engine.context().get_property("EDIT_PROP"),
+            Some("UpdatedText")
+        );
+        assert_eq!(
+            engine
+                .get_control_state("BindingDlg", "Edit1")
+                .map(|s| s.current_text.as_str()),
+            Some("UpdatedText")
+        );
+
+        assert!(engine.toggle_checkbox("BindingDlg", "Check1").is_ok());
+        assert_eq!(engine.context().get_property("CHECK_PROP"), Some("1"));
+        assert!(engine.toggle_checkbox("BindingDlg", "Check1").is_ok());
+        assert_eq!(engine.context().get_property("CHECK_PROP"), Some("0"));
+        assert!(engine
+            .select_radio_button("BindingDlg", "RadioGroup", "OptB")
+            .is_ok());
+        assert_eq!(engine.context().get_property("RADIO_PROP"), Some("OptB"));
+
+        assert_custom_action_and_modal_stack_events(&mut engine);
+        assert_no_executor_do_action_fallback();
+
         engine.add_condition(ControlCondition {
             dialog: "BindingDlg".to_string(),
             control: "ActionBtn".to_string(),
@@ -2228,156 +1991,99 @@ mod tests {
 
     /// Tests `load_from_database` populating dialogs, controls, conditions, events, and actions.
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn test_ui_engine_load_from_database() {
-        use crate::database::tables::record::Record;
-
         let mut db = LinkedDatabase::new().unwrap_or_default();
-
-        // 1. Dialog table
+        let s = |v: &str| FieldValue::String(v.to_string());
         db.add_record(
             "Dialog",
             Record::with_fields(vec![
-                FieldValue::String("WelcomeDlg".to_string()),
+                s("WelcomeDlg"),
                 FieldValue::Short(50),
                 FieldValue::Short(50),
                 FieldValue::Short(370),
                 FieldValue::Short(270),
                 FieldValue::Long(3),
-                FieldValue::String("Welcome to [ProductName]".to_string()),
-                FieldValue::String("NextBtn".to_string()),
-                FieldValue::String("NextBtn".to_string()),
-                FieldValue::String("CancelBtn".to_string()),
+                s("Welcome to [ProductName]"),
+                s("NextBtn"),
+                s("NextBtn"),
+                s("CancelBtn"),
             ]),
         );
-
-        // 2. Control table
-        db.add_record(
-            "Control",
-            Record::with_fields(vec![
-                FieldValue::String("WelcomeDlg".to_string()),
-                FieldValue::String("NextBtn".to_string()),
-                FieldValue::String("PushButton".to_string()),
-                FieldValue::Short(236),
-                FieldValue::Short(243),
-                FieldValue::Short(56),
-                FieldValue::Short(17),
-                FieldValue::Long(3),
-                FieldValue::Null,
-                FieldValue::String("Next".to_string()),
-                FieldValue::Null,
-                FieldValue::Null,
-            ]),
-        );
-        db.add_record(
-            "Control",
-            Record::with_fields(vec![
-                FieldValue::String("WelcomeDlg".to_string()),
-                FieldValue::String("CancelBtn".to_string()),
-                FieldValue::String("PushButton".to_string()),
-                FieldValue::Short(304),
-                FieldValue::Short(243),
-                FieldValue::Short(56),
-                FieldValue::Short(17),
-                FieldValue::Long(3),
-                FieldValue::Null,
-                FieldValue::String("Cancel".to_string()),
-                FieldValue::Null,
-                FieldValue::Null,
-            ]),
-        );
-
-        // 3. ControlEvent table
+        for (btn, x, txt) in [("NextBtn", 236, "Next"), ("CancelBtn", 304, "Cancel")] {
+            db.add_record(
+                "Control",
+                Record::with_fields(vec![
+                    s("WelcomeDlg"),
+                    s(btn),
+                    s("PushButton"),
+                    FieldValue::Short(x),
+                    FieldValue::Short(243),
+                    FieldValue::Short(56),
+                    FieldValue::Short(17),
+                    FieldValue::Long(3),
+                    FieldValue::Null,
+                    s(txt),
+                    FieldValue::Null,
+                    FieldValue::Null,
+                ]),
+            );
+        }
         db.add_record(
             "ControlEvent",
             Record::with_fields(vec![
-                FieldValue::String("WelcomeDlg".to_string()),
-                FieldValue::String("NextBtn".to_string()),
-                FieldValue::String("EndDialog".to_string()),
-                FieldValue::String("Return".to_string()),
-                FieldValue::String("1".to_string()),
+                s("WelcomeDlg"),
+                s("NextBtn"),
+                s("EndDialog"),
+                s("Return"),
+                s("1"),
                 FieldValue::Short(1),
             ]),
         );
-
-        // 4. ControlCondition table
         db.add_record(
             "ControlCondition",
-            Record::with_fields(vec![
-                FieldValue::String("WelcomeDlg".to_string()),
-                FieldValue::String("NextBtn".to_string()),
-                FieldValue::String("Enable".to_string()),
-                FieldValue::String("1".to_string()),
-            ]),
+            Record::with_fields(vec![s("WelcomeDlg"), s("NextBtn"), s("Enable"), s("1")]),
         );
-
-        // 5. EventMapping table
         db.add_record(
             "EventMapping",
             Record::with_fields(vec![
-                FieldValue::String("WelcomeDlg".to_string()),
-                FieldValue::String("NextBtn".to_string()),
-                FieldValue::String("SetProgress".to_string()),
-                FieldValue::String("Progress".to_string()),
+                s("WelcomeDlg"),
+                s("NextBtn"),
+                s("SetProgress"),
+                s("Progress"),
             ]),
         );
-
-        // 6. CustomAction & Binary tables
-        db.add_record(
-            "Binary",
-            Record::with_fields(vec![
-                FieldValue::String("TestBin".to_string()),
-                FieldValue::String("data".to_string()),
-            ]),
-        );
-
+        db.add_record("Binary", Record::with_fields(vec![s("TestBin"), s("data")]));
         db.add_record(
             "CustomAction",
             Record::with_fields(vec![
-                FieldValue::String("TestAction".to_string()),
+                s("TestAction"),
                 FieldValue::Long(1),
-                FieldValue::String("TestBin".to_string()),
-                FieldValue::String("Entry".to_string()),
+                s("TestBin"),
+                s("Entry"),
             ]),
         );
-
-        // 7. InstallUISequence table
         db.add_record(
             "InstallUISequence",
-            Record::with_fields(vec![
-                FieldValue::String("WelcomeDlg".to_string()),
-                FieldValue::String("1".to_string()),
-                FieldValue::Short(100),
-            ]),
+            Record::with_fields(vec![s("WelcomeDlg"), s("1"), FieldValue::Short(100)]),
         );
 
         let mut context = EvaluationContext::new();
         context.set_property("ProductName", "LoadedApp");
         let mut engine = UiEngine::new(context);
         assert!(engine.load_from_database(&db).is_ok());
-
         assert_eq!(
             engine.active_dialog().map(|d| d.name.as_str()),
             Some("WelcomeDlg")
         );
         assert_eq!(engine.get_dialog_controls("WelcomeDlg").len(), 2);
-        let ret = engine.click_control("WelcomeDlg", "NextBtn");
         assert_eq!(
-            ret.as_ref().map(|r| r.as_ref()),
-            Ok(Some(&DialogReturnCode::Return))
+            engine.click_control("WelcomeDlg", "NextBtn"),
+            Ok(Some(DialogReturnCode::Return))
         );
     }
 
-    /// Tests `load_from_database` covering all `FieldValue` variants (Short, Long, Null),
-    /// fallback defaults, invalid rows, and sequence ordering.
-    #[test]
-    #[allow(clippy::too_many_lines)]
-    fn test_ui_engine_load_from_database_coverage_matrix() {
-        use crate::database::tables::record::Record;
-
-        let mut db = LinkedDatabase::new().unwrap_or_default();
-
-        // 1. Dialog with Long centering/dimensions and Short attributes
+    /// Populates `db` with `Long`/`Short`/`Null` and malformed UI rows for [`test_ui_engine_load_from_database_coverage_matrix`].
+    fn populate_ui_database_field_matrix(db: &mut LinkedDatabase) {
         db.add_record(
             "Dialog",
             Record::with_fields(vec![
@@ -2393,28 +2099,11 @@ mod tests {
                 FieldValue::String("CancelCtrl".to_string()),
             ]),
         );
-
-        // Dialog with defaults (Null fields for everything except name)
-        db.add_record(
-            "Dialog",
-            Record::with_fields(vec![
-                FieldValue::String("DlgDefaults".to_string()),
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-            ]),
-        );
-
-        // Dialog skipped (first field is not String)
+        let mut dlg_def = vec![FieldValue::String("DlgDefaults".to_string())];
+        dlg_def.extend(std::iter::repeat_n(FieldValue::Null, 9));
+        db.add_record("Dialog", Record::with_fields(dlg_def));
         db.add_record("Dialog", Record::with_fields(vec![FieldValue::Short(123)]));
 
-        // 2. Control table: Long coordinates/dimensions and Short attributes, plus all optional fields
         db.add_record(
             "Control",
             Record::with_fields(vec![
@@ -2432,27 +2121,12 @@ mod tests {
                 FieldValue::String("HelpText".to_string()),
             ]),
         );
-
-        // Control with defaults (Null coordinates and dimensions)
-        db.add_record(
-            "Control",
-            Record::with_fields(vec![
-                FieldValue::String("DlgLong".to_string()),
-                FieldValue::String("CtrlDef".to_string()),
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-            ]),
-        );
-
-        // Control records skipped (missing dialog or control name)
+        let mut ctrl_def = vec![
+            FieldValue::String("DlgLong".to_string()),
+            FieldValue::String("CtrlDef".to_string()),
+        ];
+        ctrl_def.extend(std::iter::repeat_n(FieldValue::Null, 10));
+        db.add_record("Control", Record::with_fields(ctrl_def));
         db.add_record("Control", Record::with_fields(vec![FieldValue::Short(1)]));
         db.add_record(
             "Control",
@@ -2462,82 +2136,60 @@ mod tests {
             ]),
         );
 
-        // 3. ControlCondition table
-        db.add_record(
-            "ControlCondition",
-            Record::with_fields(vec![
-                FieldValue::String("DlgLong".to_string()),
-                FieldValue::String("CtrlLong".to_string()),
-                FieldValue::String("Disable".to_string()),
-                FieldValue::String("PROP = 1".to_string()),
-            ]),
-        );
-        // Skipped: invalid action string
-        db.add_record(
-            "ControlCondition",
-            Record::with_fields(vec![
-                FieldValue::String("DlgLong".to_string()),
-                FieldValue::String("CtrlLong".to_string()),
-                FieldValue::String("InvalidActionName".to_string()),
-                FieldValue::String("1".to_string()),
-            ]),
-        );
-        // Skipped: fewer fields than required
+        for (action, cond) in [("Disable", "PROP = 1"), ("InvalidActionName", "1")] {
+            db.add_record(
+                "ControlCondition",
+                Record::with_fields(vec![
+                    FieldValue::String("DlgLong".to_string()),
+                    FieldValue::String("CtrlLong".to_string()),
+                    FieldValue::String(action.to_string()),
+                    FieldValue::String(cond.to_string()),
+                ]),
+            );
+        }
         db.add_record(
             "ControlCondition",
             Record::with_fields(vec![FieldValue::String("DlgLong".to_string())]),
         );
+    }
 
-        // 4. ControlEvent table
-        // With Long order and empty condition string
-        db.add_record(
-            "ControlEvent",
-            Record::with_fields(vec![
-                FieldValue::String("DlgLong".to_string()),
-                FieldValue::String("CtrlLong".to_string()),
-                FieldValue::String("EndDialog".to_string()),
-                FieldValue::String("Return".to_string()),
+    /// Populates `ControlEvent`, `EventMapping`, `Binary`, `CustomAction`, and `InstallUISequence` matrix rows in `db`.
+    fn populate_ui_database_events_and_sequences(db: &mut LinkedDatabase) {
+        for (ev, arg, cond, ord) in [
+            (
+                "EndDialog",
+                "Return",
                 FieldValue::String(String::new()),
                 FieldValue::Long(5),
-            ]),
-        );
-        // With Null order and Null condition
-        db.add_record(
-            "ControlEvent",
-            Record::with_fields(vec![
-                FieldValue::String("DlgLong".to_string()),
-                FieldValue::String("CtrlLong".to_string()),
-                FieldValue::String("EndDialog".to_string()),
-                FieldValue::String("Exit".to_string()),
+            ),
+            ("EndDialog", "Exit", FieldValue::Null, FieldValue::Null),
+            (
+                "NonexistentEvent",
+                "Arg",
                 FieldValue::Null,
                 FieldValue::Null,
-            ]),
-        );
-        // Skipped: invalid event name
-        db.add_record(
-            "ControlEvent",
-            Record::with_fields(vec![
-                FieldValue::String("DlgLong".to_string()),
-                FieldValue::String("CtrlLong".to_string()),
-                FieldValue::String("NonexistentEvent".to_string()),
-                FieldValue::String("Arg".to_string()),
-                FieldValue::Null,
-                FieldValue::Null,
-            ]),
-        );
-        // Skipped: incomplete record
+            ),
+        ] {
+            db.add_record(
+                "ControlEvent",
+                Record::with_fields(vec![
+                    FieldValue::String("DlgLong".to_string()),
+                    FieldValue::String("CtrlLong".to_string()),
+                    FieldValue::String(ev.to_string()),
+                    FieldValue::String(arg.to_string()),
+                    cond,
+                    ord,
+                ]),
+            );
+        }
         db.add_record(
             "ControlEvent",
             Record::with_fields(vec![FieldValue::String("DlgLong".to_string())]),
         );
-
-        // 5. EventMapping table: incomplete record
         db.add_record(
             "EventMapping",
             Record::with_fields(vec![FieldValue::String("DlgLong".to_string())]),
         );
-
-        // 6. Binary table with non-string data
         db.add_record(
             "Binary",
             Record::with_fields(vec![
@@ -2545,152 +2197,75 @@ mod tests {
                 FieldValue::Short(99),
             ]),
         );
-        // Skipped Binary record (non-string name)
         db.add_record("Binary", Record::with_fields(vec![FieldValue::Short(1)]));
 
-        // 7. CustomAction table with Short type and Null type
-        db.add_record(
-            "CustomAction",
-            Record::with_fields(vec![
-                FieldValue::String("CAShort".to_string()),
-                FieldValue::Short(1),
-                FieldValue::String("BinNonString".to_string()),
-                FieldValue::String("Entry".to_string()),
-            ]),
-        );
-        db.add_record(
-            "CustomAction",
-            Record::with_fields(vec![
-                FieldValue::String("CANullType".to_string()),
-                FieldValue::Null,
-                FieldValue::String("BinNonString".to_string()),
-                FieldValue::String("Entry".to_string()),
-            ]),
-        );
-        // Skipped CustomAction record (incomplete)
+        for (name, ty) in [
+            ("CAShort", FieldValue::Short(1)),
+            ("CANullType", FieldValue::Null),
+        ] {
+            db.add_record(
+                "CustomAction",
+                Record::with_fields(vec![
+                    FieldValue::String(name.to_string()),
+                    ty,
+                    FieldValue::String("BinNonString".to_string()),
+                    FieldValue::String("Entry".to_string()),
+                ]),
+            );
+        }
         db.add_record(
             "CustomAction",
             Record::with_fields(vec![FieldValue::String("CAIncomplete".to_string())]),
         );
 
-        // 8. InstallUISequence with sequence comparison (second record seq is higher, and action not in dialogs)
-        db.add_record(
-            "InstallUISequence",
-            Record::with_fields(vec![
-                FieldValue::String("DlgLong".to_string()),
-                FieldValue::Null,
-                FieldValue::Short(50),
-            ]),
-        );
-        db.add_record(
-            "InstallUISequence",
-            Record::with_fields(vec![
-                FieldValue::String("DlgLong".to_string()),
-                FieldValue::Null,
-                FieldValue::Short(150),
-            ]),
-        );
-        db.add_record(
-            "InstallUISequence",
-            Record::with_fields(vec![
-                FieldValue::String("NotInDialogs".to_string()),
-                FieldValue::Null,
-                FieldValue::Short(10),
-            ]),
-        );
-        // Skipped InstallUISequence record
+        for (act, seq) in [("DlgLong", 50), ("DlgLong", 150), ("NotInDialogs", 10)] {
+            db.add_record(
+                "InstallUISequence",
+                Record::with_fields(vec![
+                    FieldValue::String(act.to_string()),
+                    FieldValue::Null,
+                    FieldValue::Short(seq),
+                ]),
+            );
+        }
         db.add_record(
             "InstallUISequence",
             Record::with_fields(vec![FieldValue::String("DlgLong".to_string())]),
         );
+    }
 
-        let mut engine = UiEngine::new(EvaluationContext::new());
-        assert!(engine.load_from_database(&db).is_ok());
-        assert_eq!(
-            engine.active_dialog().map(|d| d.name.as_str()),
-            Some("DlgLong")
-        );
+    /// Exercises initial dialog fallback selection (`Welcome`, arbitrary, empty, `WelcomeDlg`, invalid condition).
+    fn assert_ui_database_initial_dialog_fallbacks() {
+        for dlg_name in ["Welcome", "CustomDialog", "WelcomeDlg"] {
+            let mut db = LinkedDatabase::new().unwrap_or_default();
+            db.add_record(
+                "Dialog",
+                Record::with_fields(vec![
+                    FieldValue::String(dlg_name.to_string()),
+                    FieldValue::Short(50),
+                    FieldValue::Short(50),
+                    FieldValue::Short(300),
+                    FieldValue::Short(200),
+                    FieldValue::Short(3),
+                    FieldValue::String(dlg_name.to_string()),
+                    FieldValue::String("Btn".to_string()),
+                    FieldValue::Null,
+                    FieldValue::Null,
+                ]),
+            );
+            let mut engine = UiEngine::new(EvaluationContext::new());
+            assert!(engine.load_from_database(&db).is_ok());
+            assert_eq!(
+                engine.active_dialog().map(|d| d.name.as_str()),
+                Some(dlg_name)
+            );
+        }
 
-        // 9. Initial dialog fallbacks:
-        // A. Database with "Welcome" dialog
-        let mut db_welcome = LinkedDatabase::new().unwrap_or_default();
-        db_welcome.add_record(
-            "Dialog",
-            Record::with_fields(vec![
-                FieldValue::String("Welcome".to_string()),
-                FieldValue::Short(50),
-                FieldValue::Short(50),
-                FieldValue::Short(300),
-                FieldValue::Short(200),
-                FieldValue::Short(3),
-                FieldValue::String("Welcome".to_string()),
-                FieldValue::String("Btn".to_string()),
-                FieldValue::Null,
-                FieldValue::Null,
-            ]),
-        );
-        let mut engine_welcome = UiEngine::new(EvaluationContext::new());
-        assert!(engine_welcome.load_from_database(&db_welcome).is_ok());
-        assert_eq!(
-            engine_welcome.active_dialog().map(|d| d.name.as_str()),
-            Some("Welcome")
-        );
-
-        // B. Database with arbitrary dialog (neither WelcomeDlg nor Welcome)
-        let mut db_arbitrary = LinkedDatabase::new().unwrap_or_default();
-        db_arbitrary.add_record(
-            "Dialog",
-            Record::with_fields(vec![
-                FieldValue::String("CustomDialog".to_string()),
-                FieldValue::Short(50),
-                FieldValue::Short(50),
-                FieldValue::Short(300),
-                FieldValue::Short(200),
-                FieldValue::Short(3),
-                FieldValue::String("Custom".to_string()),
-                FieldValue::String("Btn".to_string()),
-                FieldValue::Null,
-                FieldValue::Null,
-            ]),
-        );
-        let mut engine_arbitrary = UiEngine::new(EvaluationContext::new());
-        assert!(engine_arbitrary.load_from_database(&db_arbitrary).is_ok());
-        assert_eq!(
-            engine_arbitrary.active_dialog().map(|d| d.name.as_str()),
-            Some("CustomDialog")
-        );
-
-        // C. Database with no dialogs at all
         let db_empty = LinkedDatabase::new().unwrap_or_default();
         let mut engine_empty = UiEngine::new(EvaluationContext::new());
         assert!(engine_empty.load_from_database(&db_empty).is_ok());
         assert!(engine_empty.active_dialog().is_none());
 
-        // D. Database with "WelcomeDlg" (and no sequence)
-        let mut db_welcomedlg = LinkedDatabase::new().unwrap_or_default();
-        db_welcomedlg.add_record(
-            "Dialog",
-            Record::with_fields(vec![
-                FieldValue::String("WelcomeDlg".to_string()),
-                FieldValue::Short(50),
-                FieldValue::Short(50),
-                FieldValue::Short(300),
-                FieldValue::Short(200),
-                FieldValue::Short(3),
-                FieldValue::String("Welcome".to_string()),
-                FieldValue::String("Btn".to_string()),
-                FieldValue::Null,
-                FieldValue::Null,
-            ]),
-        );
-        let mut engine_welcomedlg = UiEngine::new(EvaluationContext::new());
-        assert!(engine_welcomedlg.load_from_database(&db_welcomedlg).is_ok());
-        assert_eq!(
-            engine_welcomedlg.active_dialog().map(|d| d.name.as_str()),
-            Some("WelcomeDlg")
-        );
-
-        // E. Database with invalid condition making set_active_dialog fail
         let mut db_err_cond = LinkedDatabase::new().unwrap_or_default();
         db_err_cond.add_record(
             "Dialog",
@@ -2716,166 +2291,158 @@ mod tests {
                 FieldValue::String("INVALID ===".to_string()),
             ]),
         );
-        let mut engine_err_cond = UiEngine::new(EvaluationContext::new());
-        assert!(engine_err_cond.load_from_database(&db_err_cond).is_err());
+        assert!(UiEngine::new(EvaluationContext::new())
+            .load_from_database(&db_err_cond)
+            .is_err());
+    }
 
-        // F. Database with Property, File, FeatureComponents, and Feature hierarchy
-        let mut db_feat = LinkedDatabase::new().unwrap_or_default();
+    /// Populates `File`, `FeatureComponents`, and `Feature` hierarchy rows in `db_feat`.
+    fn populate_ui_database_files_and_features(db_feat: &mut LinkedDatabase) {
+        let s = |v: &str| FieldValue::String(v.to_string());
+        for (fk, comp, name, sz) in [
+            ("F1", "C1", "app.exe", FieldValue::Long(131_072)),
+            ("F2", "C2", "lib.dll", FieldValue::Short(16_384)),
+            ("F3", "C3", "empty.dat", FieldValue::Null),
+        ] {
+            db_feat.add_record(
+                "File",
+                Record::with_fields(vec![s(fk), s(comp), s(name), sz]),
+            );
+        }
+        db_feat.add_record("File", Record::with_fields(vec![FieldValue::Short(1)]));
+        for (feat, comp) in [("RootFeat", "C1"), ("ChildFeat", "C2")] {
+            db_feat.add_record(
+                "FeatureComponents",
+                Record::with_fields(vec![s(feat), s(comp)]),
+            );
+        }
         db_feat.add_record(
-            "Property",
-            Record::with_fields(vec![
-                FieldValue::String("ProductName".to_string()),
-                FieldValue::String("FeatApp".to_string()),
-            ]),
+            "FeatureComponents",
+            Record::with_fields(vec![FieldValue::Short(1)]),
         );
-        db_feat.add_record(
-            "Property",
-            Record::with_fields(vec![
-                FieldValue::String("PreSetProp".to_string()),
-                FieldValue::String("Ignored".to_string()),
-            ]),
-        );
+        for (feat, parent, title, desc, disp, lvl) in [
+            (
+                "RootFeat",
+                None,
+                Some("Core Runtime"),
+                Some("Core runtime binaries"),
+                1,
+                FieldValue::Short(1),
+            ),
+            (
+                "ChildFeat",
+                Some("RootFeat"),
+                None,
+                None,
+                2,
+                FieldValue::Long(1),
+            ),
+            (
+                "DisabledFeat",
+                Some("OrphanParent"),
+                Some("Optional SDK"),
+                None,
+                3,
+                FieldValue::Null,
+            ),
+            (
+                "AbsentFeat",
+                None,
+                Some("Debug Symbols"),
+                None,
+                4,
+                FieldValue::Short(0),
+            ),
+        ] {
+            db_feat.add_record(
+                "Feature",
+                Record::with_fields(vec![
+                    s(feat),
+                    parent.map_or(FieldValue::Null, s),
+                    title.map_or(FieldValue::Null, s),
+                    desc.map_or(FieldValue::Null, s),
+                    FieldValue::Short(disp),
+                    lvl,
+                ]),
+            );
+        }
+        db_feat.add_record("Feature", Record::with_fields(vec![FieldValue::Short(1)]));
+    }
+
+    /// Populates `db_feat` with `Property`, `Dialog`, `Control`, `File`, `FeatureComponents`, and `Feature` hierarchy rows.
+    fn populate_ui_database_feature_hierarchy(db_feat: &mut LinkedDatabase) {
+        let s = |v: &str| FieldValue::String(v.to_string());
+        for (k, v) in [("ProductName", "FeatApp"), ("PreSetProp", "Ignored")] {
+            db_feat.add_record("Property", Record::with_fields(vec![s(k), s(v)]));
+        }
         db_feat.add_record("Property", Record::with_fields(vec![FieldValue::Short(1)]));
         db_feat.add_record(
             "Dialog",
             Record::with_fields(vec![
-                FieldValue::String("CustomizeDlg".to_string()),
+                s("CustomizeDlg"),
                 FieldValue::Short(50),
                 FieldValue::Short(50),
                 FieldValue::Short(370),
                 FieldValue::Short(270),
                 FieldValue::Short(3),
-                FieldValue::String("Custom Setup".to_string()),
-                FieldValue::String("Tree".to_string()),
+                s("Custom Setup"),
+                s("Tree"),
                 FieldValue::Null,
                 FieldValue::Null,
             ]),
         );
-        db_feat.add_record(
-            "Control",
-            Record::with_fields(vec![
-                FieldValue::String("CustomizeDlg".to_string()),
-                FieldValue::String("Tree".to_string()),
-                FieldValue::String("SelectionTree".to_string()),
-                FieldValue::Short(25),
-                FieldValue::Short(85),
-                FieldValue::Short(175),
-                FieldValue::Short(115),
-                FieldValue::Long(7),
-                FieldValue::String("_BrowseProperty".to_string()),
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-            ]),
+        for (ctrl, ctype, x, y, w, h, prop) in [
+            (
+                "Tree",
+                "SelectionTree",
+                25,
+                85,
+                175,
+                115,
+                Some("_BrowseProperty"),
+            ),
+            ("VolumeList", "VolumeCostList", 15, 35, 340, 180, None),
+        ] {
+            db_feat.add_record(
+                "Control",
+                Record::with_fields(vec![
+                    s("CustomizeDlg"),
+                    s(ctrl),
+                    s(ctype),
+                    FieldValue::Short(x),
+                    FieldValue::Short(y),
+                    FieldValue::Short(w),
+                    FieldValue::Short(h),
+                    FieldValue::Long(7),
+                    prop.map_or(FieldValue::Null, s),
+                    FieldValue::Null,
+                    FieldValue::Null,
+                    FieldValue::Null,
+                ]),
+            );
+        }
+        populate_ui_database_files_and_features(db_feat);
+    }
+
+    /// Tests `load_from_database` covering all `FieldValue` variants (`Short`, `Long`, `Null`),
+    /// fallback defaults, invalid rows, and sequence ordering.
+    #[test]
+    fn test_ui_engine_load_from_database_coverage_matrix() {
+        let mut db = LinkedDatabase::new().unwrap_or_default();
+        populate_ui_database_field_matrix(&mut db);
+        populate_ui_database_events_and_sequences(&mut db);
+
+        let mut engine = UiEngine::new(EvaluationContext::new());
+        assert!(engine.load_from_database(&db).is_ok());
+        assert_eq!(
+            engine.active_dialog().map(|d| d.name.as_str()),
+            Some("DlgLong")
         );
-        db_feat.add_record(
-            "Control",
-            Record::with_fields(vec![
-                FieldValue::String("CustomizeDlg".to_string()),
-                FieldValue::String("VolumeList".to_string()),
-                FieldValue::String("VolumeCostList".to_string()),
-                FieldValue::Short(15),
-                FieldValue::Short(35),
-                FieldValue::Short(340),
-                FieldValue::Short(180),
-                FieldValue::Long(7),
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-            ]),
-        );
-        db_feat.add_record(
-            "File",
-            Record::with_fields(vec![
-                FieldValue::String("F1".to_string()),
-                FieldValue::String("C1".to_string()),
-                FieldValue::String("app.exe".to_string()),
-                FieldValue::Long(131_072),
-            ]),
-        );
-        db_feat.add_record(
-            "File",
-            Record::with_fields(vec![
-                FieldValue::String("F2".to_string()),
-                FieldValue::String("C2".to_string()),
-                FieldValue::String("lib.dll".to_string()),
-                FieldValue::Short(16_384),
-            ]),
-        );
-        db_feat.add_record(
-            "File",
-            Record::with_fields(vec![
-                FieldValue::String("F3".to_string()),
-                FieldValue::String("C3".to_string()),
-                FieldValue::String("empty.dat".to_string()),
-                FieldValue::Null,
-            ]),
-        );
-        db_feat.add_record("File", Record::with_fields(vec![FieldValue::Short(1)]));
-        db_feat.add_record(
-            "FeatureComponents",
-            Record::with_fields(vec![
-                FieldValue::String("RootFeat".to_string()),
-                FieldValue::String("C1".to_string()),
-            ]),
-        );
-        db_feat.add_record(
-            "FeatureComponents",
-            Record::with_fields(vec![
-                FieldValue::String("ChildFeat".to_string()),
-                FieldValue::String("C2".to_string()),
-            ]),
-        );
-        db_feat.add_record(
-            "FeatureComponents",
-            Record::with_fields(vec![FieldValue::Short(1)]),
-        );
-        db_feat.add_record(
-            "Feature",
-            Record::with_fields(vec![
-                FieldValue::String("RootFeat".to_string()),
-                FieldValue::Null,
-                FieldValue::String("Core Runtime".to_string()),
-                FieldValue::String("Core runtime binaries".to_string()),
-                FieldValue::Short(1),
-                FieldValue::Short(1),
-            ]),
-        );
-        db_feat.add_record(
-            "Feature",
-            Record::with_fields(vec![
-                FieldValue::String("ChildFeat".to_string()),
-                FieldValue::String("RootFeat".to_string()),
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Short(2),
-                FieldValue::Long(1),
-            ]),
-        );
-        db_feat.add_record(
-            "Feature",
-            Record::with_fields(vec![
-                FieldValue::String("DisabledFeat".to_string()),
-                FieldValue::String("OrphanParent".to_string()),
-                FieldValue::String("Optional SDK".to_string()),
-                FieldValue::Null,
-                FieldValue::Short(3),
-                FieldValue::Null,
-            ]),
-        );
-        db_feat.add_record(
-            "Feature",
-            Record::with_fields(vec![
-                FieldValue::String("AbsentFeat".to_string()),
-                FieldValue::Null,
-                FieldValue::String("Debug Symbols".to_string()),
-                FieldValue::Null,
-                FieldValue::Short(4),
-                FieldValue::Short(0),
-            ]),
-        );
-        db_feat.add_record("Feature", Record::with_fields(vec![FieldValue::Short(1)]));
+
+        assert_ui_database_initial_dialog_fallbacks();
+
+        let mut db_feat = LinkedDatabase::new().unwrap_or_default();
+        populate_ui_database_feature_hierarchy(&mut db_feat);
 
         let mut ctx_feat = EvaluationContext::new();
         ctx_feat.set_property("PreSetProp", "Kept");
@@ -2889,22 +2456,56 @@ mod tests {
             engine_feat.context().get_property("PreSetProp"),
             Some("Kept")
         );
-        let tree_state = engine_feat.get_control_state("CustomizeDlg", "Tree");
-        assert!(tree_state.is_some_and(|s| !s.tree_nodes.is_empty()));
-        let vol_state = engine_feat.get_control_state("CustomizeDlg", "VolumeList");
-        assert!(vol_state.is_some_and(|s| !s.volume_entries.is_empty()));
+        assert!(engine_feat
+            .get_control_state("CustomizeDlg", "Tree")
+            .is_some_and(|s| !s.tree_nodes.is_empty()));
+        assert!(engine_feat
+            .get_control_state("CustomizeDlg", "VolumeList")
+            .is_some_and(|s| !s.volume_entries.is_empty()));
+        engine_feat.control_states.clear();
+        engine_feat.populate_features_from_database(&db_feat);
 
-        // Test fallback SelectionDescription when first feature has no description
         let mut db_nodesc = LinkedDatabase::new().unwrap_or_default();
+        db_nodesc.add_record(
+            "Control",
+            Record::with_fields(vec![
+                FieldValue::String("BareDlg".to_string()),
+                FieldValue::String("Next".to_string()),
+                FieldValue::String("PushButton".to_string()),
+                FieldValue::Short(10),
+                FieldValue::Short(10),
+                FieldValue::Short(50),
+                FieldValue::Short(17),
+                FieldValue::Long(3),
+                FieldValue::Null,
+                FieldValue::String("Next".to_string()),
+                FieldValue::Null,
+                FieldValue::Null,
+            ]),
+        );
+        for (fk, sz) in [
+            ("ZeroLongFile", FieldValue::Long(0)),
+            ("ZeroShortFile", FieldValue::Short(0)),
+        ] {
+            db_nodesc.add_record(
+                "File",
+                Record::with_fields(vec![
+                    FieldValue::String(fk.to_string()),
+                    FieldValue::String("CompZero".to_string()),
+                    FieldValue::String("z.txt".to_string()),
+                    sz,
+                ]),
+            );
+        }
         db_nodesc.add_record(
             "Feature",
             Record::with_fields(vec![
                 FieldValue::String("BareFeat".to_string()),
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
+                FieldValue::String(String::new()),
+                FieldValue::String(String::new()),
+                FieldValue::String(String::new()),
                 FieldValue::Short(1),
-                FieldValue::Short(0),
+                FieldValue::Short(200),
             ]),
         );
         let mut engine_nodesc = UiEngine::new(EvaluationContext::new());

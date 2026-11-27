@@ -156,7 +156,7 @@ pub struct OfflineChrootSandbox {
 impl Drop for OfflineChrootSandbox {
     fn drop(&mut self) {
         if self.is_active {
-            let _ = self.teardown();
+            drop(self.teardown());
         }
     }
 }
@@ -422,7 +422,7 @@ impl BareMetalRollbackJournal {
         for _ in 0..count {
             stream.write_all(&zero_buf)?;
         }
-        let _ = stream.flush();
+        drop(stream.flush());
         Ok(())
     }
 
@@ -519,12 +519,12 @@ impl BareMetalRollbackJournal {
             match action {
                 DiskRollbackAction::DeleteFile(ref p) => {
                     if p.exists() {
-                        let _ = std::fs::remove_file(p);
+                        drop(std::fs::remove_file(p));
                     }
                 }
                 DiskRollbackAction::DeleteDirectory(ref p) => {
                     if p.exists() {
-                        let _ = std::fs::remove_dir(p);
+                        drop(std::fs::remove_dir(p));
                     }
                 }
                 DiskRollbackAction::WipeSectors {
@@ -672,7 +672,7 @@ mod tests {
 
             // Test privileged root path
             std::env::remove_var("MSI_CHROOT_PATH");
-            let _ = sandbox.execute_command_internal("/bin/echo", &["test".to_string()], true);
+            drop(sandbox.execute_command_internal("/bin/echo", &["test".to_string()], true));
 
             // Test privileged root path with failing chroot binary
             std::env::set_var("MSI_CHROOT_PATH", "/nonexistent/chroot/binary");
@@ -694,12 +694,14 @@ mod tests {
 
             // Test relative program path existing inside sysroot
             let test_script = temp_dir.join("test_prog");
-            let _ = std::fs::write(&test_script, b"#!/bin/sh\nexit 0\n");
+            drop(std::fs::write(&test_script, b"#!/bin/sh\nexit 0\n"));
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                let _ =
-                    std::fs::set_permissions(&test_script, std::fs::Permissions::from_mode(0o755));
+                drop(std::fs::set_permissions(
+                    &test_script,
+                    std::fs::Permissions::from_mode(0o755),
+                ));
             }
             assert!(sandbox.execute_command("test_prog", &[]).is_ok());
             std::env::remove_var("MSI_CHROOT_PATH");
@@ -718,12 +720,12 @@ mod tests {
 
         // Setup error when /dev cannot be created
         let err_dir = temp_dir.join("err_sandbox");
-        let _ = std::fs::create_dir_all(&err_dir);
-        let _ = std::fs::write(err_dir.join("dev"), b"file");
+        drop(std::fs::create_dir_all(&err_dir));
+        drop(std::fs::write(err_dir.join("dev"), b"file"));
         let mut err_sandbox = OfflineChrootSandbox::new(&err_dir);
         assert!(err_sandbox.setup_environment().is_err());
 
-        let _ = std::fs::remove_dir_all(&temp_dir);
+        drop(std::fs::remove_dir_all(&temp_dir));
     }
 
     /// Tests `BareMetalRollbackJournal` recording and rollback execution.
@@ -731,13 +733,13 @@ mod tests {
     fn test_rollback_journal_operations() {
         let temp_dir =
             std::env::temp_dir().join(format!("msi_test_journal_{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&temp_dir);
+        drop(std::fs::create_dir_all(&temp_dir));
 
         let file1 = temp_dir.join("bootx64.efi");
-        let _ = std::fs::write(&file1, b"BOOT");
+        drop(std::fs::write(&file1, b"BOOT"));
 
         let dir1 = temp_dir.join("EFI");
-        let _ = std::fs::create_dir_all(&dir1);
+        drop(std::fs::create_dir_all(&dir1));
 
         let nonexistent_file = temp_dir.join("missing.efi");
         let nonexistent_dir = temp_dir.join("missing_dir");
@@ -745,7 +747,7 @@ mod tests {
         // Create a mock raw disk image filled with 0xFF
         let disk_file = temp_dir.join("mock_disk.img");
         let initial_disk_data = vec![0xFFu8; 10 * 512];
-        let _ = std::fs::write(&disk_file, &initial_disk_data);
+        drop(std::fs::write(&disk_file, &initial_disk_data));
 
         let mut journal = BareMetalRollbackJournal::default().with_sector_size(512);
         journal.record_directory(&dir1);
@@ -766,16 +768,25 @@ mod tests {
 
         // Verify disk sectors 2..5 were wiped to zero, while sectors 0..2 and 5..10 remain 0xFF
         let post_wipe_data = std::fs::read(&disk_file).unwrap_or_default();
-        assert_eq!(post_wipe_data[0..2 * 512], vec![0xFFu8; 2 * 512]);
-        assert_eq!(post_wipe_data[2 * 512..5 * 512], vec![0x00u8; 3 * 512]);
-        assert_eq!(post_wipe_data[5 * 512..10 * 512], vec![0xFFu8; 5 * 512]);
+        assert_eq!(
+            post_wipe_data.get(0..2 * 512).unwrap_or_default(),
+            vec![0xFFu8; 2 * 512]
+        );
+        assert_eq!(
+            post_wipe_data.get(2 * 512..5 * 512).unwrap_or_default(),
+            vec![0x00u8; 3 * 512]
+        );
+        assert_eq!(
+            post_wipe_data.get(5 * 512..10 * 512).unwrap_or_default(),
+            vec![0xFFu8; 5 * 512]
+        );
 
         // Direct wipe_stream test
         let mut cur_data = vec![0xFFu8; 1024];
         let mut cur = std::io::Cursor::new(&mut *cur_data);
         assert!(BareMetalRollbackJournal::wipe_stream(&mut cur, 0, 1, 512).is_ok());
-        assert_eq!(&cur_data[0..512], &[0u8; 512]);
-        assert_eq!(&cur_data[512..1024], &[0xFFu8; 512]);
+        assert_eq!(cur_data.get(0..512).unwrap_or_default(), &[0u8; 512]);
+        assert_eq!(cur_data.get(512..1024).unwrap_or_default(), &[0xFFu8; 512]);
 
         // wipe_stream error when stream capacity is insufficient
         let mut short_buf = [0u8; 10];
@@ -801,9 +812,9 @@ mod tests {
                 libc::mkfifo(c_fifo.as_ptr(), 0o600);
             }
             assert!(BareMetalRollbackJournal::wipe_sector_range(&fifo_path, 0, 1, 512).is_err());
-            let _ = std::fs::remove_file(&fifo_path);
+            drop(std::fs::remove_file(&fifo_path));
         }
 
-        let _ = std::fs::remove_dir_all(&temp_dir);
+        drop(std::fs::remove_dir_all(&temp_dir));
     }
 }

@@ -153,34 +153,33 @@ impl RemotedHandle {
 }
 
 #[cfg(test)]
-#[allow(clippy::redundant_clone)]
 mod tests {
     use super::*;
 
     /// Verifies `spawn_32bit_worker` and `RemotedHandle` property state and message processing.
     #[test]
     fn test_cross_arch_remoted_handle() -> Result<()> {
-        assert!(spawn_32bit_worker("msiexec.exe", &[])?);
-        assert!(spawn_32bit_worker("", &[]).is_err());
+        crate::check!(spawn_32bit_worker("msiexec.exe", &[])?);
+        crate::check!(spawn_32bit_worker("", &[]).is_err());
 
         let handle = RemotedHandle::new(42);
         let handle_clone = handle.clone();
-        assert_eq!(handle, handle_clone);
+        crate::check_eq!(handle, handle_clone);
         let h_dbg = format!("{handle:?}");
-        assert!(h_dbg.contains("RemotedHandle"));
+        crate::check!(h_dbg.contains("RemotedHandle"));
 
-        assert_eq!(handle.get_property("Prop")?, "");
+        crate::check_eq!(handle.get_property("Prop")?, "");
         handle.set_property("Prop", "Val")?;
-        assert_eq!(handle.get_property("Prop")?, "Val");
+        crate::check_eq!(handle.get_property("Prop")?, "Val");
         handle.set_property("Prop", "")?;
-        assert_eq!(handle.get_property("Prop")?, "");
+        crate::check_eq!(handle.get_property("Prop")?, "");
 
-        assert!(handle.get_property("").is_err());
-        assert!(handle.set_property("", "Val").is_err());
+        crate::check!(handle.get_property("").is_err());
+        crate::check!(handle.set_property("", "Val").is_err());
 
-        assert_eq!(handle.process_message(0, 0)?, 1);
+        crate::check_eq!(handle.process_message(0, 0)?, 1);
         let null_handle = RemotedHandle::new(0);
-        assert!(null_handle.process_message(0, 0).is_err());
+        crate::check!(null_handle.process_message(0, 0).is_err());
         Ok(())
     }
 }

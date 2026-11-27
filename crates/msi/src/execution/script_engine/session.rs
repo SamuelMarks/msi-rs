@@ -451,7 +451,7 @@ impl ScriptSession {
                 ),
             });
         }
-        self.fuel -= 1;
+        self.fuel = self.fuel.saturating_sub(1);
         Ok(())
     }
 
@@ -466,7 +466,7 @@ impl ScriptSession {
 
     /// Pops a function frame from the call stack.
     pub fn pop_call(&mut self) {
-        let _ = self.call_stack.pop();
+        self.call_stack.pop();
     }
 
     /// Returns the active call stack representation.
@@ -526,7 +526,10 @@ mod tests {
         let mut session = ScriptSession::default();
         assert_eq!(session.message(1, "Starting setup..."), 1);
         assert_eq!(session.messages().len(), 1);
-        assert_eq!(session.messages()[0].text, "Starting setup...");
+        assert_eq!(
+            session.messages().first().map(|v| v.text.as_str()),
+            Some("Starting setup...")
+        );
 
         assert_eq!(session.do_action("CustomInit"), 1);
         assert_eq!(session.do_action(""), 0);

@@ -72,7 +72,7 @@ impl FontMetrics {
     #[must_use]
     pub fn dlu_to_pixel_x(&self, dlu_x: i32) -> i32 {
         let w = i32::try_from(self.average_char_width).unwrap_or(1);
-        (dlu_x * w) / 4
+        dlu_x.saturating_mul(w) / 4
     }
 
     /// Converts vertical dialog units to pixels.
@@ -89,7 +89,7 @@ impl FontMetrics {
     #[must_use]
     pub fn dlu_to_pixel_y(&self, dlu_y: i32) -> i32 {
         let h = i32::try_from(self.font_height).unwrap_or(1);
-        (dlu_y * h) / 8
+        dlu_y.saturating_mul(h) / 8
     }
 
     /// Converts horizontal pixels to dialog units.
@@ -106,7 +106,7 @@ impl FontMetrics {
     #[must_use]
     pub fn pixel_to_dlu_x(&self, pixel_x: i32) -> i32 {
         let w = i32::try_from(self.average_char_width).unwrap_or(1);
-        (pixel_x * 4) / w
+        pixel_x.saturating_mul(4).checked_div(w).unwrap_or(0)
     }
 
     /// Converts vertical pixels to dialog units.
@@ -123,7 +123,7 @@ impl FontMetrics {
     #[must_use]
     pub fn pixel_to_dlu_y(&self, pixel_y: i32) -> i32 {
         let h = i32::try_from(self.font_height).unwrap_or(1);
-        (pixel_y * 8) / h
+        pixel_y.saturating_mul(8).checked_div(h).unwrap_or(0)
     }
 }
 
@@ -245,7 +245,10 @@ impl PixelRect {
             } else {
                 i32::from(h_centering)
             };
-            self.x = (container_width - self.width) * offset_pct / 100;
+            self.x = container_width
+                .saturating_sub(self.width)
+                .saturating_mul(offset_pct)
+                / 100;
         }
         if v_centering > 0 {
             let offset_pct = if v_centering >= 100 {
@@ -253,7 +256,10 @@ impl PixelRect {
             } else {
                 i32::from(v_centering)
             };
-            self.y = (container_height - self.height) * offset_pct / 100;
+            self.y = container_height
+                .saturating_sub(self.height)
+                .saturating_mul(offset_pct)
+                / 100;
         }
         self
     }

@@ -84,15 +84,15 @@ impl MsiEmbeddedChainerRow {
     ///
     /// # Arguments
     ///
-    /// * `chainer` - Appropriate argument value.
-    /// * `condition` - Appropriate argument value.
-    /// * `command_line` - Appropriate argument value.
-    /// * `source` - Appropriate argument value.
-    /// * `chainer_type` - Appropriate argument value.
+    /// * `chainer` - Primary key identifier for the embedded chainer entry.
+    /// * `condition` - Optional conditional expression controlling chainer execution.
+    /// * `command_line` - Optional command-line arguments passed to the chainer executable.
+    /// * `source` - Source key (e.g. `Binary`, `File`, or property identifier) locating the chainer.
+    /// * `chainer_type` - Chainer source and execution type flags.
     ///
     /// # Returns
     ///
-    /// An instance of this struct, or an appropriate return type.
+    /// Validated [`MsiEmbeddedChainerRow`] instance.
     fn new_impl(
         chainer: String,
         condition: Option<String>,
@@ -222,7 +222,10 @@ impl MsiEmbeddedChainerRow {
 mod tests {
     use super::*;
 
-    #[allow(clippy::option_if_let_else)]
+    #[allow(
+        clippy::option_if_let_else,
+        reason = "Explicit match/if-let control flow is clearer than nested map_or_else closures"
+    )]
     fn unwrap_row(res: Result<MsiEmbeddedChainerRow>) -> MsiEmbeddedChainerRow {
         match res {
             Ok(r) => r,
@@ -243,11 +246,23 @@ mod tests {
         assert_eq!(schema.name, "MsiEmbeddedChainer");
         assert_eq!(schema.columns.len(), 5);
         assert_eq!(schema.primary_keys(), vec!["MsiEmbeddedChainer"]);
-        assert_eq!(schema.columns[0].name, "MsiEmbeddedChainer");
-        assert_eq!(schema.columns[1].name, "Condition");
-        assert_eq!(schema.columns[2].name, "CommandLine");
-        assert_eq!(schema.columns[3].name, "Source");
-        assert_eq!(schema.columns[4].name, "Type");
+        assert_eq!(
+            schema.columns.first().map(|v| v.name.as_str()),
+            Some("MsiEmbeddedChainer")
+        );
+        assert_eq!(
+            schema.columns.get(1).map(|v| v.name.as_str()),
+            Some("Condition")
+        );
+        assert_eq!(
+            schema.columns.get(2).map(|v| v.name.as_str()),
+            Some("CommandLine")
+        );
+        assert_eq!(
+            schema.columns.get(3).map(|v| v.name.as_str()),
+            Some("Source")
+        );
+        assert_eq!(schema.columns.get(4).map(|v| v.name.as_str()), Some("Type"));
     }
 
     /// Tests row creation, record serialization, and parsing.
@@ -360,7 +375,6 @@ mod tests {
         assert_eq!(parsed_non_str.command_line, None);
 
         // Test clone, debug, equality
-        #[allow(clippy::redundant_clone)]
         let row_cloned = row.clone();
         assert_eq!(row_cloned, row);
         let row_dbg = format!("{row:?}");

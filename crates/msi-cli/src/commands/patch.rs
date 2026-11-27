@@ -40,42 +40,48 @@ pub struct PatchArgs {
 /// `Ok` containing the formatted or resolved string, or an error on failure.
 pub fn handle_patch(args: &PatchArgs) -> Result<String, MsiError> {
     if args.package.trim().is_empty() {
-        return Err(MsiError::CommandLineError(
-            "Package path cannot be empty".to_string(),
-        ));
+        return Err(MsiError::CliUsage {
+            tool: "msi patch",
+            reason: "Package path cannot be empty".to_string(),
+        });
     }
     if args.patch.trim().is_empty() {
-        return Err(MsiError::CommandLineError(
-            "Patch path cannot be empty".to_string(),
-        ));
+        return Err(MsiError::CliUsage {
+            tool: "msi patch",
+            reason: "Patch path cannot be empty".to_string(),
+        });
     }
 
     let pkg_path = Path::new(&args.package);
     if !pkg_path.exists() {
-        return Err(MsiError::CommandLineError(format!(
-            "Package file not found: '{}'",
-            args.package
-        )));
+        return Err(MsiError::CliUsage {
+            tool: "msi patch",
+            reason: format!("Package file not found: '{}'", args.package),
+        });
     }
     let patch_path = Path::new(&args.patch);
     if !patch_path.exists() {
-        return Err(MsiError::CommandLineError(format!(
-            "Patch file not found: '{}'",
-            args.patch
-        )));
+        return Err(MsiError::CliUsage {
+            tool: "msi patch",
+            reason: format!("Patch file not found: '{}'", args.patch),
+        });
     }
 
-    let mut pkg = Package::open(pkg_path).map_err(|e| {
-        MsiError::CommandLineError(format!("Failed opening package '{}': {e}", args.package))
+    let mut pkg = Package::open(pkg_path).map_err(|e| MsiError::CliUsage {
+        tool: "msi patch",
+        reason: format!("Failed opening package '{}': {e}", args.package),
     })?;
-    let patch_bytes = std::fs::read(patch_path).map_err(|e| {
-        MsiError::CommandLineError(format!("Failed reading patch file '{}': {e}", args.patch))
+    let patch_bytes = std::fs::read(patch_path).map_err(|e| MsiError::CliUsage {
+        tool: "msi patch",
+        reason: format!("Failed reading patch file '{}': {e}", args.patch),
     })?;
 
-    let cfb = msi::cfb::CfbReader::new(&patch_bytes)
-        .map_err(|e| MsiError::CommandLineError(format!("Invalid patch CFB container: {e}")))?;
+    let cfb = msi::cfb::CfbReader::new(&patch_bytes).map_err(|e| MsiError::CliUsage {
+        tool: "msi patch",
+        reason: format!("Invalid patch CFB container: {e}"),
+    })?;
 
-    let mut transforms_applied = 0;
+    let mut transforms_applied: usize = 0;
     for entry in cfb.entries() {
         let name = entry.name();
         if name != "\u{0005}SummaryInformation"
@@ -87,8 +93,8 @@ pub fn handle_patch(args: &PatchArgs) -> Result<String, MsiError> {
                 if let Ok(transform) =
                     msi::database::transform::DatabaseTransform::from_bytes(&stream_bytes)
                 {
-                    let _ = transform.apply(pkg.database_mut());
-                    transforms_applied += 1;
+                    transform.apply(pkg.database_mut())?;
+                    transforms_applied = transforms_applied.saturating_add(1);
                 }
             }
         }
@@ -100,8 +106,10 @@ pub fn handle_patch(args: &PatchArgs) -> Result<String, MsiError> {
     drop(cfb);
     drop(patch_bytes);
 
-    pkg.save(pkg_path)
-        .map_err(|e| MsiError::CommandLineError(format!("Failed saving patched package: {e}")))?;
+    pkg.save(pkg_path).map_err(|e| MsiError::CliUsage {
+        tool: "msi patch",
+        reason: format!("Failed saving patched package: {e}"),
+    })?;
 
     Ok(format!(
         "Successfully applied patch '{}' to package '{}' (transforms: {})",

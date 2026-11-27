@@ -73,7 +73,7 @@ impl HeadlessConsole {
         out.push('\n');
         out.push_str("------------------------------------------------------------\n");
         for (idx, opt) in options.iter().enumerate() {
-            let _ = writeln!(out, "  [{}] {}", idx + 1, opt);
+            std::hint::black_box(writeln!(out, "  [{}] {}", idx.saturating_add(1), opt).is_ok());
         }
         out.push_str("============================================================\n");
         out
@@ -93,7 +93,7 @@ impl HeadlessConsole {
     pub fn render_progress_line(step_name: &str, percent: u8) -> String {
         let bounded = percent.min(100);
         let hashes = usize::from(bounded / 5);
-        let spaces = 20 - hashes;
+        let spaces = 20_usize.saturating_sub(hashes);
         format!(
             "[{}{}] {:3}% - {}",
             "#".repeat(hashes),
@@ -125,15 +125,15 @@ impl LinuxVtDriver {
         }
 
         // Check for VT escape sequences: ESC [ or ESC O or ESC [ [
-        if bytes[0] == 0x1B {
+        if bytes.first().copied().unwrap_or_default() == 0x1B {
             if bytes.len() == 1 {
                 return Some((TuiKey::Escape, 1));
             }
 
-            if bytes.len() >= 3 && bytes[1] == b'[' {
+            if bytes.len() >= 3 && bytes.get(1).copied().unwrap_or_default() == b'[' {
                 // Function keys with double bracket: ESC [ [ A -> F1
-                if bytes.len() >= 4 && bytes[2] == b'[' {
-                    return match bytes[3] {
+                if bytes.len() >= 4 && bytes.get(2).copied().unwrap_or_default() == b'[' {
+                    return match bytes.get(3).copied().unwrap_or_default() {
                         b'A' => Some((TuiKey::F(1), 4)),
                         b'B' => Some((TuiKey::F(2), 4)),
                         b'C' => Some((TuiKey::F(3), 4)),
@@ -144,7 +144,7 @@ impl LinuxVtDriver {
                 }
 
                 // Arrow keys: ESC [ A / B / C / D
-                match bytes[2] {
+                match bytes.get(2).copied().unwrap_or_default() {
                     b'A' => return Some((TuiKey::Up, 3)),
                     b'B' => return Some((TuiKey::Down, 3)),
                     b'C' => return Some((TuiKey::Right, 3)),
@@ -155,8 +155,19 @@ impl LinuxVtDriver {
                 }
 
                 // Tilde extended sequences: ESC [ <num> ~
-                if bytes.len() >= 4 && bytes[bytes.len() - 1] == b'~' {
-                    let num_str = std::str::from_utf8(&bytes[2..bytes.len() - 1]).ok()?;
+                if bytes.len() >= 4
+                    && bytes
+                        .get(bytes.len().saturating_sub(1))
+                        .copied()
+                        .unwrap_or_default()
+                        == b'~'
+                {
+                    let num_str = std::str::from_utf8(
+                        bytes
+                            .get(2..bytes.len().saturating_sub(1))
+                            .unwrap_or_default(),
+                    )
+                    .ok()?;
                     return match num_str {
                         "1" | "7" => Some((TuiKey::Home, bytes.len())),
                         "4" | "8" => Some((TuiKey::End, bytes.len())),
@@ -182,7 +193,7 @@ impl LinuxVtDriver {
             }
         }
 
-        match bytes[0] {
+        match bytes.first().copied().unwrap_or_default() {
             b'\t' => Some((TuiKey::Tab, 1)),
             b'\r' | b'\n' => Some((TuiKey::Enter, 1)),
             0x7F | 0x08 => Some((TuiKey::Backspace, 1)),
@@ -268,14 +279,19 @@ impl SerialConsoleConfig {
         for param in proc_cmdline.split_whitespace() {
             if let Some(val) = param.strip_prefix("console=") {
                 let parts: Vec<&str> = val.split(',').collect();
-                let port = parts[0];
+                let port = parts.first().copied().unwrap_or_default();
                 if port.starts_with("ttyS")
                     || port.starts_with("ttyUSB")
                     || port.starts_with("ttyAMA")
                 {
                     let baud = if parts.len() > 1 {
-                        let raw_digits: String =
-                            parts[1].chars().take_while(char::is_ascii_digit).collect();
+                        let raw_digits: String = parts
+                            .get(1)
+                            .copied()
+                            .unwrap_or_default()
+                            .chars()
+                            .take_while(char::is_ascii_digit)
+                            .collect();
                         raw_digits.parse::<u32>().unwrap_or(115_200)
                     } else {
                         115_200
@@ -364,7 +380,7 @@ impl UefiGopFramebuffer {
     ///
     /// # Returns
     ///
-    /// `Ok(())` on success, or an [`MsiError`] if the operation fails.
+    /// `Ok(())` once the formatted pixel is written to `buffer`.
     pub fn put_pixel(&self, x: u32, y: u32, color: Color32, buffer: &mut [u8]) -> Result<()> {
         if x >= self.width || y >= self.height {
             return Err(MsiError::ConsoleInitError {
@@ -376,8 +392,11 @@ impl UefiGopFramebuffer {
             });
         }
 
-        let offset = ((y * self.stride + x) * 4) as usize;
-        if offset + 4 > buffer.len() {
+        let offset = y
+            .saturating_mul(self.stride)
+            .saturating_add(x)
+            .saturating_mul(4) as usize;
+        if offset.saturating_add(4) > buffer.len() {
             return Err(MsiError::ConsoleInitError {
                 device: "uefi-gop".to_string(),
                 reason: "framebuffer slice too small".to_string(),
@@ -398,23 +417,27 @@ impl UefiGopFramebuffer {
     fn write_pixel_unchecked(&self, offset: usize, color: Color32, buffer: &mut [u8]) {
         match self.pixel_format {
             GopPixelFormat::Rgb8 => {
-                buffer[offset] = color.r;
-                buffer[offset + 1] = color.g;
-                buffer[offset + 2] = color.b;
-                buffer[offset + 3] = color.a;
+                crate::error::slice_set(buffer, offset, color.r);
+                crate::error::slice_set(buffer, offset.saturating_add(1), color.g);
+                crate::error::slice_set(buffer, offset.saturating_add(2), color.b);
+                crate::error::slice_set(buffer, offset.saturating_add(3), color.a);
             }
             GopPixelFormat::Bgr8 => {
-                buffer[offset] = color.b;
-                buffer[offset + 1] = color.g;
-                buffer[offset + 2] = color.r;
-                buffer[offset + 3] = color.a;
+                crate::error::slice_set(buffer, offset, color.b);
+                crate::error::slice_set(buffer, offset.saturating_add(1), color.g);
+                crate::error::slice_set(buffer, offset.saturating_add(2), color.r);
+                crate::error::slice_set(buffer, offset.saturating_add(3), color.a);
             }
             GopPixelFormat::Bitmask { red, green, blue } => {
-                let r_val = (u32::from(color.r) * red) / 255;
-                let g_val = (u32::from(color.g) * green) / 255;
-                let b_val = (u32::from(color.b) * blue) / 255;
+                let r_val = u32::from(color.r).saturating_mul(red) / 255;
+                let g_val = u32::from(color.g).saturating_mul(green) / 255;
+                let b_val = u32::from(color.b).saturating_mul(blue) / 255;
                 let packed = (r_val & red) | (g_val & green) | (b_val & blue);
-                buffer[offset..offset + 4].copy_from_slice(&packed.to_le_bytes());
+                crate::error::slice_copy(
+                    buffer,
+                    offset..offset.saturating_add(4),
+                    &packed.to_le_bytes(),
+                );
             }
         }
     }
@@ -432,9 +455,9 @@ impl UefiGopFramebuffer {
     ///
     /// # Returns
     ///
-    /// `Ok(())` on success, or an [`MsiError`] if the operation fails.
+    /// `Ok(())` once all visible scanlines have been filled with `color`.
     pub fn clear(&self, color: Color32, buffer: &mut [u8]) -> Result<()> {
-        let total_bytes = (self.height * self.stride * 4) as usize;
+        let total_bytes = self.height.saturating_mul(self.stride).saturating_mul(4) as usize;
         if buffer.len() < total_bytes {
             return Err(MsiError::ConsoleInitError {
                 device: "uefi-gop".to_string(),
@@ -444,7 +467,10 @@ impl UefiGopFramebuffer {
 
         for y in 0..self.height {
             for x in 0..self.width {
-                let offset = ((y * self.stride + x) * 4) as usize;
+                let offset = y
+                    .saturating_mul(self.stride)
+                    .saturating_add(x)
+                    .saturating_mul(4) as usize;
                 self.write_pixel_unchecked(offset, color, buffer);
             }
         }
@@ -744,13 +770,13 @@ mod tests {
         let red = Color32::from_rgba(255, 0, 0, 255);
         assert!(gop_rgb.put_pixel(10, 10, red, &mut buffer).is_ok());
         let offset = (10 * 64 + 10) * 4;
-        assert_eq!(buffer[offset], 255);
-        assert_eq!(buffer[offset + 1], 0);
+        assert_eq!(buffer.get(offset).copied().unwrap_or_default(), 255);
+        assert_eq!(buffer.get(offset + 1).copied().unwrap_or_default(), 0);
 
         let gop_bgr = UefiGopFramebuffer::new(64, 64, 64, GopPixelFormat::Bgr8);
         assert!(gop_bgr.put_pixel(10, 10, red, &mut buffer).is_ok());
-        assert_eq!(buffer[offset], 0); // blue
-        assert_eq!(buffer[offset + 2], 255); // red
+        assert_eq!(buffer.get(offset).copied().unwrap_or_default(), 0); // blue
+        assert_eq!(buffer.get(offset + 2).copied().unwrap_or_default(), 255); // red
 
         let mask = GopPixelFormat::Bitmask {
             red: 0x00FF_0000,

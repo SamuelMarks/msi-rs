@@ -129,7 +129,7 @@ impl WixExtension for NetFxExtension {
 
         let ca_name = "NetFxExecuteNativeImage".to_string();
 
-        let _ = db.add_or_merge_record(
+        drop(db.add_or_merge_record(
             "CustomAction",
             Record::with_fields(vec![
                 FieldValue::String(ca_name.clone()),
@@ -137,16 +137,16 @@ impl WixExtension for NetFxExtension {
                 FieldValue::String("WixNetFxCA".to_string()),
                 FieldValue::String(ca_name.clone()),
             ]),
-        );
+        ));
 
-        let _ = db.add_or_merge_record(
+        drop(db.add_or_merge_record(
             "InstallExecuteSequence",
             Record::with_fields(vec![
                 FieldValue::String(ca_name),
                 FieldValue::String(String::new()),
                 FieldValue::Long(6606),
             ]),
-        );
+        ));
 
         Ok(())
     }
@@ -159,14 +159,20 @@ mod tests {
 
     /// Tests `NetFxExtension` constructor, traits, identifiers, and supported namespaces.
     #[test]
-    #[allow(clippy::clone_on_copy)]
-    #[allow(clippy::default_constructed_unit_structs)]
+    #[allow(
+        clippy::clone_on_copy,
+        reason = "Explicit clone preserves uniform value semantics at call site"
+    )]
+    #[allow(
+        clippy::default_constructed_unit_structs,
+        reason = "Explicit Default::default() construction matches surrounding builder/test initialization style"
+    )]
     fn test_netfx_extension_id_and_namespaces() {
         let ext = NetFxExtension::new();
         let ext_clone = ext;
-        let _ = ext.clone();
-        let _ = format!("{ext:?}");
-        let _ = NetFxExtension::default();
+        std::hint::black_box(ext.clone());
+        drop(format!("{ext:?}"));
+        NetFxExtension::default();
         assert_eq!(ext.id(), "WixNetFxExtension");
         assert_eq!(ext_clone.id(), "WixNetFxExtension");
         assert_eq!(ext.supported_namespaces(), &[WIX_NETFX_EXTENSION_NAMESPACE]);
@@ -187,26 +193,50 @@ mod tests {
             .unwrap_or_default();
 
         assert!(tables.contains_key("NetFxNativeImage"));
-        let table = &tables["NetFxNativeImage"];
+        let table = tables.get("NetFxNativeImage").cloned().unwrap_or_default();
         assert_eq!(table.records.len(), 1);
 
-        let fields = table.records[0].fields();
-        assert_eq!(fields[0], FieldValue::String("file1".to_string()));
-        assert_eq!(fields[1], FieldValue::String("NI_1".to_string()));
-        assert_eq!(fields[2], FieldValue::String("BinDir".to_string()));
-        assert_eq!(fields[3], FieldValue::Long(1)); // priority
-        assert_eq!(fields[4], FieldValue::Long(2)); // platform 64bit
+        let fields = table.records.first().map_or(&[][..], |r| r.fields());
+        assert_eq!(
+            fields.first().cloned().unwrap_or_default(),
+            FieldValue::String("file1".to_string())
+        );
+        assert_eq!(
+            fields.get(1).cloned().unwrap_or_default(),
+            FieldValue::String("NI_1".to_string())
+        );
+        assert_eq!(
+            fields.get(2).cloned().unwrap_or_default(),
+            FieldValue::String("BinDir".to_string())
+        );
+        assert_eq!(
+            fields.get(3).cloned().unwrap_or_default(),
+            FieldValue::Long(1)
+        ); // priority
+        assert_eq!(
+            fields.get(4).cloned().unwrap_or_default(),
+            FieldValue::Long(2)
+        ); // platform 64bit
 
         // Also test 32bit platform and fallback invalid priority
         let xml_32 = r#"<netfx:NativeImage Id="NI_2" Priority="invalid" Platform="32bit" />"#;
         let node_32 = parser.parse(xml_32).unwrap_or_default();
         ext.compile_node(&node_32, Some("file2"), &mut section, &mut tables)
             .unwrap_or_default();
-        let native_img_tbl = &tables["NetFxNativeImage"];
+        let native_img_tbl = tables.get("NetFxNativeImage").cloned().unwrap_or_default();
         assert_eq!(native_img_tbl.records.len(), 2);
-        let fields2 = native_img_tbl.records[1].fields();
-        assert_eq!(fields2[3], FieldValue::Long(3)); // fallback priority 3
-        assert_eq!(fields2[4], FieldValue::Long(1)); // platform 32bit
+        let fields2 = native_img_tbl
+            .records
+            .get(1)
+            .map_or(&[][..], |r| r.fields());
+        assert_eq!(
+            fields2.get(3).cloned().unwrap_or_default(),
+            FieldValue::Long(3)
+        ); // fallback priority 3
+        assert_eq!(
+            fields2.get(4).cloned().unwrap_or_default(),
+            FieldValue::Long(1)
+        ); // platform 32bit
     }
 
     /// Tests compiling `<netfx:NativeImage>` with default attributes.
@@ -223,9 +253,18 @@ mod tests {
         ext.compile_node(&node, Some("file1"), &mut section, &mut tables)
             .unwrap_or_default();
 
-        let fields = tables["NetFxNativeImage"].records[0].fields();
-        assert_eq!(fields[3], FieldValue::Long(3)); // default priority
-        assert_eq!(fields[4], FieldValue::Long(0)); // default platform
+        let fields = tables
+            .get("NetFxNativeImage")
+            .and_then(|t| t.records.first())
+            .map_or(&[][..], |r| r.fields());
+        assert_eq!(
+            fields.get(3).cloned().unwrap_or_default(),
+            FieldValue::Long(3)
+        ); // default priority
+        assert_eq!(
+            fields.get(4).cloned().unwrap_or_default(),
+            FieldValue::Long(0)
+        ); // default platform
     }
 
     /// Tests compiling `<netfx:NativeImage>` when missing Id attribute returns error.
@@ -283,7 +322,7 @@ mod tests {
         assert!(ext.link_database(&mut db).is_ok());
 
         // Add a native image
-        let _ = db.add_or_merge_record(
+        drop(db.add_or_merge_record(
             "NetFxNativeImage",
             Record::with_fields(vec![
                 FieldValue::String("file1".to_string()),
@@ -292,22 +331,28 @@ mod tests {
                 FieldValue::Long(3),
                 FieldValue::Long(0),
             ]),
-        );
+        ));
 
         assert!(ext.link_database(&mut db).is_ok());
 
         // Verify CustomAction was injected
         assert!(db.tables.contains_key("CustomAction"));
-        let ca_tbl = &db.tables["CustomAction"];
+        let ca_tbl = db.tables.get("CustomAction").cloned().unwrap_or_default();
         assert!(ca_tbl
             .iter()
-            .any(|r| r.fields()[0] == FieldValue::String("NetFxExecuteNativeImage".to_string())));
+            .any(|r| r.fields().first().cloned().unwrap_or_default()
+                == FieldValue::String("NetFxExecuteNativeImage".to_string())));
 
         // Verify InstallExecuteSequence was injected
         assert!(db.tables.contains_key("InstallExecuteSequence"));
-        let ies_tbl = &db.tables["InstallExecuteSequence"];
+        let ies_tbl = db
+            .tables
+            .get("InstallExecuteSequence")
+            .cloned()
+            .unwrap_or_default();
         assert!(ies_tbl
             .iter()
-            .any(|r| r.fields()[0] == FieldValue::String("NetFxExecuteNativeImage".to_string())));
+            .any(|r| r.fields().first().cloned().unwrap_or_default()
+                == FieldValue::String("NetFxExecuteNativeImage".to_string())));
     }
 }

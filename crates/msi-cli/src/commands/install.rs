@@ -187,7 +187,7 @@ impl LoggingDispatcher {
     ///
     /// # Returns
     ///
-    /// `Ok(())` on success, or an error if the operation fails.
+    /// `Ok(())` after writing or filtering the log line, or [`MsiError`] if flushing the log file fails.
     pub fn log(&self, message_type: char, message: &str) -> Result<(), MsiError> {
         let should_log = match message_type {
             'i' => self.options.status,
@@ -221,8 +221,9 @@ impl LoggingDispatcher {
                 .create(true)
                 .append(true)
                 .open(path)
-                .map_err(|e| {
-                    MsiError::CommandLineError(format!("Failed to open log file '{path}': {e}"))
+                .map_err(|e| MsiError::CliUsage {
+                    tool: "msi install",
+                    reason: format!("Failed to open log file '{path}': {e}"),
                 })?;
 
             file.write_all(line.as_bytes())
@@ -283,6 +284,76 @@ pub fn run_installer_transaction(
     Ok(())
 }
 
+/// Renders a single terminal wizard frame when TUI or headless non-quiet mode is active.
+///
+/// # Arguments
+///
+/// * `args` - Parsed [`InstallArgs`].
+/// * `pkg` - Opened [`Package`].
+/// * `context` - Cloned [`EvaluationContext`] for UI property evaluation.
+///
+/// # Returns
+///
+/// `Ok(Some(frame_string))` when `args.tui` is enabled and a dialog exists; `Ok(None)` otherwise.
+///
+/// # Errors
+///
+/// Returns [`MsiError`] if loading UI tables from the database fails.
+fn render_install_tui_if_requested(
+    args: &InstallArgs,
+    pkg: &Package,
+    context: EvaluationContext,
+) -> Result<Option<String>, MsiError> {
+    let is_headless =
+        std::env::var("DISPLAY").is_err() && std::env::var("WAYLAND_DISPLAY").is_err();
+    let use_tui = args.tui || (is_headless && args.ui != CliUiLevel::Quiet);
+    if !use_tui {
+        return Ok(None);
+    }
+    let mut engine = msi::ui::UiEngine::new(context);
+    engine.load_from_database(pkg.database())?;
+    let mut rendered = None;
+    if engine.active_dialog().is_some() {
+        let mut wizard = msi::ui::TerminalWizard::new(engine);
+        wizard.set_action_text(format!("Installing {}...", pkg.metadata().product_name()));
+        let mut guard = msi::ui::TerminalSafetyGuard::new();
+        let frame = wizard.render_frame(80, 24);
+        if args.tui {
+            rendered = Some(frame.render_to_string());
+        }
+        guard.disarm();
+    }
+    Ok(rendered)
+}
+
+/// Emits pre-execution CFB, costing, cabinet, and chainer telemetry lines to `logger`.
+///
+/// # Arguments
+///
+/// * `logger` - Active [`LoggingDispatcher`].
+/// * `pkg` - Opened [`Package`] under installation.
+fn log_pre_install_telemetry(logger: &LoggingDispatcher, pkg: &Package) {
+    let table_count = pkg.database().tables.len();
+    let record_count: usize = pkg.database().tables.values().map(Vec::len).sum();
+    let cab_count = pkg.embedded_cabinets().len();
+    drop(logger.log(
+        'i',
+        &format!(
+            "Validated Compound File Binary container: {table_count} tables, {record_count} records"
+        ),
+    ));
+    drop(logger.log('i', "Executing CostInitialize -> FileCost -> CostFinalize"));
+    drop(logger.log(
+        'i',
+        &format!("Transitioning to worker execution context (embedded cabinets: {cab_count})"),
+    ));
+    for rec in pkg.database().get_records("MsiEmbeddedChainer") {
+        if let Some(FieldValue::String(chainer_id)) = rec.get(0) {
+            drop(logger.log('i', &format!("Executing MsiEmbeddedChainer '{chainer_id}'")));
+        }
+    }
+}
+
 /// Handles the `install` command.
 ///
 /// # Arguments
@@ -296,20 +367,20 @@ pub fn run_installer_transaction(
 /// # Returns
 ///
 /// `Ok` containing the formatted or resolved string, or an error on failure.
-#[allow(clippy::too_many_lines)]
 pub fn handle_install(args: &InstallArgs) -> Result<String, MsiError> {
     if args.package.trim().is_empty() {
-        return Err(MsiError::CommandLineError(
-            "Package path cannot be empty".to_string(),
-        ));
+        return Err(MsiError::CliUsage {
+            tool: "msi install",
+            reason: "Package path cannot be empty".to_string(),
+        });
     }
 
     let path = Path::new(&args.package);
     if !path.exists() {
-        return Err(MsiError::CommandLineError(format!(
-            "Package file not found: '{}'",
-            args.package
-        )));
+        return Err(MsiError::CliUsage {
+            tool: "msi install",
+            reason: format!("Package file not found: '{}'", args.package),
+        });
     }
 
     let mut props = HashMap::new();
@@ -328,8 +399,9 @@ pub fn handle_install(args: &InstallArgs) -> Result<String, MsiError> {
         None
     };
 
-    let pkg = Package::open(path).map_err(|e| {
-        MsiError::CommandLineError(format!("Failed opening package '{}': {e}", args.package))
+    let pkg = Package::open(path).map_err(|e| MsiError::CliUsage {
+        tool: "msi install",
+        reason: format!("Failed opening package '{}': {e}", args.package),
     })?;
     let mut context = EvaluationContext::new();
     load_package_properties(&pkg, &mut context);
@@ -338,49 +410,12 @@ pub fn handle_install(args: &InstallArgs) -> Result<String, MsiError> {
     }
     context.set_property("UILevel", format!("{:?}", UiLevel::from(args.ui)));
 
-    let mut tui_rendered = None;
-    let is_headless =
-        std::env::var("DISPLAY").is_err() && std::env::var("WAYLAND_DISPLAY").is_err();
-    let use_tui = args.tui || (is_headless && args.ui != CliUiLevel::Quiet);
-    if use_tui {
-        let mut engine = msi::ui::UiEngine::new(context.clone());
-        engine.load_from_database(pkg.database())?;
-        if engine.active_dialog().is_some() {
-            let mut wizard = msi::ui::TerminalWizard::new(engine);
-            wizard.set_action_text(format!("Installing {}...", pkg.metadata().product_name()));
-            let mut guard = msi::ui::TerminalSafetyGuard::new();
-            let frame = wizard.render_frame(80, 24);
-            if args.tui {
-                tui_rendered = Some(frame.render_to_string());
-            }
-            guard.disarm();
-        }
-    }
-
+    let tui_rendered = render_install_tui_if_requested(args, &pkg, context.clone())?;
     if let Some(ref l) = logger {
-        let table_count = pkg.database().tables.len();
-        let record_count: usize = pkg.database().tables.values().map(Vec::len).sum();
-        let cab_count = pkg.embedded_cabinets().len();
-        drop(l.log(
-            'i',
-            &format!(
-                "Validated Compound File Binary container: {table_count} tables, {record_count} records"
-            ),
-        ));
-        drop(l.log('i', "Executing CostInitialize -> FileCost -> CostFinalize"));
-        drop(l.log(
-            'i',
-            &format!("Transitioning to worker execution context (embedded cabinets: {cab_count})"),
-        ));
-        for rec in pkg.database().get_records("MsiEmbeddedChainer") {
-            if let Some(FieldValue::String(chainer_id)) = rec.get(0) {
-                drop(l.log('i', &format!("Executing MsiEmbeddedChainer '{chainer_id}'")));
-            }
-        }
+        log_pre_install_telemetry(l, &pkg);
     }
 
-    let cost_engine = DiskCostEngine::new();
-    let tx = Transaction::from_package(&pkg, context, cost_engine);
+    let tx = Transaction::from_package(&pkg, context, DiskCostEngine::new());
     run_installer_transaction(tx)?;
 
     if let Some(ref l) = logger {
@@ -401,10 +436,7 @@ pub fn handle_install(args: &InstallArgs) -> Result<String, MsiError> {
         props.len()
     );
     if let Some(frame_str) = tui_rendered {
-        Ok(format!(
-            "{frame_str}
-{summary}"
-        ))
+        Ok(format!("{frame_str}\n{summary}"))
     } else {
         Ok(summary)
     }
@@ -425,17 +457,18 @@ pub fn handle_install(args: &InstallArgs) -> Result<String, MsiError> {
 /// `Ok` containing the formatted or resolved string, or an error on failure.
 pub fn handle_uninstall(args: &UninstallArgs) -> Result<String, MsiError> {
     if args.package.trim().is_empty() {
-        return Err(MsiError::CommandLineError(
-            "Package path cannot be empty".to_string(),
-        ));
+        return Err(MsiError::CliUsage {
+            tool: "msi uninstall",
+            reason: "Package path cannot be empty".to_string(),
+        });
     }
 
     let path = Path::new(&args.package);
     if !path.exists() && !args.package.starts_with('{') {
-        return Err(MsiError::CommandLineError(format!(
-            "Product or package not found: '{}'",
-            args.package
-        )));
+        return Err(MsiError::CliUsage {
+            tool: "msi uninstall",
+            reason: format!("Product or package not found: '{}'", args.package),
+        });
     }
 
     let logger = if let Some(ref p) = args.log {
@@ -448,8 +481,9 @@ pub fn handle_uninstall(args: &UninstallArgs) -> Result<String, MsiError> {
     };
 
     if path.exists() {
-        let pkg = Package::open(path).map_err(|e| {
-            MsiError::CommandLineError(format!("Failed opening package '{}': {e}", args.package))
+        let pkg = Package::open(path).map_err(|e| MsiError::CliUsage {
+            tool: "msi uninstall",
+            reason: format!("Failed opening package '{}': {e}", args.package),
         })?;
         let mut context = EvaluationContext::new();
         load_package_properties(&pkg, &mut context);
@@ -499,16 +533,17 @@ pub fn handle_uninstall(args: &UninstallArgs) -> Result<String, MsiError> {
 /// `Ok` containing the formatted or resolved string, or an error on failure.
 pub fn handle_admin(args: &AdminArgs) -> Result<String, MsiError> {
     if args.package.trim().is_empty() {
-        return Err(MsiError::CommandLineError(
-            "Package path cannot be empty".to_string(),
-        ));
+        return Err(MsiError::CliUsage {
+            tool: "msi admin",
+            reason: "Package path cannot be empty".to_string(),
+        });
     }
     let path = Path::new(&args.package);
     if !path.exists() {
-        return Err(MsiError::CommandLineError(format!(
-            "Package file not found: '{}'",
-            args.package
-        )));
+        return Err(MsiError::CliUsage {
+            tool: "msi admin",
+            reason: format!("Package file not found: '{}'", args.package),
+        });
     }
 
     let logger = if let Some(ref p) = args.log {
@@ -523,8 +558,9 @@ pub fn handle_admin(args: &AdminArgs) -> Result<String, MsiError> {
         None
     };
 
-    let pkg = Package::open(path).map_err(|e| {
-        MsiError::CommandLineError(format!("Failed opening package '{}': {e}", args.package))
+    let pkg = Package::open(path).map_err(|e| MsiError::CliUsage {
+        tool: "msi admin",
+        reason: format!("Failed opening package '{}': {e}", args.package),
     })?;
     let mut context = EvaluationContext::new();
     load_package_properties(&pkg, &mut context);
@@ -564,16 +600,17 @@ pub fn handle_admin(args: &AdminArgs) -> Result<String, MsiError> {
 /// `Ok` containing the formatted or resolved string, or an error on failure.
 pub fn handle_repair(args: &RepairArgs) -> Result<String, MsiError> {
     if args.package.trim().is_empty() {
-        return Err(MsiError::CommandLineError(
-            "Package path cannot be empty".to_string(),
-        ));
+        return Err(MsiError::CliUsage {
+            tool: "msi repair",
+            reason: "Package path cannot be empty".to_string(),
+        });
     }
     let path = Path::new(&args.package);
     if !path.exists() && !args.package.starts_with('{') {
-        return Err(MsiError::CommandLineError(format!(
-            "Product or package not found: '{}'",
-            args.package
-        )));
+        return Err(MsiError::CliUsage {
+            tool: "msi repair",
+            reason: format!("Product or package not found: '{}'", args.package),
+        });
     }
 
     let flags = RepairFlags::parse(&args.flags)?;
@@ -590,8 +627,9 @@ pub fn handle_repair(args: &RepairArgs) -> Result<String, MsiError> {
     };
 
     if path.exists() {
-        let pkg = Package::open(path).map_err(|e| {
-            MsiError::CommandLineError(format!("Failed opening package '{}': {e}", args.package))
+        let pkg = Package::open(path).map_err(|e| MsiError::CliUsage {
+            tool: "msi repair",
+            reason: format!("Failed opening package '{}': {e}", args.package),
         })?;
         let mut context = EvaluationContext::new();
         load_package_properties(&pkg, &mut context);
@@ -637,16 +675,17 @@ pub fn handle_repair(args: &RepairArgs) -> Result<String, MsiError> {
 /// `Ok` containing the formatted or resolved string, or an error on failure.
 pub fn handle_advertise(args: &AdvertiseArgs) -> Result<String, MsiError> {
     if args.package.trim().is_empty() {
-        return Err(MsiError::CommandLineError(
-            "Package path cannot be empty".to_string(),
-        ));
+        return Err(MsiError::CliUsage {
+            tool: "msi advertise",
+            reason: "Package path cannot be empty".to_string(),
+        });
     }
     let path = Path::new(&args.package);
     if !path.exists() && !args.package.starts_with('{') {
-        return Err(MsiError::CommandLineError(format!(
-            "Product or package not found: '{}'",
-            args.package
-        )));
+        return Err(MsiError::CliUsage {
+            tool: "msi advertise",
+            reason: format!("Product or package not found: '{}'", args.package),
+        });
     }
 
     let scope = if args.user {
@@ -656,8 +695,9 @@ pub fn handle_advertise(args: &AdvertiseArgs) -> Result<String, MsiError> {
     };
 
     if path.exists() {
-        let pkg = Package::open(path).map_err(|e| {
-            MsiError::CommandLineError(format!("Failed opening package '{}': {e}", args.package))
+        let pkg = Package::open(path).map_err(|e| MsiError::CliUsage {
+            tool: "msi advertise",
+            reason: format!("Failed opening package '{}': {e}", args.package),
         })?;
         let mut context = EvaluationContext::new();
         context.set_property("ADVERTISE", "ALL");
@@ -682,7 +722,7 @@ pub fn handle_advertise(args: &AdvertiseArgs) -> Result<String, MsiError> {
 ///
 /// # Returns
 ///
-/// The resolved or formatted string value.
+/// Compact `REINSTALLMODE` character sequence (e.g., `"omus"`) corresponding to enabled repair flags.
 #[must_use]
 pub fn repair_flags_to_string(flags: &RepairFlags) -> String {
     let mut s = String::new();
@@ -723,43 +763,33 @@ pub fn repair_flags_to_string(flags: &RepairFlags) -> String {
     }
 }
 
-/// Handles the raw `msiexec` command by delegating to active action pipelines.
+/// Dispatches a parsed [`MsiExecOptions`] action mode to its corresponding handler.
 ///
 /// # Arguments
 ///
-/// * `args` - Command-line or invocation arguments slice.
-///
-/// # Errors
-///
-/// Returns an [`MsiError`] if `msiexec` flags are invalid or the delegated action fails.
+/// * `parsed` - Parsed [`MsiExecOptions`] instance.
+/// * `log_file` - Optional log output file path.
+/// * `has_tui` - Whether `--tui` / `/console` was passed on the command line.
 ///
 /// # Returns
 ///
-/// `Ok` containing the formatted or resolved string, or an error on failure.
-pub fn handle_msiexec(args: &MsiexecArgs) -> Result<String, MsiError> {
-    let has_tui = args
-        .raw_args
-        .iter()
-        .any(|a| a == "/tui" || a == "--tui" || a == "-tui" || a == "/console" || a == "--console");
-    let filtered_args: Vec<String> = args
-        .raw_args
-        .iter()
-        .filter(|a| {
-            !matches!(
-                a.as_str(),
-                "/tui" | "--tui" | "-tui" | "/console" | "--console"
-            )
-        })
-        .cloned()
-        .collect();
-    let parsed = MsiExecOptions::parse(&filtered_args)?;
-    let log_file = parsed.logging.as_ref().map(|l| l.log_file.clone());
-    let result = match parsed.action {
+/// Formatted action status string.
+///
+/// # Errors
+///
+/// Returns [`MsiError`] if the underlying action handler fails.
+fn dispatch_msiexec_action(
+    parsed: &MsiExecOptions,
+    log_file: Option<String>,
+    has_tui: bool,
+) -> Result<String, MsiError> {
+    let res = match parsed.action {
         ActionMode::Install { ref package_path } => {
-            let mut install_props = Vec::new();
-            for (k, v) in &parsed.properties {
-                install_props.push(format!("{k}={v}"));
-            }
+            let install_props = parsed
+                .properties
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect();
             handle_install(&InstallArgs {
                 package: package_path.clone(),
                 ui: CliUiLevel::from(parsed.ui_level),
@@ -794,14 +824,12 @@ pub fn handle_msiexec(args: &MsiexecArgs) -> Result<String, MsiError> {
             user: scope == AdvertiseScope::User,
         })?,
         ActionMode::ApplyPatch { ref patch_path } => {
-            let pkg_path = match parsed.properties.get("PACKAGE") {
-                Some(p) => p.clone(),
-                None => parsed
-                    .properties
-                    .get("TARGETPACKAGE")
-                    .cloned()
-                    .unwrap_or_default(),
-            };
+            let pkg_path = parsed
+                .properties
+                .get("PACKAGE")
+                .or_else(|| parsed.properties.get("TARGETPACKAGE"))
+                .cloned()
+                .unwrap_or_default();
             handle_patch(&PatchArgs {
                 package: pkg_path,
                 patch: patch_path.clone(),
@@ -809,7 +837,62 @@ pub fn handle_msiexec(args: &MsiexecArgs) -> Result<String, MsiError> {
                 log: log_file,
             })?
         }
+        ActionMode::Help => "Displayed msiexec help".to_string(),
+        ActionMode::Service => {
+            let mut runtime = msi::platform::daemon::MsiServerRuntime::new();
+            runtime.start()?;
+            runtime.stop()?;
+            "Executed MSIServer service".to_string()
+        }
+        ActionMode::Embedding { ref guid } => {
+            let status =
+                msi::execution::custom_action_server::CustomActionServer::serve_embedding(guid)?;
+            format!("Served Custom Action Server for {guid} (status {status})")
+        }
+        ActionMode::RegisterModule { ref module_path } => {
+            msi::execution::native_action::register_module(Path::new(module_path), true)?;
+            format!("Registered module {module_path}")
+        }
+        ActionMode::UnregisterModule { ref module_path } => {
+            msi::execution::native_action::register_module(Path::new(module_path), false)?;
+            format!("Unregistered module {module_path}")
+        }
     };
+    Ok(res)
+}
+
+/// Handles the `msiexec` compatibility command.
+///
+/// # Arguments
+///
+/// * `args` - Command-line or invocation arguments slice.
+///
+/// # Errors
+///
+/// Returns an [`MsiError`] if `msiexec` flags are invalid or the delegated action fails.
+///
+/// # Returns
+///
+/// `Ok` containing the formatted or resolved string, or an error on failure.
+pub fn handle_msiexec(args: &MsiexecArgs) -> Result<String, MsiError> {
+    let has_tui = args
+        .raw_args
+        .iter()
+        .any(|a| a == "/tui" || a == "--tui" || a == "-tui" || a == "/console" || a == "--console");
+    let filtered_args: Vec<String> = args
+        .raw_args
+        .iter()
+        .filter(|a| {
+            !matches!(
+                a.as_str(),
+                "/tui" | "--tui" | "-tui" | "/console" | "--console"
+            )
+        })
+        .cloned()
+        .collect();
+    let parsed = MsiExecOptions::parse(&filtered_args)?;
+    let log_file = parsed.logging.as_ref().map(|l| l.log_file.clone());
+    let result = dispatch_msiexec_action(&parsed, log_file, has_tui)?;
     Ok(format!(
         "Executed msiexec: {result} (UI: {:?}, Properties: {})",
         parsed.ui_level,
@@ -834,13 +917,14 @@ impl WorkerSocketAddress {
     ///
     /// # Returns
     ///
-    /// `Ok(Self)` on success, or an error if the operation fails.
+    /// Validated [`WorkerSocketAddress`] wrapping the trimmed socket path, or [`MsiError::CliUsage`] if empty.
     pub fn parse(path: &str) -> Result<Self, MsiError> {
         let trimmed = path.trim();
         if trimmed.is_empty() {
-            return Err(MsiError::CommandLineError(
-                "Worker socket path cannot be empty".to_string(),
-            ));
+            return Err(MsiError::CliUsage {
+                tool: "msi worker",
+                reason: "Worker socket path cannot be empty".to_string(),
+            });
         }
         Ok(Self(trimmed.to_string()))
     }
@@ -849,7 +933,7 @@ impl WorkerSocketAddress {
     ///
     /// # Returns
     ///
-    /// The resolved or formatted string value.
+    /// Trimmed Unix domain socket or Windows named pipe address slice.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
@@ -876,20 +960,19 @@ pub fn handle_worker(args: &WorkerArgs) -> Result<String, MsiError> {
     #[cfg(unix)]
     {
         if path.exists() {
-            let _ = std::fs::remove_file(path);
+            drop(std::fs::remove_file(path));
         }
         if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+            drop(std::fs::create_dir_all(parent));
         }
 
-        let listener = std::os::unix::net::UnixListener::bind(path).map_err(|e| {
-            MsiError::CommandLineError(format!(
-                "Failed to bind worker socket '{}': {e}",
-                path.display()
-            ))
-        })?;
+        let listener =
+            std::os::unix::net::UnixListener::bind(path).map_err(|e| MsiError::CliUsage {
+                tool: "msi worker",
+                reason: format!("Failed to bind worker socket '{}': {e}", path.display()),
+            })?;
 
-        let _ = listener.set_nonblocking(true);
+        drop(listener.set_nonblocking(true));
 
         let quarantine_dir = std::env::temp_dir().join("msi_worker_quarantine");
         let mut executor = msi::execution::worker::executor::LiveWorkerExecutor::new(
@@ -899,23 +982,27 @@ pub fn handle_worker(args: &WorkerArgs) -> Result<String, MsiError> {
 
         for _ in 0..10 {
             if let Ok((stream, _)) = listener.accept() {
-                let _ =
-                    msi::execution::worker::ipc::handle_ipc_stream(&stream, &stream, &mut executor);
+                drop(msi::execution::worker::ipc::handle_ipc_stream(
+                    &stream,
+                    &stream,
+                    &mut executor,
+                ));
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
 
-        let _ = std::fs::remove_file(path);
+        drop(std::fs::remove_file(path));
     }
 
     #[cfg(not(unix))]
     {
         if !path.to_string_lossy().starts_with(r"\\.\pipe\") {
-            return Err(MsiError::CommandLineError(
-                r"Windows worker socket must be a named pipe path starting with \\.\pipe\"
+            return Err(MsiError::CliUsage {
+                tool: "msi worker",
+                reason: r"Windows worker socket must be a named pipe path starting with \\.\pipe\"
                     .to_string(),
-            ));
+            });
         }
     }
 

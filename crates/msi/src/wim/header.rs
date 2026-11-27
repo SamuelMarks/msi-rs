@@ -38,39 +38,39 @@ impl WimFlags {
     /// The WIM file uses LZMS compression (typically ESD).
     pub const COMPRESS_LZMS: Self = Self(0x0008_0000);
 
-    /// Creates a new flags value from raw bits.
+    /// Constructs [`WimFlags`] from a raw 32-bit header flags field.
     ///
     /// # Arguments
     ///
-    /// * `val` - Value to store, format, or evaluate.
+    /// * `val` - Raw little-endian `u32` flags bitmask from the WIM header.
     ///
     /// # Returns
     ///
-    /// A newly constructed instance of `Self`.
+    /// Wrapped [`WimFlags`] bitmask value.
     #[must_use]
     pub const fn from_bits_truncate(val: u32) -> Self {
         Self(val)
     }
 
-    /// Returns the raw bits of the flags.
+    /// Returns the raw 32-bit bitmask underlying these [`WimFlags`].
     ///
     /// # Returns
     ///
-    /// Computed `u32` numeric result or status code.
+    /// Raw `u32` WIM header flags bitmask.
     #[must_use]
     pub const fn bits(self) -> u32 {
         self.0
     }
 
-    /// Returns true if the flags contain the specified other flags.
+    /// Checks whether all flag bits in `other` are set in `self`.
     ///
     /// # Arguments
     ///
-    /// * `other` - Other instance to compare or merge with.
+    /// * `other` - Flag mask to test against `self`.
     ///
     /// # Returns
     ///
-    /// `true` if the check succeeds or state matches, `false` otherwise.
+    /// `true` if every bit in `other` is present in `self`, otherwise `false`.
     #[must_use]
     pub const fn contains(self, other: Self) -> bool {
         (self.0 & other.0) == other.0
@@ -79,6 +79,16 @@ impl WimFlags {
 
 impl std::ops::BitOr for WimFlags {
     type Output = Self;
+
+    /// Combines two [`WimFlags`] bitmasks with bitwise OR.
+    ///
+    /// # Arguments
+    ///
+    /// * `rhs` - Right-hand [`WimFlags`] bitmask to merge with `self`.
+    ///
+    /// # Returns
+    ///
+    /// Combined [`WimFlags`] bitmask.
     fn bitor(self, rhs: Self) -> Self {
         Self(self.0 | rhs.0)
     }
@@ -98,39 +108,39 @@ impl ResourceFlags {
     /// The resource is spanned across multiple parts.
     pub const SPANNED: Self = Self(0x08);
 
-    /// Creates a new resource flags value from raw bits.
+    /// Constructs [`ResourceFlags`] from the top 8-bit `bFlags` byte of a `RESHDR`.
     ///
     /// # Arguments
     ///
-    /// * `val` - Value to store, format, or evaluate.
+    /// * `val` - Raw `u8` resource flags byte.
     ///
     /// # Returns
     ///
-    /// A newly constructed instance of `Self`.
+    /// Wrapped [`ResourceFlags`] bitmask value.
     #[must_use]
     pub const fn from_bits_truncate(val: u8) -> Self {
         Self(val)
     }
 
-    /// Returns the raw bits of the flags.
+    /// Returns the raw `u8` flags byte of this [`ResourceFlags`] value.
     ///
     /// # Returns
     ///
-    /// Computed `u8` numeric result or status code.
+    /// Raw `u8` `RESHDR` flags bitmask.
     #[must_use]
     pub const fn bits(self) -> u8 {
         self.0
     }
 
-    /// Returns true if the flags contain the specified other flags.
+    /// Checks whether all resource flag bits in `other` are set in `self`.
     ///
     /// # Arguments
     ///
-    /// * `other` - Other instance to compare or merge with.
+    /// * `other` - Resource flag mask to test against `self`.
     ///
     /// # Returns
     ///
-    /// `true` if the check succeeds or state matches, `false` otherwise.
+    /// `true` if every bit in `other` is set in `self`, otherwise `false`.
     #[must_use]
     pub const fn contains(self, other: Self) -> bool {
         (self.0 & other.0) == other.0
@@ -151,11 +161,19 @@ pub struct ResourceHeader {
 }
 
 impl ResourceHeader {
-    /// Reads a 24-byte `RESHDR` from the provided stream.
+    /// Reads a 24-byte `RESHDR_DISK` descriptor from `reader`.
+    ///
+    /// # Arguments
+    ///
+    /// * `reader` - Input byte stream positioned at a 24-byte `RESHDR_DISK`.
+    ///
+    /// # Returns
+    ///
+    /// Decoded [`ResourceHeader`] with separated 8-bit flags and 56-bit compressed size.
     ///
     /// # Errors
     ///
-    /// Returns [`MsiError::Io`] if the stream cannot be read.
+    /// Returns [`MsiError::Io`] if fewer than 24 bytes can be read from `reader`.
     pub fn read<R: Read>(mut reader: R) -> Result<Self> {
         let mut buf = [0u8; 24];
         reader.read_exact(&mut buf)?;
@@ -214,12 +232,20 @@ pub struct WimHeader {
 }
 
 impl WimHeader {
-    /// Reads and validates a WIM master header from a stream.
+    /// Reads and validates a WIM or ESD master header (`WIMHEADER_V1_PACKED`) from `reader`.
+    ///
+    /// # Arguments
+    ///
+    /// * `reader` - Input byte stream positioned at byte offset `0` of a `.wim` or `.esd` file.
+    ///
+    /// # Returns
+    ///
+    /// Parsed [`WimHeader`] containing magic, compression flags, chunk size, GUID, and table descriptors.
     ///
     /// # Errors
     ///
-    /// Returns [`MsiError::Io`] if the stream cannot be read.
-    /// Returns [`MsiError::WimInvalidMagic`] if the magic signature is neither a WIM nor an ESD signature.
+    /// Returns [`MsiError::Io`] if `reader` ends before the header completes, or
+    /// [`MsiError::WimInvalidMagic`] if the 8-byte signature matches neither [`WIM_MAGIC`] nor [`ESD_MAGIC`].
     pub fn read<R: Read>(mut reader: R) -> Result<Self> {
         let mut magic = [0u8; 8];
         reader.read_exact(&mut magic)?;
@@ -264,7 +290,7 @@ impl WimHeader {
         // WIM headers are at least 152 bytes (up to integrity_table + padding).
         // If header_size > 144, we consume the remaining bytes to advance the stream.
         if header_size > 144 {
-            let padding_len = (header_size - 144) as usize;
+            let padding_len = header_size.saturating_sub(144) as usize;
             // Prevent absurd allocations or reads if header_size is malformed
             if padding_len <= 1024 {
                 let mut padding = vec![0u8; padding_len];
@@ -291,101 +317,87 @@ impl WimHeader {
 }
 
 #[cfg(test)]
-#[allow(clippy::field_reassign_with_default)]
-#[allow(clippy::assert_is_empty)]
 mod tests {
     use super::*;
     use std::io::Cursor;
 
-    /// Tests the successful parsing of a valid WIM header.
+    /// Verifies `WimHeader::read` parses all master header fields and 208-byte padding.
     ///
-    /// # Returns
+    /// # Errors
     ///
-    /// `Ok(())` on success, or an [`MsiError`] if the operation fails.
+    /// Returns [`MsiError`] if valid WIM header parsing fails.
     #[test]
     fn test_wim_header_read_success() -> Result<()> {
         let mut data = vec![];
-        // Magic
         data.extend_from_slice(&WIM_MAGIC);
-        // Header size (208)
         data.extend_from_slice(&208u32.to_le_bytes());
-        // Version (0x00010d00)
         data.extend_from_slice(&0x0001_0D00u32.to_le_bytes());
-        // Flags (COMPRESSION | COMPRESS_LZX)
         let flags = WimFlags::COMPRESSION | WimFlags::COMPRESS_LZX;
         data.extend_from_slice(&flags.bits().to_le_bytes());
-        // Chunk size (32768)
         data.extend_from_slice(&32768u32.to_le_bytes());
-        // GUID
         let guid = [0xAA; 16];
         data.extend_from_slice(&guid);
-        // Part number (1)
         data.extend_from_slice(&1u16.to_le_bytes());
-        // Total parts (1)
         data.extend_from_slice(&1u16.to_le_bytes());
-        // Image count (2)
         data.extend_from_slice(&2u32.to_le_bytes());
 
-        // Offset table RESHDR
-        // flags & size
         let flags_size: u64 = (u64::from(ResourceFlags::COMPRESSED.bits()) << 56) | 0x0400;
         data.extend_from_slice(&flags_size.to_le_bytes());
-        // offset
         data.extend_from_slice(&2048u64.to_le_bytes());
-        // original size
         data.extend_from_slice(&4096u64.to_le_bytes());
 
-        // XML data RESHDR
         let xml_flags_size: u64 = (u64::from(ResourceFlags::FREE.bits()) << 56) | 0x0200;
         data.extend_from_slice(&xml_flags_size.to_le_bytes());
         data.extend_from_slice(&5000u64.to_le_bytes());
         data.extend_from_slice(&512u64.to_le_bytes());
 
-        // Boot metadata RESHDR
-        data.extend_from_slice(&0u64.to_le_bytes());
-        data.extend_from_slice(&0u64.to_le_bytes());
-        data.extend_from_slice(&0u64.to_le_bytes());
-
-        // Integrity table RESHDR
-        data.extend_from_slice(&0u64.to_le_bytes());
-        data.extend_from_slice(&0u64.to_le_bytes());
-        data.extend_from_slice(&0u64.to_le_bytes());
-
-        // Padding (208 - 144 = 64 bytes)
+        data.extend_from_slice(&[0u8; 48]);
         data.extend_from_slice(&[0u8; 64]);
 
-        let cursor = Cursor::new(data);
-        let header = WimHeader::read(cursor)?;
-
-        assert_eq!(header.magic, WIM_MAGIC);
-        assert_eq!(header.header_size, 208);
-        assert_eq!(header.version, 0x0001_0D00);
-        assert!(header.flags.contains(WimFlags::COMPRESS_LZX));
-        assert_eq!(header.chunk_size, 32768);
-        assert_eq!(header.guid, WimGuid(guid));
-        assert_eq!(header.part_number, 1);
-        assert_eq!(header.total_parts, 1);
-        assert_eq!(header.image_count, 2);
-
-        assert_eq!(header.offset_table.flags, ResourceFlags::COMPRESSED);
-        assert_eq!(header.offset_table.size, 1024);
-        assert_eq!(header.offset_table.offset, 2048);
-        assert_eq!(header.offset_table.original_size, 4096);
+        let header = WimHeader::read(Cursor::new(data))?;
+        crate::check_eq!(header.magic, WIM_MAGIC);
+        crate::check_eq!(header.header_size, 208);
+        crate::check_eq!(header.version, 0x0001_0D00);
+        crate::check!(header.flags.contains(WimFlags::COMPRESS_LZX));
+        crate::check_eq!(header.chunk_size, 32768);
+        crate::check_eq!(header.guid, WimGuid(guid));
+        crate::check_eq!(header.part_number, 1);
+        crate::check_eq!(header.total_parts, 1);
+        crate::check_eq!(header.image_count, 2);
+        crate::check_eq!(header.offset_table.flags, ResourceFlags::COMPRESSED);
+        crate::check_eq!(header.offset_table.size, 1024);
+        crate::check_eq!(header.offset_table.offset, 2048);
+        crate::check_eq!(header.offset_table.original_size, 4096);
         Ok(())
     }
 
-    /// Tests that providing an invalid magic signature yields the correct error.
+    /// Verifies `WimHeader::read` skips absurd `header_size > 144 + 1024` padding allocations without over-reading, and fails on truncated fields.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MsiError`] if the bounded-padding header fails to parse.
     #[test]
-    fn test_wim_header_absurd_padding() {
+    fn test_wim_header_absurd_padding() -> Result<()> {
         let mut data = vec![];
         data.extend_from_slice(&WIM_MAGIC);
-        data.extend_from_slice(&2000u32.to_le_bytes()); // header_size = 2000 (> 144 + 1024)
-        data.extend_from_slice(&[0u8; 1500]); // padding bytes
+        data.extend_from_slice(&2000u32.to_le_bytes());
+        data.extend_from_slice(&[0u8; 200]);
 
-        let cursor = Cursor::new(data);
-        let _ = WimHeader::read(cursor); // We don't care about the outcome, just that it doesn't crash and we hit the branch.
+        let header = WimHeader::read(Cursor::new(data))?;
+        crate::check_eq!(header.header_size, 2000);
+
+        for cut in [
+            4usize, 10, 14, 18, 22, 30, 45, 47, 50, 70, 95, 118, 140, 148,
+        ] {
+            let mut short = Vec::from(WIM_MAGIC);
+            short.extend_from_slice(&208u32.to_le_bytes());
+            short.resize(cut, 0);
+            crate::check!(WimHeader::read(Cursor::new(short)).is_err());
+        }
+        Ok(())
     }
 
+    /// Verifies `ResourceFlags::contains` bitmask inclusion checks.
     #[test]
     fn test_resource_flags_contains() {
         let flags1 = ResourceFlags::from_bits_truncate(
@@ -397,15 +409,14 @@ mod tests {
         assert!(!flags2.contains(flags1));
     }
 
+    /// Verifies `WimHeader::read` returns `MsiError::WimInvalidMagic` on non-WIM/ESD signatures.
     #[test]
     fn test_wim_header_invalid_magic() {
         let mut data = vec![];
         data.extend_from_slice(b"BADWIM\0\0");
-        data.extend_from_slice(&[0u8; 200]); // Padding
+        data.extend_from_slice(&[0u8; 200]);
 
-        let cursor = Cursor::new(data);
-        let result = WimHeader::read(cursor);
-
+        let result = WimHeader::read(Cursor::new(data));
         assert_eq!(
             result,
             Err(MsiError::WimInvalidMagic {
@@ -414,36 +425,38 @@ mod tests {
         );
     }
 
-    /// Tests that the ESD magic signature is correctly recognized.
+    /// Verifies `WimHeader::read` accepts `ESD_MAGIC` (`WLPWM\0\0\0`) when `header_size <= 144`.
     ///
-    /// # Returns
+    /// # Errors
     ///
-    /// `Ok(())` on success, or an [`MsiError`] if the operation fails.
+    /// Returns [`MsiError`] if valid ESD header parsing fails.
     #[test]
     fn test_esd_header_magic() -> Result<()> {
         let mut data = vec![];
         data.extend_from_slice(&ESD_MAGIC);
-        data.extend_from_slice(&[0u8; 200]); // Rest of the header zeroed out
+        data.extend_from_slice(&[0u8; 200]);
 
-        let cursor = Cursor::new(data);
-        let header = WimHeader::read(cursor)?;
-        assert_eq!(header.magic, ESD_MAGIC);
+        let header = WimHeader::read(Cursor::new(data))?;
+        crate::check_eq!(header.magic, ESD_MAGIC);
         Ok(())
     }
 
-    /// Tests trait implementations (`Debug`, `Clone`, `PartialEq`, `PartialOrd`, `Default`).
+    /// Verifies `Default`, `Clone`, `PartialEq`, `PartialOrd`, and `Debug` traits on header types.
     #[test]
     fn test_header_traits() {
-        let mut r1 = ResourceHeader::default();
-        r1.offset = 123;
-        #[allow(clippy::redundant_clone)]
+        let r1 = ResourceHeader {
+            offset: 123,
+            ..ResourceHeader::default()
+        };
         let r2 = r1.clone();
         assert_eq!(r1, r2);
+        assert_ne!(format!("{r1:?}").len(), 0);
 
         let f1 = WimFlags::COMPRESSION;
         let f2 = WimFlags::READONLY;
         assert_ne!(f1, f2);
         assert!(f2 > f1);
+        assert!(!f1.contains(f2));
 
         let rf1 = ResourceFlags::FREE;
         let rf2 = ResourceFlags::COMPRESSED;

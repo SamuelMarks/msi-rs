@@ -18,4 +18,11 @@ pub mod ui;
 
 pub use cub::CubValidator;
 pub use rules::{IceDiagnostic, IceDiagnosticType, IceRegistry, IceRule, StandardIceRule};
-pub use types::{IceReport, IceSeverity};
+pub use types::{IceCode, IceReport, IceSeverity};
+
+#[cfg(test)]
+mod tests_core_a;
+#[cfg(test)]
+mod tests_core_b;
+#[cfg(test)]
+mod tests_core_c;

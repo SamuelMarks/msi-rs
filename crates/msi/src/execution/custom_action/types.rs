@@ -208,7 +208,10 @@ pub enum InScriptMode {
 
 /// Strongly-typed definition of an MSI Custom Action parsed from the `CustomAction` table.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(clippy::struct_excessive_bools)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "Domain configuration or MSI/WiX option struct models independent boolean flags"
+)]
 pub struct CustomActionDefinition {
     /// Unique custom action identifier name.
     name: String,

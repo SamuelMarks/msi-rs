@@ -102,19 +102,24 @@ impl StringPool {
     /// # Returns
     ///
     /// 1-based string pool index (or 0 if empty).
-    #[allow(clippy::cast_possible_truncation)]
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "Bounded binary format or domain value fits within target integer width"
+    )]
     pub fn add_string(&mut self, val: &str) -> u32 {
         if val.is_empty() {
             return 0;
         }
 
         if let Some(&existing_id) = self.lookup.get(val) {
-            let idx = (existing_id - 1) as usize;
-            self.entries[idx].ref_count += 1;
+            let idx = existing_id.saturating_sub(1) as usize;
+            crate::error::slice_with_mut(&mut self.entries, idx, |entry| {
+                entry.ref_count = entry.ref_count.saturating_add(1);
+            });
             return existing_id;
         }
 
-        let new_id = (self.entries.len() + 1) as u32;
+        let new_id = self.entries.len().saturating_add(1) as u32;
         self.entries.push(StringEntry {
             value: val.to_string(),
             ref_count: 1,
@@ -138,19 +143,22 @@ impl StringPool {
     /// # Errors
     ///
     /// Returns [`MsiError::StringPoolIndexOutOfBounds`] if `id` exceeds the pool size.
-    #[allow(clippy::cast_possible_truncation)]
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "Bounded binary format or domain value fits within target integer width"
+    )]
     pub fn get_string(&self, id: u32) -> Result<&str> {
         if id == 0 {
             return Ok("");
         }
-        let idx = (id - 1) as usize;
+        let idx = id.saturating_sub(1) as usize;
         if idx >= self.entries.len() {
             return Err(MsiError::StringPoolIndexOutOfBounds {
                 index: id,
                 max: self.entries.len() as u32,
             });
         }
-        Ok(&self.entries[idx].value)
+        Ok(&crate::error::slice_get(&self.entries, idx)?.value)
     }
 
     /// Serializes the pool into the binary payloads of `_StringPool` and `_StringData`.
@@ -159,12 +167,16 @@ impl StringPool {
     ///
     /// A tuple containing `(string_pool_bytes, string_data_bytes)`.
     #[must_use]
-    #[allow(clippy::cast_possible_truncation)]
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "Bounded binary format or domain value fits within target integer width"
+    )]
     pub fn serialize(&self) -> (Vec<u8>, Vec<u8>) {
         // _StringPool layout:
         // Header: 2 bytes codepage
         // Entry: 2 bytes length (LE) + 2 bytes ref_count (LE)
-        let mut pool_bytes = Vec::with_capacity(4 + self.entries.len() * 4);
+        let mut pool_bytes =
+            Vec::with_capacity(self.entries.len().saturating_mul(4).saturating_add(4));
         pool_bytes.extend_from_slice(&self.codepage.to_le_bytes());
         pool_bytes.extend_from_slice(&0u16.to_le_bytes());
 
@@ -197,7 +209,10 @@ impl StringPool {
     /// # Errors
     ///
     /// Returns [`MsiError::InvalidStringPool`] if header or string data is malformed.
-    #[allow(clippy::cast_possible_truncation)]
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "Bounded binary format or domain value fits within target integer width"
+    )]
     pub fn deserialize(pool_bytes: &[u8], data_bytes: &[u8]) -> Result<Self> {
         if pool_bytes.len() < 4 {
             return Err(MsiError::InvalidStringPool {
@@ -205,8 +220,8 @@ impl StringPool {
             });
         }
 
-        let codepage = u16::from_le_bytes([pool_bytes[0], pool_bytes[1]]);
-        let entries_data = &pool_bytes[4..];
+        let codepage = crate::error::read_u16_le(pool_bytes, 0);
+        let entries_data = pool_bytes.get(4..).unwrap_or_default();
 
         if entries_data.len() % 4 != 0 {
             return Err(MsiError::InvalidStringPool {
@@ -221,16 +236,28 @@ impl StringPool {
         let mut entries = Vec::with_capacity(num_entries);
         let mut lookup = HashMap::with_capacity(num_entries);
 
-        let mut data_cursor = 0;
+        let mut data_cursor = 0_usize;
         for i in 0..num_entries {
-            let off = i * 4;
-            let str_len = u16::from_le_bytes([entries_data[off], entries_data[off + 1]]) as usize;
+            let off = i.saturating_mul(4);
+            let str_len = u16::from_le_bytes([
+                entries_data.get(off).copied().unwrap_or_default(),
+                entries_data
+                    .get(off.saturating_add(1))
+                    .copied()
+                    .unwrap_or_default(),
+            ]) as usize;
             let ref_count = u32::from(u16::from_le_bytes([
-                entries_data[off + 2],
-                entries_data[off + 3],
+                entries_data
+                    .get(off.saturating_add(2))
+                    .copied()
+                    .unwrap_or_default(),
+                entries_data
+                    .get(off.saturating_add(3))
+                    .copied()
+                    .unwrap_or_default(),
             ]));
 
-            let end = data_cursor + str_len;
+            let end = data_cursor.saturating_add(str_len);
             if end > data_bytes.len() {
                 return Err(MsiError::InvalidStringPool {
                     reason: format!(
@@ -239,11 +266,11 @@ impl StringPool {
                 });
             }
 
-            let raw_str_bytes = &data_bytes[data_cursor..end];
+            let raw_str_bytes = data_bytes.get(data_cursor..end).unwrap_or_default();
             let value = String::from_utf8_lossy(raw_str_bytes).to_string();
             data_cursor = end;
 
-            let id = (i + 1) as u32;
+            let id = i.saturating_add(1) as u32;
             lookup.insert(value.clone(), id);
             entries.push(StringEntry { value, ref_count });
         }

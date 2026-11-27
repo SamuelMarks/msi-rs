@@ -31,20 +31,20 @@ pub struct WimManifest {
 }
 
 impl WimManifest {
-    /// Parses a WIM XML manifest from raw bytes (handling UTF-16LE or UTF-8).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`MsiError::WimXmlParseError`] if the XML is malformed, missing the
-    /// root `<WIM>` node, or contains invalid structures.
+    /// Parses a WIM XML manifest from raw UTF-16LE (with or without BOM) or UTF-8 bytes.
     ///
     /// # Arguments
     ///
-    /// * `bytes` - Raw binary payload byte slice.
+    /// * `bytes` - Raw XML manifest resource bytes from the WIM archive.
     ///
     /// # Returns
     ///
-    /// `Ok(Self)` on success, or an error if the operation fails.
+    /// Parsed [`WimManifest`] with `total_bytes` and per-image metadata records.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MsiError::WimXmlParseError`] if `bytes` is empty, XML syntax is malformed,
+    /// the root tag is not `<WIM>`, or an `<IMAGE>` tag lacks a numeric `INDEX` attribute.
     pub fn parse(bytes: &[u8]) -> Result<Self> {
         if bytes.is_empty() {
             return Err(MsiError::WimXmlParseError {
@@ -82,46 +82,48 @@ impl WimManifest {
         })
     }
 
-    /// Decodes the byte payload into a Rust string, automatically detecting
-    /// UTF-16LE BOM or falling back to UTF-8 / UTF-16 decoding heuristics.
+    /// Decodes a WIM XML resource slice into UTF-8 text from UTF-16LE (BOM or BOM-less) or UTF-8.
     ///
     /// # Arguments
     ///
-    /// * `bytes` - Raw binary payload byte slice.
+    /// * `bytes` - Non-empty XML manifest byte slice.
     ///
     /// # Returns
     ///
-    /// The resolved or formatted string value.
+    /// Decoded XML text ready for [`XmlParser`].
     fn decode_payload(bytes: &[u8]) -> String {
-        if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
-            // UTF-16LE with BOM
-            let u16s: Vec<u16> = bytes[2..]
-                .chunks_exact(2)
-                .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                .collect();
-            String::from_utf16_lossy(&u16s)
-        } else if bytes.len() >= 2 && bytes[0] == b'<' && bytes[1] == 0x00 {
-            // UTF-16LE without BOM
-            let u16s: Vec<u16> = bytes
-                .chunks_exact(2)
-                .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                .collect();
-            String::from_utf16_lossy(&u16s)
-        } else {
-            // Assume UTF-8
-            String::from_utf8_lossy(bytes).into_owned()
+        match bytes {
+            [0xFF, 0xFE, rest @ ..] => {
+                let u16s: Vec<u16> = rest
+                    .chunks_exact(2)
+                    .map(|c| crate::error::read_u16_le(c, 0))
+                    .collect();
+                String::from_utf16_lossy(&u16s)
+            }
+            [b'<', 0x00, ..] => {
+                let u16s: Vec<u16> = bytes
+                    .chunks_exact(2)
+                    .map(|c| crate::error::read_u16_le(c, 0))
+                    .collect();
+                String::from_utf16_lossy(&u16s)
+            }
+            _ => String::from_utf8_lossy(bytes).into_owned(),
         }
     }
 
-    /// Parses an `<IMAGE>` node into a [`WimImage`].
+    /// Parses a single `<IMAGE>` XML element into a [`WimImage`].
     ///
     /// # Arguments
     ///
-    /// * `node` - Parsed XML element node being compiled.
+    /// * `node` - Parsed `<IMAGE>` [`XmlNode`].
     ///
     /// # Returns
     ///
-    /// `Ok(WimImage)` on success, or an error if the operation fails.
+    /// Populated [`WimImage`] descriptor.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MsiError::WimXmlParseError`] if `INDEX` is missing or not a valid `u32`.
     fn parse_image(node: &XmlNode) -> Result<WimImage> {
         let index_str = node
             .attributes
@@ -165,16 +167,16 @@ impl WimManifest {
         })
     }
 
-    /// Retrieves the text content of a named child node, if it exists.
+    /// Returns the text content of the first direct child element matching `name`.
     ///
     /// # Arguments
     ///
-    /// * `node` - Parsed XML element node being compiled.
-    /// * `name` - Identifier or name of the target entity.
+    /// * `node` - Parent [`XmlNode`] whose direct children are searched.
+    /// * `name` - Exact XML tag name to match.
     ///
     /// # Returns
     ///
-    /// `Some(String)` if found, or `None` if absent.
+    /// Inner text of the matching child element, or `None` if not present.
     fn get_child_text(node: &XmlNode, name: &str) -> Option<String> {
         node.children
             .iter()
@@ -182,33 +184,30 @@ impl WimManifest {
             .map(|c| c.text.clone())
     }
 
-    /// Parses a `u64` from a named child node, if it exists and is valid.
+    /// Parses an unsigned 64-bit integer from the text of direct child element `name`.
     ///
     /// # Arguments
     ///
-    /// * `node` - Parsed XML element node being compiled.
-    /// * `name` - Identifier or name of the target entity.
+    /// * `node` - Parent [`XmlNode`] whose direct children are searched.
+    /// * `name` - Exact XML tag name containing a decimal `u64`.
     ///
     /// # Returns
     ///
-    /// `Some(u64)` if found, or `None` if absent.
+    /// Parsed `u64` value, or `None` if the element is missing or non-numeric.
     fn parse_child_u64(node: &XmlNode, name: &str) -> Option<u64> {
         Self::get_child_text(node, name).and_then(|text| text.parse::<u64>().ok())
     }
 }
 
 #[cfg(test)]
-#[allow(clippy::field_reassign_with_default)]
-#[allow(clippy::shadow_unrelated)]
-#[allow(clippy::assert_is_empty)]
 mod tests {
     use super::*;
 
-    /// Tests WIM XML manifest parsing with UTF-16LE BOM encoding.
+    /// Verifies WIM XML manifest parsing with UTF-16LE BOM encoding and `<WINDOWS>` metadata.
     ///
-    /// # Returns
+    /// # Errors
     ///
-    /// `Ok(())` on success, or an [`MsiError`] if the operation fails.
+    /// Returns [`MsiError`] if valid UTF-16LE BOM XML fails to parse.
     #[test]
     fn test_wim_xml_parse_utf16le_bom() -> Result<()> {
         let xml = r#"<WIM><TOTALBYTES>12345</TOTALBYTES><IMAGE INDEX="1"><NAME>Windows 10 Pro</NAME><DESCRIPTION>Description</DESCRIPTION><WINDOWS><ARCH>9</ARCH><EDITION>Professional</EDITION><LANGUAGES><DEFAULT>en-US</DEFAULT></LANGUAGES></WINDOWS></IMAGE></WIM>"#;
@@ -219,134 +218,151 @@ mod tests {
         }
 
         let manifest = WimManifest::parse(&bytes)?;
+        crate::check_eq!(manifest.total_bytes, 12345);
+        crate::check_eq!(manifest.images.len(), 1);
 
-        assert_eq!(manifest.total_bytes, 12345);
-        assert_eq!(manifest.images.len(), 1);
-
-        let img = &manifest.images[0];
-        assert_eq!(img.index, ImageIndex(1));
-        assert_eq!(img.name, "Windows 10 Pro");
-        assert_eq!(img.description, Some("Description".to_string()));
-        assert_eq!(img.architecture, Some(9));
-        assert_eq!(img.display_name, Some("Professional".to_string()));
-        assert_eq!(img.default_language, Some("en-US".to_string()));
+        let img = crate::error::slice_get(&manifest.images, 0)?;
+        crate::check_eq!(img.index, ImageIndex(1));
+        crate::check_eq!(img.name, "Windows 10 Pro");
+        crate::check_eq!(img.description, Some("Description".to_string()));
+        crate::check_eq!(img.architecture, Some(9));
+        crate::check_eq!(img.display_name, Some("Professional".to_string()));
+        crate::check_eq!(img.default_language, Some("en-US".to_string()));
         Ok(())
     }
 
-    /// Tests WIM XML manifest parsing with UTF-8 encoding.
+    /// Verifies WIM XML manifest parsing with UTF-8 encoding.
     ///
-    /// # Returns
+    /// # Errors
     ///
-    /// `Ok(())` on success, or an [`MsiError`] if the operation fails.
+    /// Returns [`MsiError`] if valid UTF-8 XML fails to parse.
     #[test]
     fn test_wim_xml_parse_utf8() -> Result<()> {
         let xml = r#"<WIM><TOTALBYTES>42</TOTALBYTES><IMAGE INDEX="2"><NAME>ReactOS</NAME></IMAGE></WIM>"#;
-        let bytes = xml.as_bytes();
+        let manifest = WimManifest::parse(xml.as_bytes())?;
 
-        let manifest = WimManifest::parse(bytes)?;
+        crate::check_eq!(manifest.total_bytes, 42);
+        crate::check_eq!(manifest.images.len(), 1);
 
-        assert_eq!(manifest.total_bytes, 42);
-        assert_eq!(manifest.images.len(), 1);
-
-        let img = &manifest.images[0];
-        assert_eq!(img.index, ImageIndex(2));
-        assert_eq!(img.name, "ReactOS");
-        assert_eq!(img.architecture, None);
+        let img = crate::error::slice_get(&manifest.images, 0)?;
+        crate::check_eq!(img.index, ImageIndex(2));
+        crate::check_eq!(img.name, "ReactOS");
+        crate::check_eq!(img.architecture, None);
         Ok(())
     }
 
-    /// Tests parsing WIM XML manifest with UTF-16LE without BOM.
+    /// Verifies WIM XML manifest parsing with BOM-less UTF-16LE encoding.
     ///
-    /// # Returns
+    /// # Errors
     ///
-    /// `Ok(())` on success, or an [`MsiError`] if the operation fails.
+    /// Returns [`MsiError`] if valid BOM-less UTF-16LE XML fails to parse.
     #[test]
     fn test_wim_xml_parse_utf16le_no_bom() -> Result<()> {
         let xml = r#"<WIM><IMAGE INDEX="1"><NAME>Test</NAME></IMAGE></WIM>"#;
-
         let mut bytes = vec![];
         for b in xml.encode_utf16() {
             bytes.extend_from_slice(&b.to_le_bytes());
         }
 
         let manifest = WimManifest::parse(&bytes)?;
-        assert_eq!(manifest.images[0].name, "Test");
+        crate::check_eq!(crate::error::slice_get(&manifest.images, 0)?.name, "Test");
         Ok(())
     }
 
-    /// Tests WIM XML parsing errors.
+    /// Verifies `WimManifest::parse` rejects empty, single-byte, partial-BOM, wrong-root, and malformed `<IMAGE>` inputs.
     #[test]
     fn test_wim_xml_parse_errors() {
-        // Empty bytes
-        let err = WimManifest::parse(&[]).err().unwrap_or_default();
-        assert!(matches!(err, MsiError::WimXmlParseError { .. }));
-
-        // Invalid root node
-        let xml_invalid_root = b"<ROOT><IMAGE INDEX=\"1\"></IMAGE></ROOT>";
-        let err = WimManifest::parse(xml_invalid_root)
-            .err()
-            .unwrap_or_default();
-        assert!(matches!(err, MsiError::WimXmlParseError { .. }));
-
-        // Missing IMAGE index
-        let xml_missing_index = b"<WIM><IMAGE><NAME>Test</NAME></IMAGE></WIM>";
-        let err = WimManifest::parse(xml_missing_index)
-            .err()
-            .unwrap_or_default();
-        assert!(matches!(err, MsiError::WimXmlParseError { .. }));
-
-        // Invalid IMAGE index type
-        let xml_bad_index = b"<WIM><IMAGE INDEX=\"ABC\"><NAME>Test</NAME></IMAGE></WIM>";
-        let err = WimManifest::parse(xml_bad_index).err().unwrap_or_default();
-        assert!(matches!(err, MsiError::WimXmlParseError { .. }));
-
-        // Malformed XML structure
-        let xml_malformed = b"<WIM><IMAGE INDEX=\"1\"><NAME>Unclosed</IMAGE></WIM>";
-        let err = WimManifest::parse(xml_malformed).err().unwrap_or_default();
-        assert!(matches!(err, MsiError::WimXmlParseError { .. }));
+        assert!(matches!(
+            WimManifest::parse(&[]),
+            Err(MsiError::WimXmlParseError { .. })
+        ));
+        assert!(matches!(
+            WimManifest::parse(b"<"),
+            Err(MsiError::WimXmlParseError { .. })
+        ));
+        assert!(matches!(
+            WimManifest::parse(&[0xFF, 0x00]),
+            Err(MsiError::WimXmlParseError { .. })
+        ));
+        assert!(matches!(
+            WimManifest::parse(b"<ROOT><IMAGE INDEX=\"1\"></IMAGE></ROOT>"),
+            Err(MsiError::WimXmlParseError { .. })
+        ));
+        assert!(matches!(
+            WimManifest::parse(b"<WIM><IMAGE><NAME>Test</NAME></IMAGE></WIM>"),
+            Err(MsiError::WimXmlParseError { .. })
+        ));
+        assert!(matches!(
+            WimManifest::parse(b"<WIM><IMAGE INDEX=\"ABC\"><NAME>Test</NAME></IMAGE></WIM>"),
+            Err(MsiError::WimXmlParseError { .. })
+        ));
+        assert!(matches!(
+            WimManifest::parse(b"<WIM><IMAGE INDEX=\"1\"><NAME>Unclosed</IMAGE></WIM>"),
+            Err(MsiError::WimXmlParseError { .. })
+        ));
     }
+
+    /// Verifies invalid `<TOTALBYTES>` falls back to `0` without failing image extraction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MsiError`] if valid `<WIM>` container parsing fails.
     #[test]
     fn test_wim_xml_totalbytes_invalid() -> Result<()> {
         let xml = r#"<WIM><TOTALBYTES>INVALID</TOTALBYTES><IMAGE INDEX="1"><NAME>Windows 10 Pro</NAME></IMAGE></WIM>"#;
-        let bytes = xml.as_bytes();
-        let manifest = WimManifest::parse(bytes)?;
-        assert_eq!(manifest.total_bytes, 0); // unwrap_or(0) logic fallback
+        let manifest = WimManifest::parse(xml.as_bytes())?;
+        crate::check_eq!(manifest.total_bytes, 0);
         Ok(())
     }
 
-    /// Tests trait implementations (`Debug`, `Clone`, `PartialEq`, `Default`).
+    /// Verifies `Default`, `Clone`, `PartialEq`, and `Debug` traits on `WimManifest` and `WimImage`.
     #[test]
     fn test_xml_traits() {
-        let mut m1 = WimManifest::default();
-        m1.total_bytes = 100;
-        #[allow(clippy::redundant_clone)]
+        let m1 = WimManifest {
+            total_bytes: 100,
+            ..WimManifest::default()
+        };
         let m2 = m1.clone();
         assert_eq!(m1, m2);
         assert_eq!(format!("{m1:?}"), format!("{m2:?}"));
 
-        let mut i1 = WimImage::default();
-        i1.name = "Test".to_string();
-        #[allow(clippy::redundant_clone)]
+        let i1 = WimImage {
+            name: "Test".to_string(),
+            ..WimImage::default()
+        };
         let i2 = i1.clone();
         assert_eq!(i1, i2);
         assert_eq!(format!("{i1:?}"), format!("{i2:?}"));
     }
-}
-#[cfg(test)]
-mod additional_xml_tests {
-    use super::*;
 
+    /// Verifies `<WINDOWS>` child parsing when optional sub-elements are missing or non-numeric.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MsiError`] if valid `<WIM>` XML fails to parse.
     #[test]
     fn test_wim_xml_windows_edge_cases() -> Result<()> {
         let xml1 = r#"<WIM><IMAGE INDEX="1"><WINDOWS></WINDOWS></IMAGE></WIM>"#;
         let manifest1 = WimManifest::parse(xml1.as_bytes())?;
-        assert_eq!(manifest1.images[0].architecture, None);
-        assert_eq!(manifest1.images[0].display_name, None);
-        assert_eq!(manifest1.images[0].default_language, None);
+        crate::check_eq!(
+            crate::error::slice_get(&manifest1.images, 0)?.architecture,
+            None
+        );
+        crate::check_eq!(
+            crate::error::slice_get(&manifest1.images, 0)?.display_name,
+            None
+        );
+        crate::check_eq!(
+            crate::error::slice_get(&manifest1.images, 0)?.default_language,
+            None
+        );
 
         let xml2 = r#"<WIM><IMAGE INDEX="1"><WINDOWS><ARCH>INVALID</ARCH></WINDOWS></IMAGE></WIM>"#;
         let manifest2 = WimManifest::parse(xml2.as_bytes())?;
-        assert_eq!(manifest2.images[0].architecture, None);
+        crate::check_eq!(
+            crate::error::slice_get(&manifest2.images, 0)?.architecture,
+            None
+        );
         Ok(())
     }
 }

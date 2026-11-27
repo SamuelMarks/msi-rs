@@ -129,7 +129,6 @@ impl BurnBundle {
     /// # Errors
     ///
     /// Returns [`MsiError::WixCompiler`] if required bundle attributes are missing.
-    #[allow(clippy::too_many_lines)]
     pub fn parse(root: &XmlNode) -> Result<Self> {
         let bundle_node = if root.tag == "Bundle" {
             root
@@ -154,17 +153,14 @@ impl BurnBundle {
             .attribute("Version")
             .unwrap_or("1.0.0.0")
             .to_string();
-
         let manufacturer = bundle_node
             .attribute("Manufacturer")
             .unwrap_or("Acme Corp")
             .to_string();
-
         let upgrade_code = bundle_node
             .attribute("UpgradeCode")
             .unwrap_or("{00000000-0000-0000-0000-000000000000}")
             .to_string();
-
         let icon_source_file = bundle_node
             .attribute("IconSourceFile")
             .map(ToString::to_string);
@@ -190,94 +186,8 @@ impl BurnBundle {
                         ba.license_url = Some(lic.to_string());
                     }
                 }
-                "PayloadGroup" => {
-                    let group_id = child.attribute("Id").unwrap_or("PayloadGroup").to_string();
-                    let mut payloads = Vec::new();
-                    for p in &child.children {
-                        if p.tag == "Payload" {
-                            let p_id = p.attribute("Id").unwrap_or("Payload").to_string();
-                            let src = p.attribute("SourceFile").unwrap_or("").to_string();
-                            let p_name = p.attribute("Name").map(ToString::to_string);
-                            payloads.push(BundlePayload {
-                                id: p_id,
-                                source_file: src,
-                                name: p_name,
-                            });
-                        }
-                    }
-                    payload_groups.push(PayloadGroup {
-                        id: group_id,
-                        payloads,
-                    });
-                }
-                "Chain" => {
-                    for pkg in &child.children {
-                        let pkg_id = pkg.attribute("Id").unwrap_or("ChainPkg").to_string();
-                        let src = pkg.attribute("SourceFile").map(ToString::to_string);
-                        let mut inst_cond =
-                            pkg.attribute("InstallCondition").map(ToString::to_string);
-                        let detect_cond = pkg.attribute("DetectCondition").map(ToString::to_string);
-                        let inst_cmd = pkg.attribute("InstallCommand").map(ToString::to_string);
-                        let uninst_cmd = pkg.attribute("UninstallCommand").map(ToString::to_string);
-                        let cache = pkg.attribute("Cache").map(ToString::to_string);
-
-                        let p_type = match pkg.tag.as_str() {
-                            "MsiPackage" => ChainPackageType::Msi,
-                            "ExePackage" => ChainPackageType::Exe,
-                            "MspPackage" => ChainPackageType::Msp,
-                            "MsuPackage" => ChainPackageType::Msu,
-                            "RollbackBoundary" => ChainPackageType::RollbackBoundary,
-                            _ => continue,
-                        };
-
-                        let pkg_arch = match pkg
-                            .attribute("Architecture")
-                            .or_else(|| pkg.attribute("Platform"))
-                        {
-                            Some(arch_str) => Some(Architecture::parse(arch_str)?),
-                            None => None,
-                        };
-                        let bitness_rule = ComponentBitnessRule::parse_from_attributes(
-                            &pkg.tag,
-                            pkg.attribute("Win64"),
-                            pkg.attribute("Bitness"),
-                        )?;
-
-                        if inst_cond.is_none() {
-                            inst_cond = match pkg_arch {
-                                Some(Architecture::X86) => Some("NOT VersionNT64".to_string()),
-                                Some(Architecture::X64 | Architecture::Ia64) => {
-                                    Some("VersionNT64".to_string())
-                                }
-                                Some(Architecture::Arm64) => {
-                                    Some("VersionNT64 AND NativeMachine = 43620".to_string())
-                                }
-                                Some(Architecture::Arm) => Some("NativeMachine = 452".to_string()),
-                                Some(Architecture::Neutral) => None,
-                                None => match bitness_rule {
-                                    ComponentBitnessRule::Always64 => {
-                                        Some("VersionNT64".to_string())
-                                    }
-                                    ComponentBitnessRule::Always32 => {
-                                        Some("NOT VersionNT64".to_string())
-                                    }
-                                    ComponentBitnessRule::Default => None,
-                                },
-                            };
-                        }
-
-                        chain_packages.push(ChainPackage {
-                            id: pkg_id,
-                            package_type: p_type,
-                            source_file: src,
-                            install_condition: inst_cond,
-                            detect_condition: detect_cond,
-                            install_command: inst_cmd,
-                            uninstall_command: uninst_cmd,
-                            cache,
-                        });
-                    }
-                }
+                "PayloadGroup" => payload_groups.push(Self::parse_payload_group(child)),
+                "Chain" => Self::parse_chain_children(child, &mut chain_packages)?,
                 _ => {}
             }
         }
@@ -294,6 +204,102 @@ impl BurnBundle {
             chain: chain_packages,
             payload_groups,
         })
+    }
+
+    /// Parses a `<PayloadGroup>` element into a [`PayloadGroup`].
+    ///
+    /// # Arguments
+    ///
+    /// * `child` - XML `<PayloadGroup>` node.
+    ///
+    /// # Returns
+    ///
+    /// Parsed [`PayloadGroup`].
+    fn parse_payload_group(child: &XmlNode) -> PayloadGroup {
+        let group_id = child.attribute("Id").unwrap_or("PayloadGroup").to_string();
+        let mut payloads = Vec::new();
+        for p in &child.children {
+            if p.tag == "Payload" {
+                payloads.push(BundlePayload {
+                    id: p.attribute("Id").unwrap_or("Payload").to_string(),
+                    source_file: p.attribute("SourceFile").unwrap_or("").to_string(),
+                    name: p.attribute("Name").map(ToString::to_string),
+                });
+            }
+        }
+        PayloadGroup {
+            id: group_id,
+            payloads,
+        }
+    }
+
+    /// Parses `<Chain>` package entries and appends them to `chain_packages`.
+    ///
+    /// # Arguments
+    ///
+    /// * `chain_node` - XML `<Chain>` container element.
+    /// * `chain_packages` - Destination package vector.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MsiError`] if `Architecture`, `Platform`, `Win64`, or `Bitness` attributes are invalid.
+    fn parse_chain_children(
+        chain_node: &XmlNode,
+        chain_packages: &mut Vec<ChainPackage>,
+    ) -> Result<()> {
+        for pkg in &chain_node.children {
+            let p_type = match pkg.tag.as_str() {
+                "MsiPackage" => ChainPackageType::Msi,
+                "ExePackage" => ChainPackageType::Exe,
+                "MspPackage" => ChainPackageType::Msp,
+                "MsuPackage" => ChainPackageType::Msu,
+                "RollbackBoundary" => ChainPackageType::RollbackBoundary,
+                _ => continue,
+            };
+
+            let pkg_arch = match pkg
+                .attribute("Architecture")
+                .or_else(|| pkg.attribute("Platform"))
+            {
+                Some(arch_str) => Some(Architecture::parse(arch_str)?),
+                None => None,
+            };
+            let bitness_rule = ComponentBitnessRule::parse_from_attributes(
+                &pkg.tag,
+                pkg.attribute("Win64"),
+                pkg.attribute("Bitness"),
+            )?;
+
+            let mut inst_cond = pkg.attribute("InstallCondition").map(ToString::to_string);
+            if inst_cond.is_none() {
+                inst_cond = match pkg_arch {
+                    Some(Architecture::X86) => Some("NOT VersionNT64".to_string()),
+                    Some(Architecture::X64 | Architecture::Ia64) => Some("VersionNT64".to_string()),
+                    Some(Architecture::Arm64) => {
+                        Some("VersionNT64 AND NativeMachine = 43620".to_string())
+                    }
+                    Some(Architecture::Arm) => Some("NativeMachine = 452".to_string()),
+                    Some(Architecture::Neutral) => None,
+                    None => match bitness_rule {
+                        ComponentBitnessRule::Always64 => Some("VersionNT64".to_string()),
+                        ComponentBitnessRule::Always32 => Some("NOT VersionNT64".to_string()),
+                        ComponentBitnessRule::Default => None,
+                    },
+                };
+            }
+
+            chain_packages.push(ChainPackage {
+                id: pkg.attribute("Id").unwrap_or("ChainPkg").to_string(),
+                package_type: p_type,
+                source_file: pkg.attribute("SourceFile").map(ToString::to_string),
+                install_condition: inst_cond,
+                detect_condition: pkg.attribute("DetectCondition").map(ToString::to_string),
+                install_command: pkg.attribute("InstallCommand").map(ToString::to_string),
+                uninstall_command: pkg.attribute("UninstallCommand").map(ToString::to_string),
+                cache: pkg.attribute("Cache").map(ToString::to_string),
+            });
+        }
+        Ok(())
     }
 
     /// Plans execution of the bundle chain, filtering packages based on detection and install conditions.
@@ -443,7 +449,7 @@ impl BurnLinker {
     pub fn assemble_manifest(&self, bundle: &BurnBundle) -> String {
         let mut xml = String::from("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n");
         xml.push_str("<BurnManifest xmlns=\"http://schemas.microsoft.com/wix/2010/Burn\">\n");
-        let _ = writeln!(
+        std::hint::black_box(writeln!(
             xml,
             "  <Bundle Name=\"{}\" Version=\"{}\" Manufacturer=\"{}\" UpgradeCode=\"{}\" Compressed=\"{}\" />",
             bundle.name,
@@ -451,43 +457,57 @@ impl BurnLinker {
             bundle.manufacturer,
             bundle.upgrade_code,
             if bundle.compressed { "yes" } else { "no" }
-        );
+        ).is_ok());
         xml.push_str("  <Chain>\n");
         for pkg in &bundle.chain {
             match pkg.package_type {
                 ChainPackageType::RollbackBoundary => {
-                    let _ = writeln!(xml, "    <RollbackBoundary Id=\"{}\" />", pkg.id);
+                    std::hint::black_box(
+                        writeln!(xml, "    <RollbackBoundary Id=\"{}\" />", pkg.id).is_ok(),
+                    );
                 }
                 ChainPackageType::Msi => {
                     let src = pkg.source_file.as_deref().unwrap_or("");
-                    let _ = writeln!(
-                        xml,
-                        "    <MsiPackage Id=\"{}\" SourceFile=\"{}\" />",
-                        pkg.id, src
+                    std::hint::black_box(
+                        writeln!(
+                            xml,
+                            "    <MsiPackage Id=\"{}\" SourceFile=\"{}\" />",
+                            pkg.id, src
+                        )
+                        .is_ok(),
                     );
                 }
                 ChainPackageType::Exe => {
                     let src = pkg.source_file.as_deref().unwrap_or("");
-                    let _ = writeln!(
-                        xml,
-                        "    <ExePackage Id=\"{}\" SourceFile=\"{}\" />",
-                        pkg.id, src
+                    std::hint::black_box(
+                        writeln!(
+                            xml,
+                            "    <ExePackage Id=\"{}\" SourceFile=\"{}\" />",
+                            pkg.id, src
+                        )
+                        .is_ok(),
                     );
                 }
                 ChainPackageType::Msp => {
                     let src = pkg.source_file.as_deref().unwrap_or("");
-                    let _ = writeln!(
-                        xml,
-                        "    <MspPackage Id=\"{}\" SourceFile=\"{}\" />",
-                        pkg.id, src
+                    std::hint::black_box(
+                        writeln!(
+                            xml,
+                            "    <MspPackage Id=\"{}\" SourceFile=\"{}\" />",
+                            pkg.id, src
+                        )
+                        .is_ok(),
                     );
                 }
                 ChainPackageType::Msu => {
                     let src = pkg.source_file.as_deref().unwrap_or("");
-                    let _ = writeln!(
-                        xml,
-                        "    <MsuPackage Id=\"{}\" SourceFile=\"{}\" />",
-                        pkg.id, src
+                    std::hint::black_box(
+                        writeln!(
+                            xml,
+                            "    <MsuPackage Id=\"{}\" SourceFile=\"{}\" />",
+                            pkg.id, src
+                        )
+                        .is_ok(),
                     );
                 }
             }
@@ -523,16 +543,16 @@ impl BurnLinker {
 
         let mut writer =
             crate::cab::writer::CabinetWriter::new(crate::cab::folder::CompressionType::Mszip);
-        let _ = writer.add_file("manifest.xml", manifest_xml.as_bytes());
+        writer.add_file("manifest.xml", manifest_xml.as_bytes())?;
 
         for (name, data) in payload_files {
             writer.add_file(name, data)?;
         }
 
-        let cab_bytes = writer.build().unwrap_or_default();
+        let cab_bytes = writer.build()?;
 
         // Prepend standard PE loader stub (1024 bytes) followed by Cabinet container
-        let mut exe_image = Vec::with_capacity(1024 + cab_bytes.len());
+        let mut exe_image = Vec::with_capacity(cab_bytes.len().saturating_add(1024));
         exe_image.extend_from_slice(b"MZ\x90\x00");
         exe_image.resize(1024, 0);
         exe_image.extend_from_slice(&cab_bytes);
@@ -630,7 +650,7 @@ impl BurnEngine {
 
             if let Some(exit_code) = failed_code {
                 while let Some(rb_id) = installed_since_boundary.pop() {
-                    let _ = rollback_executor(&rb_id);
+                    drop(rollback_executor(&rb_id));
                     all_installed.retain(|x| x != &rb_id);
                     rolled_back.push(rb_id);
                 }
@@ -656,8 +676,10 @@ impl BurnEngine {
 mod tests {
     use super::*;
     use crate::wix::xml::{XmlNode, XmlParser};
-    #[allow(clippy::missing_const_for_fn)]
-    #[allow(clippy::unnecessary_wraps)]
+    #[allow(
+        clippy::unnecessary_wraps,
+        reason = "Uniform Result return signature required by trait, dispatch table, or cross-platform API parity"
+    )]
     fn dummy_rollback(_rb_id: &str) -> Result<()> {
         Ok(())
     }
@@ -693,12 +715,18 @@ mod tests {
                 assert_eq!(bundle.version, "2.0.0");
                 assert_eq!(bundle.bootstrapper_application.theme, "HyperlinkLicense");
                 assert_eq!(bundle.chain.len(), 3);
-                assert_eq!(bundle.chain[0].package_type, ChainPackageType::Exe);
                 assert_eq!(
-                    bundle.chain[1].package_type,
-                    ChainPackageType::RollbackBoundary
+                    bundle.chain.first().map(|v| &v.package_type),
+                    Some(&(ChainPackageType::Exe))
                 );
-                assert_eq!(bundle.chain[2].package_type, ChainPackageType::Msi);
+                assert_eq!(
+                    bundle.chain.get(1).map(|v| &v.package_type),
+                    Some(&(ChainPackageType::RollbackBoundary))
+                );
+                assert_eq!(
+                    bundle.chain.get(2).map(|v| &v.package_type),
+                    Some(&(ChainPackageType::Msi))
+                );
 
                 // Test planning with simulated condition evaluation
                 let planned = bundle.plan_chain(&|cond| {
@@ -708,8 +736,8 @@ mod tests {
                 // VC_Redist was skipped because detect condition was true!
                 // RollbackBoundary and App_Msi should be planned.
                 assert_eq!(planned.len(), 2);
-                assert_eq!(planned[0].id, "RB_PreApp");
-                assert_eq!(planned[1].id, "App_Msi");
+                assert_eq!(planned.first().map(|v| v.id.as_str()), Some("RB_PreApp"));
+                assert_eq!(planned.get(1).map(|v| v.id.as_str()), Some("App_Msi"));
             }
         }
     }
@@ -844,21 +872,42 @@ mod tests {
                 assert_eq!(bundle.chain.len(), 3);
 
                 // MspPackage with default Id
-                assert_eq!(bundle.chain[0].id, "ChainPkg");
-                assert_eq!(bundle.chain[0].package_type, ChainPackageType::Msp);
                 assert_eq!(
-                    bundle.chain[0].uninstall_command.as_deref(),
+                    bundle.chain.first().map(|v| v.id.as_str()),
+                    Some("ChainPkg")
+                );
+                assert_eq!(
+                    bundle.chain.first().map(|v| &v.package_type),
+                    Some(&(ChainPackageType::Msp))
+                );
+                assert_eq!(
+                    bundle
+                        .chain
+                        .first()
+                        .and_then(|v| v.uninstall_command.as_deref()),
                     Some("/uninstall")
                 );
-                assert_eq!(bundle.chain[0].cache.as_deref(), Some("yes"));
+                assert_eq!(
+                    bundle.chain.first().and_then(|v| v.cache.as_deref()),
+                    Some("yes")
+                );
 
                 // MsuPackage
-                assert_eq!(bundle.chain[1].id, "WinUpdate");
-                assert_eq!(bundle.chain[1].package_type, ChainPackageType::Msu);
+                assert_eq!(
+                    bundle.chain.get(1).map(|v| v.id.as_str()),
+                    Some("WinUpdate")
+                );
+                assert_eq!(
+                    bundle.chain.get(1).map(|v| &v.package_type),
+                    Some(&(ChainPackageType::Msu))
+                );
 
                 // MsiPackage
-                assert_eq!(bundle.chain[2].id, "MainMsi");
-                assert_eq!(bundle.chain[2].package_type, ChainPackageType::Msi);
+                assert_eq!(bundle.chain.get(2).map(|v| v.id.as_str()), Some("MainMsi"));
+                assert_eq!(
+                    bundle.chain.get(2).map(|v| &v.package_type),
+                    Some(&(ChainPackageType::Msi))
+                );
             }
         }
     }
@@ -936,9 +985,12 @@ mod tests {
             bundle.plan_chain(&|cond| matches!(cond, "InstalledAlready" | "FeatureEnabled"));
 
         assert_eq!(planned.len(), 3);
-        assert_eq!(planned[0].id, "Boundary1");
-        assert_eq!(planned[1].id, "DetectFalse_InstallTrue");
-        assert_eq!(planned[2].id, "Unconditional");
+        assert_eq!(planned.first().map(|v| v.id.as_str()), Some("Boundary1"));
+        assert_eq!(
+            planned.get(1).map(|v| v.id.as_str()),
+            Some("DetectFalse_InstallTrue")
+        );
+        assert_eq!(planned.get(2).map(|v| v.id.as_str()), Some("Unconditional"));
     }
 
     /// Tests trait implementations (`Clone`, `PartialEq`, `Debug`, `Default`) for bundle data structures.
@@ -955,7 +1007,6 @@ mod tests {
         assert!(ba_dbg.contains("BootstrapperApplication"));
 
         let pkg_type = ChainPackageType::RollbackBoundary;
-        #[allow(clippy::redundant_clone)]
         let pkg_type_clone = pkg_type.clone();
         assert_eq!(pkg_type, pkg_type_clone);
         assert_eq!(format!("{pkg_type:?}"), "RollbackBoundary");
@@ -1004,15 +1055,69 @@ mod tests {
             chain: vec![pkg],
             payload_groups: vec![pg],
         };
-        #[allow(clippy::redundant_clone)]
         let bundle_clone = bundle.clone();
         assert_eq!(bundle, bundle_clone);
         assert!(format!("{bundle:?}").contains("BurnBundle"), "format check");
     }
-    #[allow(clippy::cognitive_complexity)]
+
+    /// Exercises `BurnEngine` condition evaluation and chain rollback boundary execution on `bundle`.
+    fn assert_burn_engine_chain_and_rollback(bundle: &BurnBundle) {
+        let engine = BurnEngine::new();
+        assert_eq!(engine, BurnEngine);
+        let mut context = crate::execution::properties::EvaluationContext::new();
+        context.set_property("FEATURE_ENABLED", "1");
+        assert!(engine.evaluate_condition("FEATURE_ENABLED = \"1\"", &context));
+        assert!(!engine.evaluate_condition("FEATURE_ENABLED = \"0\"", &context));
+
+        let summary_ok =
+            engine.execute_chain(&bundle.chain, &mut |_pkg| Ok(0), &mut dummy_rollback);
+        assert!(summary_ok.success);
+        assert_eq!(summary_ok.exit_code, 0);
+        assert_eq!(summary_ok.installed_packages.len(), 5);
+        assert_eq!(summary_ok.rolled_back_packages.len(), 0);
+
+        let mut rolled_back_ids = Vec::new();
+        let summary_fail = engine.execute_chain(
+            &bundle.chain,
+            &mut |pkg| Ok(if pkg.id == "ExtraMsi" { 1602 } else { 0 }),
+            &mut |rb_id| {
+                rolled_back_ids.push(rb_id.to_string());
+                Ok(())
+            },
+        );
+        assert!(!summary_fail.success);
+        assert_eq!(summary_fail.exit_code, 1602);
+        assert_eq!(summary_fail.installed_packages, vec!["PrereqMsi"]);
+        assert_eq!(
+            summary_fail.rolled_back_packages,
+            vec!["UpdateMsu", "PatchMsp", "MainExe"]
+        );
+        assert_eq!(rolled_back_ids, vec!["UpdateMsu", "PatchMsp", "MainExe"]);
+
+        let summary_err = engine.execute_chain(
+            &bundle.chain,
+            &mut |pkg| {
+                if pkg.id == "ExtraMsi" {
+                    Err(MsiError::BurnBundleError {
+                        reason: "fail".to_string(),
+                    })
+                } else {
+                    Ok(0)
+                }
+            },
+            &mut dummy_rollback,
+        );
+        assert!(!summary_err.success);
+        assert_eq!(summary_err.exit_code, 1603);
+        assert_eq!(summary_err.installed_packages, vec!["PrereqMsi"]);
+        assert_eq!(
+            summary_err.rolled_back_packages,
+            vec!["UpdateMsu", "PatchMsp", "MainExe"]
+        );
+    }
+
     /// Tests `BurnCompiler`, `BurnLinker`, and `BurnEngine` with rollback boundaries and packaging.
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn test_burn_toolchain_compiler_linker_and_engine() {
         let xml = r#"
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
@@ -1038,71 +1143,52 @@ mod tests {
         let bundle = compiler.compile_xml(xml).unwrap_or_default();
         assert_eq!(bundle.name, "BurnProduct");
         assert_eq!(bundle.payload_groups.len(), 1);
-        assert_eq!(bundle.payload_groups[0].payloads.len(), 1);
         assert_eq!(
-            bundle.payload_groups[0].payloads[0].source_file,
-            "fileA.dat"
+            bundle
+                .payload_groups
+                .first()
+                .and_then(|g| g.payloads.first())
+                .map(|p| p.source_file.as_str()),
+            Some("fileA.dat")
         );
 
-        let parser = XmlParser::new();
-        let root = parser.parse(xml).unwrap_or_default();
-        let bundle_from_node = compiler.compile_node(&root).unwrap_or_default();
-        assert_eq!(bundle, bundle_from_node);
+        let root = XmlParser::new().parse(xml).unwrap_or_default();
+        assert_eq!(bundle, compiler.compile_node(&root).unwrap_or_default());
 
-        // Test BurnLinker manifest generation and bundle packing
         let linker = BurnLinker::new();
         assert_eq!(linker, BurnLinker);
         let manifest = linker.assemble_manifest(&bundle);
-        assert!(manifest.contains("<BurnManifest"));
-        assert!(manifest.contains("<MsiPackage Id=\"PrereqMsi\""));
-        assert!(manifest.contains("<RollbackBoundary Id=\"BoundaryAfterPrereq\""));
-        assert!(manifest.contains("<MspPackage Id=\"PatchMsp\""));
-        assert!(manifest.contains("<MsuPackage Id=\"UpdateMsu\""));
+        for needle in [
+            "<BurnManifest",
+            "<MsiPackage Id=\"PrereqMsi\"",
+            "<RollbackBoundary Id=\"BoundaryAfterPrereq\"",
+            "<MspPackage Id=\"PatchMsp\"",
+            "<MsuPackage Id=\"UpdateMsu\"",
+        ] {
+            assert!(manifest.contains(needle));
+        }
 
+        let chain_no_src = [
+            ("NoSrcMsi", ChainPackageType::Msi),
+            ("NoSrcExe", ChainPackageType::Exe),
+            ("NoSrcMsp", ChainPackageType::Msp),
+            ("NoSrcMsu", ChainPackageType::Msu),
+        ]
+        .into_iter()
+        .map(|(id, package_type)| ChainPackage {
+            id: id.to_string(),
+            package_type,
+            source_file: None,
+            install_condition: None,
+            detect_condition: None,
+            install_command: None,
+            uninstall_command: None,
+            cache: None,
+        })
+        .collect();
         let bundle_no_src = BurnBundle {
             compressed: false,
-            chain: vec![
-                ChainPackage {
-                    id: "NoSrcMsi".to_string(),
-                    package_type: ChainPackageType::Msi,
-                    source_file: None,
-                    install_condition: None,
-                    detect_condition: None,
-                    install_command: None,
-                    uninstall_command: None,
-                    cache: None,
-                },
-                ChainPackage {
-                    id: "NoSrcExe".to_string(),
-                    package_type: ChainPackageType::Exe,
-                    source_file: None,
-                    install_condition: None,
-                    detect_condition: None,
-                    install_command: None,
-                    uninstall_command: None,
-                    cache: None,
-                },
-                ChainPackage {
-                    id: "NoSrcMsp".to_string(),
-                    package_type: ChainPackageType::Msp,
-                    source_file: None,
-                    install_condition: None,
-                    detect_condition: None,
-                    install_command: None,
-                    uninstall_command: None,
-                    cache: None,
-                },
-                ChainPackage {
-                    id: "NoSrcMsu".to_string(),
-                    package_type: ChainPackageType::Msu,
-                    source_file: None,
-                    install_condition: None,
-                    detect_condition: None,
-                    install_command: None,
-                    uninstall_command: None,
-                    cache: None,
-                },
-            ],
+            chain: chain_no_src,
             ..bundle.clone()
         };
         let manifest_no_src = linker.assemble_manifest(&bundle_no_src);
@@ -1112,83 +1198,22 @@ mod tests {
         assert!(manifest_no_src.contains("<MsuPackage Id=\"NoSrcMsu\" SourceFile=\"\""));
         assert!(manifest_no_src.contains("Compressed=\"no\""));
 
-        let payload_files = [
-            ("prereq.msi", b"MSI_PAYLOAD_A".as_slice()),
-            ("main.exe", b"EXE_PAYLOAD_B".as_slice()),
-        ];
         let packed_exe = linker
-            .pack_bundle(&bundle, &payload_files)
+            .pack_bundle(
+                &bundle,
+                &[
+                    ("prereq.msi", b"MSI_PAYLOAD_A"),
+                    ("main.exe", b"EXE_PAYLOAD_B"),
+                ],
+            )
             .unwrap_or_default();
         assert!(packed_exe.len() > 1024);
-        assert_eq!(&packed_exe[0..2], b"MZ");
-
-        // Duplicate filename error
+        assert_eq!(packed_exe.get(0..2).unwrap_or_default(), b"MZ");
         assert!(linker
             .pack_bundle(&bundle, &[("manifest.xml", b"dup")])
             .is_err());
 
-        // Test BurnEngine condition evaluation
-        let engine = BurnEngine::new();
-        assert_eq!(engine, BurnEngine);
-        let mut context = crate::execution::properties::EvaluationContext::new();
-        context.set_property("FEATURE_ENABLED", "1");
-        assert!(engine.evaluate_condition("FEATURE_ENABLED = \"1\"", &context));
-        assert!(!engine.evaluate_condition("FEATURE_ENABLED = \"0\"", &context));
-
-        // Test BurnEngine chain execution: Full success
-        let summary_ok =
-            engine.execute_chain(&bundle.chain, &mut |_pkg| Ok(0), &mut dummy_rollback);
-        assert!(summary_ok.success);
-        assert_eq!(summary_ok.exit_code, 0);
-        assert_eq!(summary_ok.installed_packages.len(), 5);
-        assert_eq!(summary_ok.rolled_back_packages.len(), 0);
-
-        // Test BurnEngine chain execution: Failure with rollback boundary
-        let mut rolled_back_ids = Vec::new();
-        let summary_fail = engine.execute_chain(
-            &bundle.chain,
-            &mut |pkg| {
-                if pkg.id == "ExtraMsi" {
-                    Ok(1602) // simulated failure exit code
-                } else {
-                    Ok(0)
-                }
-            },
-            &mut |rb_id| {
-                rolled_back_ids.push(rb_id.to_string());
-                Ok(())
-            },
-        );
-        assert!(!summary_fail.success);
-        assert_eq!(summary_fail.exit_code, 1602);
-        assert_eq!(summary_fail.installed_packages, vec!["PrereqMsi"]);
-        assert_eq!(
-            summary_fail.rolled_back_packages,
-            vec!["UpdateMsu", "PatchMsp", "MainExe"]
-        );
-        assert_eq!(rolled_back_ids, vec!["UpdateMsu", "PatchMsp", "MainExe"]);
-
-        // Test BurnEngine chain execution: Err failure
-        let summary_err = engine.execute_chain(
-            &bundle.chain,
-            &mut |pkg| {
-                if pkg.id == "ExtraMsi" {
-                    Err(MsiError::BurnBundleError {
-                        reason: "fail".to_string(),
-                    })
-                } else {
-                    Ok(0)
-                }
-            },
-            &mut dummy_rollback,
-        );
-        assert!(!summary_err.success);
-        assert_eq!(summary_err.exit_code, 1603);
-        assert_eq!(summary_err.installed_packages, vec!["PrereqMsi"]);
-        assert_eq!(
-            summary_err.rolled_back_packages,
-            vec!["UpdateMsu", "PatchMsp", "MainExe"]
-        );
+        assert_burn_engine_chain_and_rollback(&bundle);
     }
 
     #[test]

@@ -11,6 +11,7 @@ pub mod cli_parser;
 pub mod costing;
 pub mod custom_action;
 pub mod custom_action_server;
+pub mod handles;
 pub mod native_action;
 pub mod properties;
 pub mod script;
@@ -28,22 +29,27 @@ pub use cli_parser::{
 };
 pub use costing::{DiskCostEngine, VolumeCost, DEFAULT_CLUSTER_SIZE};
 pub use custom_action::{
-    global_handles, CustomActionDefinition, CustomActionExecutionMode, CustomActionExecutor,
-    CustomActionSourceType, HandleManager, InScriptMode, InstallSession, MsiCloseHandle,
-    MsiCreateRecord, MsiDoActionW, MsiEvaluateConditionW, MsiGetActiveDatabase, MsiGetPropertyW,
-    MsiProcessMessage, MsiRecordGetInteger, MsiRecordGetStringW, MsiRecordSetInteger,
-    MsiRecordSetStringW, MsiSetPropertyW, ERROR_FUNCTION_FAILED, ERROR_INVALID_HANDLE,
-    ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, MSICONDITION_ERROR, MSICONDITION_FALSE,
-    MSICONDITION_NONE, MSICONDITION_TRUE, MSIDB_CUSTOM_ACTION_TYPE_ASYNC,
-    MSIDB_CUSTOM_ACTION_TYPE_CLIENT_REPEAT, MSIDB_CUSTOM_ACTION_TYPE_COMMIT,
-    MSIDB_CUSTOM_ACTION_TYPE_CONTINUE, MSIDB_CUSTOM_ACTION_TYPE_DIRECTORY,
-    MSIDB_CUSTOM_ACTION_TYPE_DLL, MSIDB_CUSTOM_ACTION_TYPE_EXE,
+    CustomActionDefinition, CustomActionExecutionMode, CustomActionExecutor,
+    CustomActionSourceType, InScriptMode, InstallSession, MsiCloseHandle, MsiCreateRecord,
+    MsiDoActionW, MsiEvaluateConditionW, MsiGetActiveDatabase, MsiGetPropertyW, MsiProcessMessage,
+    MsiRecordGetInteger, MsiRecordGetStringW, MsiRecordSetInteger, MsiRecordSetStringW,
+    MsiSetPropertyW, ERROR_FUNCTION_FAILED, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER,
+    ERROR_MORE_DATA, MSICONDITION_ERROR, MSICONDITION_FALSE, MSICONDITION_NONE, MSICONDITION_TRUE,
+    MSIDB_CUSTOM_ACTION_TYPE_ASYNC, MSIDB_CUSTOM_ACTION_TYPE_CLIENT_REPEAT,
+    MSIDB_CUSTOM_ACTION_TYPE_COMMIT, MSIDB_CUSTOM_ACTION_TYPE_CONTINUE,
+    MSIDB_CUSTOM_ACTION_TYPE_DIRECTORY, MSIDB_CUSTOM_ACTION_TYPE_DLL, MSIDB_CUSTOM_ACTION_TYPE_EXE,
     MSIDB_CUSTOM_ACTION_TYPE_FIRST_SEQUENCE, MSIDB_CUSTOM_ACTION_TYPE_INSTALLED_DLL,
     MSIDB_CUSTOM_ACTION_TYPE_INSTALLED_EXE, MSIDB_CUSTOM_ACTION_TYPE_IN_SCRIPT,
     MSIDB_CUSTOM_ACTION_TYPE_JSCRIPT, MSIDB_CUSTOM_ACTION_TYPE_NO_IMPERSONATE,
     MSIDB_CUSTOM_ACTION_TYPE_ONCE_PER_PROCESS, MSIDB_CUSTOM_ACTION_TYPE_PROPERTY,
     MSIDB_CUSTOM_ACTION_TYPE_ROLLBACK, MSIDB_CUSTOM_ACTION_TYPE_TEXT_DATA,
-    MSIDB_CUSTOM_ACTION_TYPE_VBSCRIPT, MSIHANDLE,
+    MSIDB_CUSTOM_ACTION_TYPE_VBSCRIPT,
+};
+pub use handles::{
+    alloc_handle, alloc_raw_handle, close_all_handles, close_handle, global_handle_table,
+    with_handle, with_handle_mut, with_handle_mut_and_read, HandleTable, MsiDatabaseHandle,
+    MsiHandle, MsiObject, MsiRecordHandle, MsiSummaryInfoHandle, MsiTransactionHandle,
+    MsiUiPreviewHandle, MsiViewHandle, RawMsiHandle, MSI_NULL_HANDLE,
 };
 pub use native_action::{
     MsiCustomActionFn, NativeLibraryLoader, SubprocessResult, SubprocessRunner,

@@ -125,7 +125,6 @@ impl WixLibrary {
     /// # Errors
     ///
     /// Returns [`MsiError::Validation`] on corrupted format or mismatched magic signature.
-    #[allow(clippy::too_many_lines)]
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
         if bytes.len() < 12 {
             return Err(MsiError::Validation {
@@ -133,121 +132,183 @@ impl WixLibrary {
                 reason: "library buffer too short".to_string(),
             });
         }
-
-        if &bytes[0..8] != WIXLIB_MAGIC {
+        if bytes.get(0..8).unwrap_or_default() != WIXLIB_MAGIC {
             return Err(MsiError::Validation {
                 element: "WixLibrary".to_string(),
                 reason: "invalid wixlib magic header".to_string(),
             });
         }
 
-        let count_bytes: [u8; 4] = [bytes[8], bytes[9], bytes[10], bytes[11]];
-        let count = u32::from_le_bytes(count_bytes) as usize;
-
+        let count = crate::error::read_u32_le(bytes, 8) as usize;
         let mut objects = Vec::with_capacity(count);
-        let mut offset = 12;
+        let mut offset = 12_usize;
 
         for _ in 0..count {
-            if offset + 4 > bytes.len() {
+            if offset.saturating_add(4) > bytes.len() {
                 return Err(MsiError::Validation {
                     element: "WixLibrary".to_string(),
                     reason: "unexpected EOF reading object payload size".to_string(),
                 });
             }
-            let len_bytes: [u8; 4] = [
-                bytes[offset],
-                bytes[offset + 1],
-                bytes[offset + 2],
-                bytes[offset + 3],
-            ];
-            let obj_len = u32::from_le_bytes(len_bytes) as usize;
-            offset += 4;
+            let obj_len = u32::from_le_bytes([
+                bytes.get(offset).copied().unwrap_or_default(),
+                bytes
+                    .get(offset.saturating_add(1))
+                    .copied()
+                    .unwrap_or_default(),
+                bytes
+                    .get(offset.saturating_add(2))
+                    .copied()
+                    .unwrap_or_default(),
+                bytes
+                    .get(offset.saturating_add(3))
+                    .copied()
+                    .unwrap_or_default(),
+            ]) as usize;
+            offset = offset.saturating_add(4);
 
-            if offset + obj_len > bytes.len() {
+            if offset.saturating_add(obj_len) > bytes.len() {
                 return Err(MsiError::Validation {
                     element: "WixLibrary".to_string(),
                     reason: "unexpected EOF reading object payload bytes".to_string(),
                 });
             }
-
-            let obj_data = &bytes[offset..offset + obj_len];
-            let obj = WixObject::deserialize(obj_data)?;
-            objects.push(obj);
-            offset += obj_len;
+            objects.push(WixObject::deserialize(
+                bytes
+                    .get(offset..offset.saturating_add(obj_len))
+                    .unwrap_or_default(),
+            )?);
+            offset = offset.saturating_add(obj_len);
         }
 
-        let mut bound_files = HashMap::new();
-        if offset < bytes.len() {
-            if offset + 4 > bytes.len() {
-                return Err(MsiError::Validation {
-                    element: "WixLibrary".to_string(),
-                    reason: "unexpected EOF reading bound files count".to_string(),
-                });
-            }
-            let files_count_bytes: [u8; 4] = [
-                bytes[offset],
-                bytes[offset + 1],
-                bytes[offset + 2],
-                bytes[offset + 3],
-            ];
-            let files_count = u32::from_le_bytes(files_count_bytes) as usize;
-            offset += 4;
-
-            for _ in 0..files_count {
-                if offset + 4 > bytes.len() {
-                    return Err(MsiError::Validation {
-                        element: "WixLibrary".to_string(),
-                        reason: "unexpected EOF reading bound file key length".to_string(),
-                    });
-                }
-                let klen = u32::from_le_bytes([
-                    bytes[offset],
-                    bytes[offset + 1],
-                    bytes[offset + 2],
-                    bytes[offset + 3],
-                ]) as usize;
-                offset += 4;
-
-                if offset + klen > bytes.len() {
-                    return Err(MsiError::Validation {
-                        element: "WixLibrary".to_string(),
-                        reason: "unexpected EOF reading bound file key string".to_string(),
-                    });
-                }
-                let key_str = String::from_utf8_lossy(&bytes[offset..offset + klen]).into_owned();
-                offset += klen;
-
-                if offset + 4 > bytes.len() {
-                    return Err(MsiError::Validation {
-                        element: "WixLibrary".to_string(),
-                        reason: "unexpected EOF reading bound file data length".to_string(),
-                    });
-                }
-                let dlen = u32::from_le_bytes([
-                    bytes[offset],
-                    bytes[offset + 1],
-                    bytes[offset + 2],
-                    bytes[offset + 3],
-                ]) as usize;
-                offset += 4;
-
-                if offset + dlen > bytes.len() {
-                    return Err(MsiError::Validation {
-                        element: "WixLibrary".to_string(),
-                        reason: "unexpected EOF reading bound file data".to_string(),
-                    });
-                }
-                let data = bytes[offset..offset + dlen].to_vec();
-                offset += dlen;
-
-                bound_files.insert(key_str, data);
-            }
-        }
+        let bound_files = if offset < bytes.len() {
+            Self::parse_bound_files(bytes, &mut offset)?
+        } else {
+            HashMap::new()
+        };
 
         Ok(Self {
             objects,
             bound_files,
         })
+    }
+
+    /// Parses length-prefixed bound file payloads trailing the `.wixlib` object array.
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - Complete `.wixlib` byte slice.
+    /// * `offset` - Mutable cursor positioned at the bound-files count header.
+    ///
+    /// # Returns
+    ///
+    /// Map of bound file keys to raw file bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MsiError::Validation`] if any count, key, or payload length is truncated.
+    fn parse_bound_files(bytes: &[u8], offset: &mut usize) -> Result<HashMap<String, Vec<u8>>> {
+        if (*offset).saturating_add(4) > bytes.len() {
+            return Err(MsiError::Validation {
+                element: "WixLibrary".to_string(),
+                reason: "unexpected EOF reading bound files count".to_string(),
+            });
+        }
+        let files_count = u32::from_le_bytes([
+            bytes.get(*offset).copied().unwrap_or_default(),
+            bytes
+                .get((*offset).saturating_add(1))
+                .copied()
+                .unwrap_or_default(),
+            bytes
+                .get((*offset).saturating_add(2))
+                .copied()
+                .unwrap_or_default(),
+            bytes
+                .get((*offset).saturating_add(3))
+                .copied()
+                .unwrap_or_default(),
+        ]) as usize;
+        *offset = (*offset).saturating_add(4);
+
+        let mut bound_files = HashMap::new();
+        for _ in 0..files_count {
+            if (*offset).saturating_add(4) > bytes.len() {
+                return Err(MsiError::Validation {
+                    element: "WixLibrary".to_string(),
+                    reason: "unexpected EOF reading bound file key length".to_string(),
+                });
+            }
+            let klen = u32::from_le_bytes([
+                bytes.get(*offset).copied().unwrap_or_default(),
+                bytes
+                    .get((*offset).saturating_add(1))
+                    .copied()
+                    .unwrap_or_default(),
+                bytes
+                    .get((*offset).saturating_add(2))
+                    .copied()
+                    .unwrap_or_default(),
+                bytes
+                    .get((*offset).saturating_add(3))
+                    .copied()
+                    .unwrap_or_default(),
+            ]) as usize;
+            *offset = (*offset).saturating_add(4);
+
+            if (*offset).saturating_add(klen) > bytes.len() {
+                return Err(MsiError::Validation {
+                    element: "WixLibrary".to_string(),
+                    reason: "unexpected EOF reading bound file key string".to_string(),
+                });
+            }
+            let key_str = String::from_utf8_lossy(
+                bytes
+                    .get(*offset..(*offset).saturating_add(klen))
+                    .unwrap_or_default(),
+            )
+            .into_owned();
+            *offset = (*offset).saturating_add(klen);
+
+            if (*offset).saturating_add(4) > bytes.len() {
+                return Err(MsiError::Validation {
+                    element: "WixLibrary".to_string(),
+                    reason: "unexpected EOF reading bound file data length".to_string(),
+                });
+            }
+            let dlen = u32::from_le_bytes([
+                bytes.get(*offset).copied().unwrap_or_default(),
+                bytes
+                    .get((*offset).saturating_add(1))
+                    .copied()
+                    .unwrap_or_default(),
+                bytes
+                    .get((*offset).saturating_add(2))
+                    .copied()
+                    .unwrap_or_default(),
+                bytes
+                    .get((*offset).saturating_add(3))
+                    .copied()
+                    .unwrap_or_default(),
+            ]) as usize;
+            *offset = (*offset).saturating_add(4);
+
+            if (*offset).saturating_add(dlen) > bytes.len() {
+                return Err(MsiError::Validation {
+                    element: "WixLibrary".to_string(),
+                    reason: "unexpected EOF reading bound file data".to_string(),
+                });
+            }
+            bound_files.insert(
+                key_str,
+                bytes
+                    .get(*offset..(*offset).saturating_add(dlen))
+                    .unwrap_or_default()
+                    .to_vec(),
+            );
+            *offset = (*offset).saturating_add(dlen);
+        }
+        Ok(bound_files)
     }
 
     /// Saves this library to disk at the designated destination file path.
@@ -303,7 +364,10 @@ impl WixLibrary {
 }
 
 #[cfg(test)]
-#[allow(clippy::manual_flatten)]
+#[allow(
+    clippy::manual_flatten,
+    reason = "Explicit pattern match preserves clear error or control-flow handling inside loop"
+)]
 mod tests {
     use super::*;
     use crate::wix::wixobj::{SectionType, Symbol};
@@ -355,7 +419,7 @@ mod tests {
                 }
             }
         }
-        let _ = fs::remove_file(temp_file);
+        drop(fs::remove_file(temp_file));
 
         // Test error handling
         assert!(WixLibrary::from_bytes(&[]).is_err());
@@ -441,7 +505,10 @@ mod tests {
         // Truncated bound file key length
         // Force files_count = 1 with nothing after
         let empty_lib = WixLibrary::new(Vec::new()).to_bytes(); // has files_count = 0
-        let mut bad_key_len = empty_lib[..empty_lib.len() - 4].to_vec();
+        let mut bad_key_len = empty_lib
+            .get(..empty_lib.len() - 4)
+            .unwrap_or_default()
+            .to_vec();
         bad_key_len.extend_from_slice(&1u32.to_le_bytes()); // files_count = 1
         assert!(WixLibrary::from_bytes(&bad_key_len).is_err());
 
@@ -464,12 +531,18 @@ mod tests {
         assert!(WixLibrary::from_bytes(&bad_data_bytes).is_err());
 
         // Truncated files count (1 byte trailing after objects)
-        let mut truncated_count = empty_lib[..empty_lib.len() - 4].to_vec();
+        let mut truncated_count = empty_lib
+            .get(..empty_lib.len() - 4)
+            .unwrap_or_default()
+            .to_vec();
         truncated_count.push(0x01);
         assert!(WixLibrary::from_bytes(&truncated_count).is_err());
 
         // Exact EOF right after objects (legacy wixlib format)
-        let legacy_lib = empty_lib[..empty_lib.len() - 4].to_vec();
+        let legacy_lib = empty_lib
+            .get(..empty_lib.len() - 4)
+            .unwrap_or_default()
+            .to_vec();
         for res in [
             WixLibrary::from_bytes(&legacy_lib),
             Err(MsiError::Validation {

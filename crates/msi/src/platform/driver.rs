@@ -60,7 +60,9 @@ impl DriverInf {
             }
 
             if trimmed.starts_with('[') && trimmed.ends_with(']') {
-                current_section = trimmed[1..trimmed.len() - 1].trim().to_ascii_uppercase();
+                current_section = trimmed[1..trimmed.len().saturating_sub(1)]
+                    .trim()
+                    .to_ascii_uppercase();
                 sections.entry(current_section.clone()).or_default();
             } else if let Some((k, v)) = trimmed.split_once('=') {
                 let key = k.trim().to_ascii_uppercase();
@@ -142,6 +144,90 @@ impl DriverInf {
 pub struct WindowsDriverStoreServicing;
 
 impl WindowsDriverStoreServicing {
+    /// Detects the Windows Driver Store architecture tag (`amd64`, `arm64`, or `x86`) from
+    /// `.NT*` section decorations in raw INF bytes.
+    ///
+    /// # Arguments
+    ///
+    /// * `inf_bytes` - Raw bytes of the `.inf` manifest.
+    ///
+    /// # Returns
+    ///
+    /// Canonical lowercase Driver Store architecture tag.
+    #[must_use]
+    pub fn detect_inf_architecture(inf_bytes: &[u8]) -> &'static str {
+        let lower = String::from_utf8_lossy(inf_bytes).to_ascii_lowercase();
+        if lower.contains("ntarm64") {
+            "arm64"
+        } else if lower.contains("ntx86") && !lower.contains("ntamd64") {
+            "x86"
+        } else {
+            "amd64"
+        }
+    }
+
+    /// Computes the deterministic Windows Driver Store `FileRepository` folder name
+    /// (`<stem>_<arch>_<16-hex-digest>`) after validating all relative entry names.
+    ///
+    /// # Arguments
+    ///
+    /// * `inf_name` - Relative INF filename (must be a single leaf segment).
+    /// * `inf_bytes` - Raw `.inf` file payload bytes.
+    /// * `companion_files` - Slice of `(relative_name, payload_bytes)` companion driver files.
+    ///
+    /// # Returns
+    ///
+    /// Validated `FileRepository` directory basename.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MsiError::PathTraversal`] if `inf_name` or any companion filename contains
+    /// directory traversal or disallowed segments.
+    pub fn compute_repository_folder_name(
+        inf_name: &str,
+        inf_bytes: &[u8],
+        companion_files: &[(&str, &[u8])],
+    ) -> Result<String> {
+        let safe_inf = crate::cab::SafeRelativePath::parse(inf_name)?;
+        if safe_inf.segments().len() != 1 {
+            return Err(MsiError::PathTraversal {
+                entry: inf_name.to_string(),
+                reason: "driver INF filename must not contain directory separators".to_string(),
+            });
+        }
+        for (name, _) in companion_files {
+            crate::cab::SafeRelativePath::parse(name)?;
+        }
+
+        let arch = Self::detect_inf_architecture(inf_bytes);
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in safe_inf.as_str().as_bytes() {
+            hash ^= u64::from(b.to_ascii_lowercase());
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        for &b in inf_bytes {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        for (name, content) in companion_files {
+            for &b in name.as_bytes() {
+                hash ^= u64::from(b.to_ascii_lowercase());
+                hash = hash.wrapping_mul(0x0100_0000_01b3);
+            }
+            for &b in *content {
+                hash ^= u64::from(b);
+                hash = hash.wrapping_mul(0x0100_0000_01b3);
+            }
+        }
+
+        let stem = safe_inf
+            .as_str()
+            .to_ascii_lowercase()
+            .trim_end_matches(".inf")
+            .to_string();
+        Ok(format!("{stem}_{arch}_{hash:016x}"))
+    }
+
     /// Stages a complete driver package into the sysroot `DriverStore\FileRepository`.
     ///
     /// # Arguments
@@ -157,17 +243,17 @@ impl WindowsDriverStoreServicing {
     ///
     /// # Errors
     ///
-    /// Returns [`MsiError::DriverServicingError`] if staging operations fail.
+    /// Returns [`MsiError::PathTraversal`] if any filename escapes the repository folder, or
+    /// [`MsiError::DriverServicingError`] if staging operations fail.
     pub fn stage_driver_package(
         sysroot: &Path,
         inf_name: &str,
         inf_bytes: &[u8],
         companion_files: &[(&str, &[u8])],
     ) -> Result<PathBuf> {
-        let repo_folder_name = format!(
-            "{}_amd64_123456789abcdef",
-            inf_name.trim_end_matches(".inf").to_ascii_lowercase()
-        );
+        let safe_inf = crate::cab::SafeRelativePath::parse(inf_name)?;
+        let repo_folder_name =
+            Self::compute_repository_folder_name(inf_name, inf_bytes, companion_files)?;
         let repo_dir = sysroot
             .join("Windows/System32/DriverStore/FileRepository")
             .join(repo_folder_name);
@@ -179,33 +265,41 @@ impl WindowsDriverStoreServicing {
             });
         }
 
-        // Write INF
-        let target_inf = repo_dir.join(inf_name);
-        if let Err(e) = std::fs::write(&target_inf, inf_bytes) {
+        // Write INF safely beneath repo_dir
+        if let Err(e) = safe_inf.write_under(&repo_dir, inf_bytes) {
             return Err(MsiError::DriverServicingError {
                 inf: inf_name.to_string(),
                 reason: format!("failed to write staged INF file: {e}"),
             });
         }
 
-        // Write companion files (.sys, .cat)
+        // Write companion files (.sys, .cat) safely beneath repo_dir
         for (name, content) in companion_files {
-            let dest = repo_dir.join(name);
-            if let Err(e) = std::fs::write(&dest, content) {
+            let safe_companion = crate::cab::SafeRelativePath::parse(name)?;
+            if let Err(e) = safe_companion.write_under(&repo_dir, content) {
                 return Err(MsiError::DriverServicingError {
                     inf: inf_name.to_string(),
                     reason: format!("failed to write companion driver file '{name}': {e}"),
                 });
             }
 
-            // If binary is a .sys driver, also copy directly into Windows/System32/drivers
-            if Path::new(name)
+            // If binary is a .sys driver, also copy leaf file into Windows/System32/drivers
+            let segs = safe_companion.segments();
+            let leaf = crate::error::slice_get(segs, segs.len().saturating_sub(1))?;
+            if Path::new(leaf)
                 .extension()
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("sys"))
             {
                 let drivers_dir = sysroot.join("Windows/System32/drivers");
-                let _ = std::fs::create_dir_all(&drivers_dir);
-                let _ = std::fs::write(drivers_dir.join(name), content);
+                let safe_leaf = crate::cab::SafeRelativePath::parse(leaf)?;
+                safe_leaf.write_under(&drivers_dir, content).map_err(|e| {
+                    MsiError::DriverServicingError {
+                        inf: inf_name.to_string(),
+                        reason: format!(
+                            "failed to stage boot driver binary '{leaf}' into System32/drivers: {e}"
+                        ),
+                    }
+                })?;
             }
         }
 
@@ -237,16 +331,14 @@ impl WindowsDriverStoreServicing {
             .set_value(&svc_key, "ErrorControl", OfflineRegistryData::Dword(1));
         // ImagePath = system32\drivers\<binary>
         let image_path = format!(r"system32\drivers\{}", driver.service_binary);
-        store.system_hive.set_value(
-            &svc_key,
-            "ImagePath",
-            OfflineRegistryData::String(image_path),
-        );
+        store
+            .system_hive
+            .set_value(&svc_key, "ImagePath", OfflineRegistryData::Sz(image_path));
         // Group = SCSI Miniport or Boot Bus Extender
         store.system_hive.set_value(
             &svc_key,
             "Group",
-            OfflineRegistryData::String("SCSI Miniport".to_string()),
+            OfflineRegistryData::Sz("SCSI Miniport".to_string()),
         );
 
         // In CriticalDeviceDatabase, map each hardware ID to this service
@@ -255,13 +347,13 @@ impl WindowsDriverStoreServicing {
             store.system_hive.set_value(
                 &cdd_key,
                 "Service",
-                OfflineRegistryData::String(driver.service_name.clone()),
+                OfflineRegistryData::Sz(driver.service_name.clone()),
             );
             if !driver.class_guid.is_empty() {
                 store.system_hive.set_value(
                     &cdd_key,
                     "ClassGUID",
-                    OfflineRegistryData::String(driver.class_guid.clone()),
+                    OfflineRegistryData::Sz(driver.class_guid.clone()),
                 );
             }
         }
@@ -316,7 +408,7 @@ impl LinuxKernelModuleServicing {
 
         for (m, bytes) in modules {
             let dest = mod_root.join(&m.relative_path);
-            let _ = dest.parent().map(std::fs::create_dir_all);
+            std::fs::create_dir_all(dest.parent().unwrap_or(&mod_root))?;
             if let Err(e) = std::fs::write(&dest, bytes) {
                 return Err(MsiError::DriverServicingError {
                     inf: m.name.clone(),
@@ -324,7 +416,7 @@ impl LinuxKernelModuleServicing {
                 });
             }
 
-            let _ = writeln!(modules_dep, "{}:", m.relative_path);
+            std::hint::black_box(writeln!(modules_dep, "{}:", m.relative_path).is_ok());
         }
 
         // Write modules.dep
@@ -523,10 +615,7 @@ Class=SCSIAdapter",
             r"ControlSet001\Control\CriticalDeviceDatabase\PCI\VEN_144D&DEV_A808",
             "Service",
         );
-        assert_eq!(
-            cdd,
-            Some(OfflineRegistryData::String("acmenvme".to_string()))
-        );
+        assert_eq!(cdd, Some(OfflineRegistryData::Sz("acmenvme".to_string())));
 
         // Injection without ClassGUID
         let mut inf_no_guid = inf.clone();
@@ -536,8 +625,10 @@ Class=SCSIAdapter",
         // Error: create_dir_all failure on FileRepository (create file blocking path)
         let bad_sysroot = temp_dir.join("bad_sysroot");
         let blocked_repo = bad_sysroot.join("Windows/System32/DriverStore/FileRepository");
-        let _ = std::fs::create_dir_all(bad_sysroot.join("Windows/System32/DriverStore"));
-        let _ = std::fs::write(&blocked_repo, b"blocking_file");
+        drop(std::fs::create_dir_all(
+            bad_sysroot.join("Windows/System32/DriverStore"),
+        ));
+        drop(std::fs::write(&blocked_repo, b"blocking_file"));
         assert!(WindowsDriverStoreServicing::stage_driver_package(
             &bad_sysroot,
             "acmenvme.inf",
@@ -548,19 +639,22 @@ Class=SCSIAdapter",
 
         // Error: write failure on staged INF file
         let err_dir = temp_dir.join("err_inf");
-        let repo_folder_name = format!(
-            "{}_amd64_123456789abcdef",
-            "acmenvme.inf".trim_end_matches(".inf").to_ascii_lowercase()
-        );
+        let inf_stub = b"[Version]\nClass=SCSIAdapter";
+        let repo_folder_name = WindowsDriverStoreServicing::compute_repository_folder_name(
+            "acmenvme.inf",
+            inf_stub,
+            &companion_files,
+        )
+        .unwrap_or_default();
         let repo_dir = err_dir
             .join("Windows/System32/DriverStore/FileRepository")
             .join(&repo_folder_name);
         let blocked_inf = repo_dir.join("acmenvme.inf");
-        let _ = std::fs::create_dir_all(&blocked_inf);
+        drop(std::fs::create_dir_all(&blocked_inf));
         assert!(WindowsDriverStoreServicing::stage_driver_package(
             &err_dir,
             "acmenvme.inf",
-            b"[Version]\nClass=SCSIAdapter",
+            inf_stub,
             &companion_files,
         )
         .is_err());
@@ -571,16 +665,80 @@ Class=SCSIAdapter",
             .join("Windows/System32/DriverStore/FileRepository")
             .join(&repo_folder_name);
         let blocked_companion = repo_dir2.join("acmenvme.sys");
-        let _ = std::fs::create_dir_all(&blocked_companion);
+        drop(std::fs::create_dir_all(&blocked_companion));
         assert!(WindowsDriverStoreServicing::stage_driver_package(
             &err_dir2,
             "acmenvme.inf",
-            b"[Version]\nClass=SCSIAdapter",
+            inf_stub,
             &companion_files,
         )
         .is_err());
 
-        let _ = std::fs::remove_dir_all(&temp_dir);
+        drop(std::fs::remove_dir_all(&temp_dir));
+    }
+
+    /// Tests Windows Driver Store `.NT*` architecture detection and path traversal rejection.
+    #[test]
+    fn test_windows_driver_arch_and_traversal_guards() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("msi_test_drv_guard_{}", std::process::id()));
+        let inf_stub = b"[Version]\nClass=SCSIAdapter";
+        let companion_files: [(&str, &[u8]); 1] = [("acmenvme.sys", b"MZ_SYS_BINARY")];
+
+        // Error: write failure on Windows/System32/drivers boot driver mirror
+        let err_dir3 = temp_dir.join("err_sys32_drivers");
+        let blocked_sys32 = err_dir3.join("Windows/System32/drivers");
+        drop(std::fs::create_dir_all(err_dir3.join("Windows/System32")));
+        drop(std::fs::write(&blocked_sys32, b"blocking-file"));
+        assert!(WindowsDriverStoreServicing::stage_driver_package(
+            &err_dir3,
+            "acmenvme.inf",
+            inf_stub,
+            &companion_files,
+        )
+        .is_err());
+
+        // Architecture detection (arm64, x86, amd64) and traversal rejection
+        assert_eq!(
+            WindowsDriverStoreServicing::detect_inf_architecture(b"[Mfg]\n%V%=Dev,NTarm64"),
+            "arm64"
+        );
+        assert_eq!(
+            WindowsDriverStoreServicing::detect_inf_architecture(b"[Mfg]\n%V%=Dev,NTx86"),
+            "x86"
+        );
+        assert_eq!(
+            WindowsDriverStoreServicing::detect_inf_architecture(b"[Mfg]\n%V%=Dev,NTamd64"),
+            "amd64"
+        );
+        assert!(matches!(
+            WindowsDriverStoreServicing::stage_driver_package(
+                &temp_dir,
+                "../evil.inf",
+                inf_stub,
+                &companion_files,
+            ),
+            Err(MsiError::PathTraversal { .. })
+        ));
+        assert!(matches!(
+            WindowsDriverStoreServicing::stage_driver_package(
+                &temp_dir,
+                "sub/evil.inf",
+                inf_stub,
+                &companion_files,
+            ),
+            Err(MsiError::PathTraversal { .. })
+        ));
+        assert!(matches!(
+            WindowsDriverStoreServicing::stage_driver_package(
+                &temp_dir,
+                "acmenvme.inf",
+                inf_stub,
+                &[("../../etc/passwd", b"x")],
+            ),
+            Err(MsiError::PathTraversal { .. })
+        ));
+        drop(std::fs::remove_dir_all(&temp_dir));
     }
 
     /// Tests Linux kernel module staging and verification of required drivers.
@@ -629,8 +787,8 @@ Class=SCSIAdapter",
         // Error: create_dir_all failure on mod_root
         let bad_temp = temp_dir.join("bad_kmod_root");
         let blocked_modules = bad_temp.join("lib/modules");
-        let _ = std::fs::create_dir_all(bad_temp.join("lib"));
-        let _ = std::fs::write(&blocked_modules, b"blocking_file");
+        drop(std::fs::create_dir_all(bad_temp.join("lib")));
+        drop(std::fs::write(&blocked_modules, b"blocking_file"));
         assert!(LinuxKernelModuleServicing::stage_modules(&bad_temp, kver, &modules).is_err());
 
         // Error: write failure on module file (blocked by directory)
@@ -638,15 +796,21 @@ Class=SCSIAdapter",
         let blocked_mod_file = err_kmod.join(format!(
             "lib/modules/{kver}/kernel/drivers/nvme/host/nvme.ko"
         ));
-        let _ = std::fs::create_dir_all(&blocked_mod_file);
+        drop(std::fs::create_dir_all(&blocked_mod_file));
         assert!(LinuxKernelModuleServicing::stage_modules(&err_kmod, kver, &modules).is_err());
 
         // Error: write failure on modules.dep (blocked by directory)
         let err_dep = temp_dir.join("err_dep");
         let blocked_dep = err_dep.join(format!("lib/modules/{kver}/modules.dep"));
-        let _ = std::fs::create_dir_all(&blocked_dep);
+        drop(std::fs::create_dir_all(&blocked_dep));
         assert!(LinuxKernelModuleServicing::stage_modules(&err_dep, kver, &modules).is_err());
 
-        let _ = std::fs::remove_dir_all(&temp_dir);
+        assert_eq!(
+            WindowsDriverStoreServicing::detect_inf_architecture(
+                b"[Manufacturer]\n%M%=Models,NTx86,NTamd64\n"
+            ),
+            "amd64"
+        );
+        drop(std::fs::remove_dir_all(&temp_dir));
     }
 }

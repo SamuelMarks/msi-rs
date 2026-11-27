@@ -31,7 +31,7 @@ impl FirewallRuleName {
     ///
     /// # Returns
     ///
-    /// The resolved or formatted string value.
+    /// Borrowed firewall rule name string slice.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
@@ -67,7 +67,7 @@ impl PortNumber {
     ///
     /// # Returns
     ///
-    /// Computed `u16` numeric result or status code.
+    /// Underlying 16-bit TCP/UDP network port number.
     #[must_use]
     pub const fn value(&self) -> u16 {
         self.0
@@ -115,7 +115,7 @@ pub trait FirewallManager {
     /// Generates or applies a rule to allow incoming traffic on a specific port.
     ///
     /// # Errors
-    /// Returns [`MsiError::FirewallConfigError`] if rule generation fails.
+    /// Returns [`MsiError::FirewallConfig`] if rule generation fails.
     ///
     /// # Arguments
     ///
@@ -136,7 +136,7 @@ pub trait FirewallManager {
     /// Generates or applies a rule to remove an existing port exception.
     ///
     /// # Errors
-    /// Returns [`MsiError::FirewallConfigError`] if rule generation fails.
+    /// Returns [`MsiError::FirewallConfig`] if rule generation fails.
     ///
     /// # Arguments
     ///
@@ -167,9 +167,10 @@ impl FirewallManager for UfwManager {
         protocol: Protocol,
     ) -> Result<String> {
         if name.as_str().is_empty() {
-            return Err(MsiError::FirewallConfigError(
-                "Rule name cannot be empty".to_string(),
-            ));
+            return Err(MsiError::FirewallConfig {
+                rule: String::new(),
+                reason: "Rule name cannot be empty".to_string(),
+            });
         }
 
         let proto = match protocol {
@@ -186,9 +187,10 @@ impl FirewallManager for UfwManager {
         protocol: Protocol,
     ) -> Result<String> {
         if name.as_str().is_empty() {
-            return Err(MsiError::FirewallConfigError(
-                "Rule name cannot be empty".to_string(),
-            ));
+            return Err(MsiError::FirewallConfig {
+                rule: String::new(),
+                reason: "Rule name cannot be empty".to_string(),
+            });
         }
 
         let proto = match protocol {
@@ -213,9 +215,10 @@ impl FirewallManager for PacketFilterManager {
         protocol: Protocol,
     ) -> Result<String> {
         if name.as_str().is_empty() {
-            return Err(MsiError::FirewallConfigError(
-                "Rule name cannot be empty".to_string(),
-            ));
+            return Err(MsiError::FirewallConfig {
+                rule: String::new(),
+                reason: "Rule name cannot be empty".to_string(),
+            });
         }
 
         let proto = match protocol {
@@ -234,9 +237,10 @@ impl FirewallManager for PacketFilterManager {
         _protocol: Protocol,
     ) -> Result<String> {
         if name.as_str().is_empty() {
-            return Err(MsiError::FirewallConfigError(
-                "Rule name cannot be empty".to_string(),
-            ));
+            return Err(MsiError::FirewallConfig {
+                rule: String::new(),
+                reason: "Rule name cannot be empty".to_string(),
+            });
         }
 
         // `pf` removal usually involves reloading the anchor without the rule.
@@ -257,9 +261,10 @@ impl FirewallManager for WindowsFirewallManager {
         protocol: Protocol,
     ) -> Result<String> {
         if name.as_str().is_empty() {
-            return Err(MsiError::FirewallConfigError(
-                "Rule name cannot be empty".to_string(),
-            ));
+            return Err(MsiError::FirewallConfig {
+                rule: String::new(),
+                reason: "Rule name cannot be empty".to_string(),
+            });
         }
 
         // Mocking `INetFwPolicy2` execution layer
@@ -275,9 +280,10 @@ impl FirewallManager for WindowsFirewallManager {
         protocol: Protocol,
     ) -> Result<String> {
         if name.as_str().is_empty() {
-            return Err(MsiError::FirewallConfigError(
-                "Rule name cannot be empty".to_string(),
-            ));
+            return Err(MsiError::FirewallConfig {
+                rule: String::new(),
+                reason: "Rule name cannot be empty".to_string(),
+            });
         }
 
         // Mocking `INetFwPolicy2` execution layer

@@ -3,9 +3,11 @@
 use super::huffman::{decode_tree_lengths, HuffmanTree};
 use super::{
     e8_translate, num_position_slots, slot_base_offset, slot_extra_bits, LzxState,
-    LZX_ALIGNED_TREE_NUM_SYMBOLS, LZX_NUM_SECONDARY_LENGTHS, LZX_PRE_TREE_NUM_SYMBOLS,
+    LZX_ALIGNED_TREE_NUM_SYMBOLS, LZX_MIN_WINDOW_BITS, LZX_NUM_SECONDARY_LENGTHS,
+    LZX_PRE_TREE_NUM_SYMBOLS,
 };
-use crate::error::{MsiError, Result};
+use crate::cab::folder::CompressionType;
+use crate::error::{CodecDirection, MsiError, Result};
 
 /// 16-bit word-aligned little-endian bitstream reader for LZX.
 #[derive(Debug)]
@@ -44,7 +46,7 @@ impl<'a> LzxBitReader<'a> {
     ///
     /// # Errors
     ///
-    /// Returns [`MsiError::LzxDecompressionFailed`] if bitstream ends prematurely.
+    /// Returns [`MsiError::CabinetCodec`] if the bitstream ends prematurely.
     ///
     /// # Returns
     ///
@@ -57,7 +59,7 @@ impl<'a> LzxBitReader<'a> {
     ///
     /// # Errors
     ///
-    /// Returns [`MsiError::LzxDecompressionFailed`] if bitstream ends prematurely.
+    /// Returns [`MsiError::CabinetCodec`] if the bitstream ends prematurely.
     ///
     /// # Arguments
     ///
@@ -68,36 +70,50 @@ impl<'a> LzxBitReader<'a> {
     /// Extracted 16-bit unsigned value.
     pub fn read_bits(&mut self, n: u8) -> Result<u16> {
         while self.bits_count < n {
-            if self.cursor + 1 >= self.bytes.len() {
+            if self.cursor.saturating_add(1) >= self.bytes.len() {
                 if self.cursor < self.bytes.len() {
-                    let byte = self.bytes[self.cursor];
-                    self.cursor += 1;
+                    let byte = self.bytes.get(self.cursor).copied().unwrap_or_default();
+                    self.cursor = self.cursor.saturating_add(1);
                     self.bit_buffer |= u32::from(byte) << self.bits_count;
-                    self.bits_count += 8;
+                    self.bits_count = self.bits_count.saturating_add(8);
                 } else {
-                    return Err(MsiError::LzxDecompressionFailed {
+                    return Err(MsiError::CabinetCodec {
+                        codec: CompressionType::Lzx {
+                            window_bits: LZX_MIN_WINDOW_BITS,
+                        },
+                        direction: CodecDirection::Decompress,
                         reason: "unexpected end of LZX bitstream".to_string(),
                     });
                 }
                 break;
             }
 
-            let word = u16::from_le_bytes([self.bytes[self.cursor], self.bytes[self.cursor + 1]]);
-            self.cursor += 2;
+            let word = u16::from_le_bytes([
+                self.bytes.get(self.cursor).copied().unwrap_or_default(),
+                self.bytes
+                    .get(self.cursor.saturating_add(1))
+                    .copied()
+                    .unwrap_or_default(),
+            ]);
+            self.cursor = self.cursor.saturating_add(2);
             self.bit_buffer |= u32::from(word) << self.bits_count;
-            self.bits_count += 16;
+            self.bits_count = self.bits_count.saturating_add(16);
         }
 
         if self.bits_count < n {
-            return Err(MsiError::LzxDecompressionFailed {
+            return Err(MsiError::CabinetCodec {
+                codec: CompressionType::Lzx {
+                    window_bits: LZX_MIN_WINDOW_BITS,
+                },
+                direction: CodecDirection::Decompress,
                 reason: "insufficient bits in LZX bitstream".to_string(),
             });
         }
 
-        let mask = (1u32 << n) - 1;
+        let mask = (1u32 << n).saturating_sub(1);
         let val = u16::try_from(self.bit_buffer & mask).unwrap_or(0);
         self.bit_buffer >>= n;
-        self.bits_count -= n;
+        self.bits_count = self.bits_count.saturating_sub(n);
         Ok(val)
     }
 
@@ -105,14 +121,14 @@ impl<'a> LzxBitReader<'a> {
     pub const fn align_to_16(&mut self) {
         let rem = self.bits_count % 16;
         self.bit_buffer >>= rem;
-        self.bits_count -= rem;
+        self.bits_count = self.bits_count.saturating_sub(rem);
     }
 
     /// Reads `len` literal bytes after aligning to 16-bit boundary.
     ///
     /// # Errors
     ///
-    /// Returns [`MsiError::LzxDecompressionFailed`] if literal stream is truncated.
+    /// Returns [`MsiError::CabinetCodec`] if the literal stream is truncated.
     ///
     /// # Arguments
     ///
@@ -124,20 +140,24 @@ impl<'a> LzxBitReader<'a> {
     pub fn read_bytes(&mut self, len: usize) -> Result<&'a [u8]> {
         self.align_to_16();
         let words_in_buf = usize::from(self.bits_count / 8);
-        let start = self.cursor - words_in_buf;
-        let end = start + len;
+        let start = self.cursor.saturating_sub(words_in_buf);
+        let end = start.saturating_add(len);
         if end > self.bytes.len() {
-            return Err(MsiError::LzxDecompressionFailed {
+            return Err(MsiError::CabinetCodec {
+                codec: CompressionType::Lzx {
+                    window_bits: LZX_MIN_WINDOW_BITS,
+                },
+                direction: CodecDirection::Decompress,
                 reason: "unexpected end of LZX literal byte stream".to_string(),
             });
         }
         self.cursor = end;
         if self.cursor % 2 != 0 && self.cursor < self.bytes.len() {
-            self.cursor += 1; // Pad to 16-bit word
+            self.cursor = self.cursor.saturating_add(1); // Pad to 16-bit word
         }
         self.bit_buffer = 0;
         self.bits_count = 0;
-        Ok(&self.bytes[start..end])
+        Ok(self.bytes.get(start..end).unwrap_or_default())
     }
 }
 
@@ -157,14 +177,18 @@ pub(super) fn decompress_block_inner(
             decompress_lz_block(state, &mut reader, expected_uncomp_len, is_aligned)?
         }
         _ => {
-            return Err(MsiError::LzxDecompressionFailed {
+            return Err(MsiError::CabinetCodec {
+                codec: CompressionType::Lzx {
+                    window_bits: state.window_bits,
+                },
+                direction: CodecDirection::Decompress,
                 reason: format!("unsupported LZX block type {block_type}"),
             });
         }
     };
 
     e8_translate(&mut output, state.total_uncompressed_bytes, true);
-    state.total_uncompressed_bytes += output.len();
+    state.total_uncompressed_bytes = state.total_uncompressed_bytes.saturating_add(output.len());
 
     Ok(output)
 }
@@ -180,7 +204,11 @@ fn decompress_uncompressed_block(
     let len = (usize::from(len_high) << 16) | usize::from(len_low);
 
     if len != expected_uncomp_len {
-        return Err(MsiError::LzxDecompressionFailed {
+        return Err(MsiError::CabinetCodec {
+            codec: CompressionType::Lzx {
+                window_bits: state.window_bits,
+            },
+            direction: CodecDirection::Decompress,
             reason: format!("uncompressed block length {len} != expected {expected_uncomp_len}"),
         });
     }
@@ -202,6 +230,23 @@ fn decompress_uncompressed_block(
     Ok(bytes.to_vec())
 }
 
+/// Appends a decoded byte `b` to `decomp_bytes` and advances `state`'s sliding window.
+///
+/// # Arguments
+///
+/// * `state` - Mutable LZX sliding window state.
+/// * `decomp_bytes` - Output buffer for the current block.
+/// * `b` - Decoded literal or match byte.
+fn push_window_byte(state: &mut LzxState, decomp_bytes: &mut Vec<u8>, b: u8) {
+    decomp_bytes.push(b);
+    crate::error::slice_set(&mut state.window, state.window_pos, b);
+    state.window_pos = state
+        .window_pos
+        .saturating_add(1)
+        .checked_rem(state.window_size)
+        .unwrap_or(0);
+}
+
 /// Decompresses a Type 1 (Verbatim) or Type 2 (Aligned Offset) LZX block.
 fn decompress_lz_block(
     state: &mut LzxState,
@@ -214,7 +259,11 @@ fn decompress_lz_block(
     let uncomp_len = (usize::from(len_high) << 16) | usize::from(len_low);
 
     if uncomp_len != expected_uncomp_len {
-        return Err(MsiError::LzxDecompressionFailed {
+        return Err(MsiError::CabinetCodec {
+            codec: CompressionType::Lzx {
+                window_bits: state.window_bits,
+            },
+            direction: CodecDirection::Decompress,
             reason: format!("block length {uncomp_len} != expected {expected_uncomp_len}"),
         });
     }
@@ -236,7 +285,7 @@ fn decompress_lz_block(
     let pre_tree = HuffmanTree::from_lengths(&pre_lengths)?;
 
     let slots = num_position_slots(state.window_bits);
-    let main_alphabet_size = 256 + 8 * slots;
+    let main_alphabet_size = slots.saturating_mul(8).saturating_add(256);
     let mut new_main_lengths = vec![0u8; main_alphabet_size];
     decode_tree_lengths(
         reader,
@@ -260,35 +309,39 @@ fn decompress_lz_block(
     while decomp_bytes.len() < uncomp_len {
         let sym = usize::from(main_tree.decode_symbol(reader)?);
         if sym < 256 {
-            let b = u8::try_from(sym).unwrap_or(0);
-            decomp_bytes.push(b);
-            state.window[state.window_pos] = b;
-            state.window_pos = (state.window_pos + 1) % state.window_size;
+            push_window_byte(state, &mut decomp_bytes, u8::try_from(sym).unwrap_or(0));
         } else {
-            let match_hdr = sym - 256;
+            let match_hdr = sym.saturating_sub(256);
             let len_hdr = match_hdr & 7;
             let slot = match_hdr >> 3;
 
             let match_len = if len_hdr < 7 {
-                len_hdr + 2
+                len_hdr.saturating_add(2)
             } else {
-                usize::from(sec_tree.decode_symbol(reader)?) + 9
+                usize::from(sec_tree.decode_symbol(reader)?).saturating_add(9)
             };
 
             let offset = decode_match_offset(state, reader, slot, aligned_tree.as_ref())?;
 
             if offset == 0 || offset > state.window_size {
-                return Err(MsiError::LzxDecompressionFailed {
+                return Err(MsiError::CabinetCodec {
+                    codec: CompressionType::Lzx {
+                        window_bits: state.window_bits,
+                    },
+                    direction: CodecDirection::Decompress,
                     reason: format!("invalid match offset {offset}"),
                 });
             }
 
             for _ in 0..match_len {
-                let src_idx = (state.window_pos + state.window_size - offset) % state.window_size;
-                let b = state.window[src_idx];
-                decomp_bytes.push(b);
-                state.window[state.window_pos] = b;
-                state.window_pos = (state.window_pos + 1) % state.window_size;
+                let src_idx = state
+                    .window_pos
+                    .saturating_add(state.window_size)
+                    .saturating_sub(offset)
+                    .checked_rem(state.window_size)
+                    .unwrap_or(0);
+                let b = state.window.get(src_idx).copied().unwrap_or_default();
+                push_window_byte(state, &mut decomp_bytes, b);
             }
         }
     }
@@ -321,17 +374,17 @@ fn decode_match_offset(
         let extra_bits = slot_extra_bits(slot);
         let base = slot_base_offset(slot);
         let raw_off = if let (Some(t), true) = (aligned_tree, extra_bits >= 3) {
-            let high = u32::from(reader.read_bits(extra_bits - 3)?) << 3;
+            let high = u32::from(reader.read_bits(extra_bits.saturating_sub(3))?) << 3;
             let low = u32::from(t.decode_symbol(reader)?);
-            base + high + low
+            base.saturating_add(high).saturating_add(low)
         } else if extra_bits > 0 {
             let extra = u32::from(reader.read_bits(extra_bits)?);
-            base + extra
+            base.saturating_add(extra)
         } else {
             base
         };
 
-        let off = usize::try_from(raw_off - 2).unwrap_or(0);
+        let off = usize::try_from(raw_off.saturating_sub(2)).unwrap_or(0);
         state.r2 = state.r1;
         state.r1 = state.r0;
         state.r0 = u32::try_from(off).unwrap_or(0);

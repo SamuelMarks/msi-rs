@@ -51,7 +51,7 @@ impl SelfRegRow {
     ///
     /// # Returns
     ///
-    /// An instance of this struct, or an appropriate return type.
+    /// Parsed [`SelfRegRow`] extracted from `rec`.
     pub fn from_record(rec: &Record) -> Result<Self> {
         if rec.len() < 2 {
             return Err(MsiError::RecordLengthMismatch {
@@ -260,7 +260,7 @@ mod tests {
     /// Tests serialization, deserialization, and error handling for [`SelfRegRow`].
     #[test]
     fn test_self_reg_roundtrip() {
-        assert!(make_rows("", None).is_empty());
+        assert_eq!(make_rows("", None).len(), 0);
 
         for row in make_rows("file1", Some(512)) {
             let rec = row.to_record();

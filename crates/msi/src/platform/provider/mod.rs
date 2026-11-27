@@ -275,7 +275,7 @@ pub trait PlatformProvider: Send + Sync {
     /// * `root` - The root key index (`0` = `HKCR`, `1` = `HKCU`, `2` = `HKLM`, `3` = `HKU`).
     /// * `path` - The path to the subkey.
     /// * `name` - The value name.
-    /// * `value` - The string value.
+    /// * `value` - String data to store under the registry value name.
     ///
     /// # Errors
     /// Returns [`MsiError`] if `root` is invalid.
@@ -364,11 +364,11 @@ mod tests {
     #[test]
     fn test_provider_state_operations() -> Result<(), MsiError> {
         let state = ProviderState::new();
-        assert!(state.read_string(99, "Key", "Val").is_err());
-        assert!(state.write_string(99, "Key", "Val", "Data").is_err());
+        crate::check!(state.read_string(99, "Key", "Val").is_err());
+        crate::check!(state.write_string(99, "Key", "Val", "Data").is_err());
 
         state.write_string(2, "Software/Acme", "Version", "1.0")?;
-        assert_eq!(
+        crate::check_eq!(
             state.read_string(2, "Software/Acme", "Version")?.as_deref(),
             Some("1.0")
         );
@@ -386,17 +386,27 @@ mod tests {
                 RegistryValue::Dword(1),
             );
         }
-        assert!(state.read_string(2, "Software/Acme", "Dw")?.is_none());
+        crate::check!(state.read_string(2, "Software/Acme", "Dw")?.is_none());
 
-        assert!(!state.has_service("my_daemon"));
+        crate::check!(!state.has_service("my_daemon"));
         state.register_service("my_daemon");
-        assert!(state.has_service("my_daemon"));
+        crate::check!(state.has_service("my_daemon"));
 
-        assert!(state
+        crate::check!(state
             .register_association("", "txtfile", "Text", Path::new("/bin/cat"))
             .is_err());
-        assert!(state
+        crate::check!(state
+            .register_association(".txt", "", "Text", Path::new("/bin/cat"))
+            .is_err());
+        crate::check!(state
             .register_com("", "InprocServer32", Path::new("/lib/com.so"))
+            .is_err());
+        crate::check!(state
+            .register_com(
+                "{11111111-1111-1111-1111-111111111111}",
+                "",
+                Path::new("/lib/com.so")
+            )
             .is_err());
         Ok(())
     }

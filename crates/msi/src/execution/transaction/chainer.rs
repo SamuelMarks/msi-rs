@@ -1,8 +1,9 @@
 //! Multi-package transaction orchestration (`MsiBeginTransaction`, `MsiJoinTransaction`, `MsiEndTransaction`).
 
+pub use super::state::ChainedPackage;
 use super::{
-    DiskCostEngine, EvaluationContext, InstallState, RollbackScript, Transaction, TransactionState,
-    WorkerContext, ERROR_INSTALL_FAILURE, ERROR_SUCCESS,
+    DiskCostEngine, EvaluationContext, InstallState, Transaction, TransactionState, WorkerContext,
+    ERROR_INSTALL_FAILURE, ERROR_SUCCESS,
 };
 use crate::database::tables::chainer::MsiEmbeddedChainerRow;
 use crate::database::tables::record::FieldValue;
@@ -10,21 +11,6 @@ use crate::error::{MsiError, Result};
 use crate::package::Package;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-
-/// Record of an individual package chained inside a multi-package transaction.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ChainedPackage {
-    /// Path or stream identifier of the child package.
-    pub package_path: String,
-    /// Public properties forwarded to the child package.
-    pub properties: HashMap<String, String>,
-    /// Whether this package or service pre-existed on the host system prior to installation.
-    pub preexisting: bool,
-    /// Optional temporary file path if the MSI was extracted from an internal cabinet or binary stream.
-    pub temp_extracted_path: Option<String>,
-    /// Optional rollback script for unwinding actions performed by this package.
-    pub rollback_script: Option<RollbackScript>,
-}
 
 /// Multi-package transaction coordinator implementing Windows Installer 4.5+ transactioning.
 ///
@@ -93,9 +79,10 @@ impl MultiPackageTransactionManager {
     /// `Ok(())` when the session is registered with the active transaction.
     pub fn join_transaction(&mut self, session_id: &str) -> Result<()> {
         if self.state != Some(TransactionState::Active) {
-            return Err(MsiError::Chainer(
-                "cannot join transaction: transaction is not active".to_string(),
-            ));
+            return Err(MsiError::Chainer {
+                stage: "join_transaction",
+                reason: "cannot join transaction: transaction is not active".to_string(),
+            });
         }
         self.joined_sessions.insert(session_id.to_string());
         Ok(())
@@ -114,17 +101,7 @@ impl MultiPackageTransactionManager {
     /// The detected [`InstallState`].
     #[must_use]
     pub fn query_product_state(&self, code: &str) -> InstallState {
-        if let Some(state) = self.registered_products.get(code) {
-            return *state;
-        }
-        let trimmed = code.trim().trim_matches(|c| c == '{' || c == '}');
-        for (k, v) in &self.registered_products {
-            let k_trimmed = k.trim().trim_matches(|c| c == '{' || c == '}');
-            if k_trimmed.eq_ignore_ascii_case(trimmed) {
-                return *v;
-            }
-        }
-        InstallState::Absent
+        InstallState::lookup(&self.registered_products, code)
     }
 
     /// Checks if a product or upgrade code corresponds to an installed product.
@@ -171,13 +148,7 @@ impl MultiPackageTransactionManager {
                 _ => None,
             });
 
-        if let Some(up_code) = upgrade_code {
-            if self.is_product_installed(up_code) {
-                return true;
-            }
-        }
-
-        false
+        upgrade_code.is_some_and(|up_code| self.is_product_installed(up_code))
     }
 
     /// Manually registers or updates the installation state for a product code or upgrade code.
@@ -349,10 +320,11 @@ impl MultiPackageTransactionManager {
                     })
             });
 
-        let payload = data.ok_or_else(|| {
-            MsiError::Chainer(format!(
+        let payload = data.ok_or_else(|| MsiError::Chainer {
+            stage: "extract_child_package",
+            reason: format!(
                 "embedded child package '{stream_or_binary_key}' not found in streams or Binary table"
-            ))
+            ),
         })?;
 
         std::fs::create_dir_all(spool_dir)?;
@@ -447,9 +419,10 @@ impl MultiPackageTransactionManager {
         command_line: &str,
     ) -> Result<u32> {
         if self.state != Some(TransactionState::Active) {
-            return Err(MsiError::Chainer(
-                "cannot install nested package: transaction is not active".to_string(),
-            ));
+            return Err(MsiError::Chainer {
+                stage: "install_product_nested",
+                reason: "cannot install nested package: transaction is not active".to_string(),
+            });
         }
 
         let mut properties = HashMap::new();
@@ -506,9 +479,10 @@ impl MultiPackageTransactionManager {
         command_line: &str,
     ) -> Result<u32> {
         if self.state != Some(TransactionState::Active) {
-            return Err(MsiError::Chainer(
-                "cannot install child package: transaction is not active".to_string(),
-            ));
+            return Err(MsiError::Chainer {
+                stage: "install_child_package",
+                reason: "cannot install child package: transaction is not active".to_string(),
+            });
         }
 
         let mut properties = HashMap::new();
@@ -648,7 +622,7 @@ impl MultiPackageTransactionManager {
             };
 
             if let Err(err) = self.install_child_package(pkg, &cmdline) {
-                let _ = self.end_transaction(false);
+                drop(self.end_transaction(false));
                 return Err(err);
             }
         }
@@ -715,7 +689,7 @@ impl MultiPackageTransactionManager {
             };
 
             if let Err(err) = res {
-                let _ = self.end_transaction(false);
+                drop(self.end_transaction(false));
                 return Err(err);
             }
         }
@@ -738,9 +712,10 @@ impl MultiPackageTransactionManager {
     /// Returns [`MsiError::Chainer`] if transaction is not active.
     pub fn end_transaction(&mut self, commit: bool) -> Result<u32> {
         if self.state != Some(TransactionState::Active) {
-            return Err(MsiError::Chainer(
-                "cannot end transaction: transaction is not active".to_string(),
-            ));
+            return Err(MsiError::Chainer {
+                stage: "end_transaction",
+                reason: "cannot end transaction: transaction is not active".to_string(),
+            });
         }
 
         if commit {
@@ -761,7 +736,7 @@ impl MultiPackageTransactionManager {
                         .executed_actions
                         .push(format!("RollbackPackage:{}", pkg.package_path));
                     if let Some(ref rb) = pkg.rollback_script {
-                        let _ = self.worker.execute_rollback(rb);
+                        let _ignored = self.worker.execute_rollback(rb);
                     }
                 }
             }

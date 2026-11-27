@@ -8,7 +8,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use std::collections::HashMap;
 use std::fs;
-use std::path::Path;
+use std::path::PathBuf;
 
 /// Represents a compiled Windows Installer package (.msi).
 #[pyclass(name = "Package", module = "msi")]
@@ -25,7 +25,7 @@ impl PyPackage {
     /// # Arguments
     ///
     /// * `py` - Python GIL token.
-    /// * `path` - Filesystem path to the `.msi` file.
+    /// * `path` - Filesystem path (`str` or `os.PathLike`) to the `.msi` file.
     ///
     /// # Errors
     ///
@@ -35,10 +35,9 @@ impl PyPackage {
     ///
     /// Loaded [`PyPackage`] instance.
     #[staticmethod]
-    pub fn open(py: Python<'_>, path: &str) -> PyResult<Self> {
-        let p = path.to_string();
+    pub fn open(py: Python<'_>, path: PathBuf) -> PyResult<Self> {
         let pkg = py
-            .detach(move || Package::open(&p))
+            .detach(move || Package::open(&path))
             .map_err(|e| to_py_err(&e))?;
         Ok(Self { inner: pkg })
     }
@@ -80,10 +79,10 @@ impl PyPackage {
     /// # Returns
     ///
     /// `Ok(())` when the package is written to disk.
-    pub fn save(&self, py: Python<'_>, path: &str) -> PyResult<()> {
+    pub fn save(&self, py: Python<'_>, path: PathBuf) -> PyResult<()> {
         let pkg = self.inner.clone();
-        let p = path.to_string();
-        py.detach(move || pkg.save(&p)).map_err(|e| to_py_err(&e))?;
+        py.detach(move || pkg.save(&path))
+            .map_err(|e| to_py_err(&e))?;
         Ok(())
     }
 
@@ -224,6 +223,10 @@ impl PyPackage {
     ///
     /// * `name` - Table name.
     ///
+    /// # Returns
+    ///
+    /// Vector of Python dictionaries mapping each column name to its typed row value.
+    ///
     /// # Errors
     ///
     /// Returns [`crate::error::DatabaseError`] if table schema cannot be found.
@@ -250,13 +253,13 @@ impl PyPackage {
             for rec in recs {
                 let dict = PyDict::new(py);
                 for (i, col_name) in col_names.iter().enumerate() {
-                    let _ = match rec.get(i) {
-                        Some(FieldValue::Null) | None => dict.set_item(col_name, py.None()),
-                        Some(FieldValue::Short(s)) => dict.set_item(col_name, s),
-                        Some(FieldValue::Long(l)) => dict.set_item(col_name, l),
-                        Some(FieldValue::String(s)) => dict.set_item(col_name, s),
-                        Some(FieldValue::Stream(id)) => dict.set_item(col_name, id.to_string()),
-                    };
+                    match rec.get(i) {
+                        Some(FieldValue::Null) | None => dict.set_item(col_name, py.None())?,
+                        Some(FieldValue::Short(s)) => dict.set_item(col_name, s)?,
+                        Some(FieldValue::Long(l)) => dict.set_item(col_name, l)?,
+                        Some(FieldValue::String(s)) => dict.set_item(col_name, s)?,
+                        Some(FieldValue::Stream(id)) => dict.set_item(col_name, id.to_string())?,
+                    }
                 }
                 rows.push(dict);
             }
@@ -283,7 +286,7 @@ impl PyPackage {
         &self,
         py: Python<'_>,
         cabinet_name: &str,
-        destination_dir: &str,
+        destination_dir: PathBuf,
     ) -> PyResult<Vec<String>> {
         let cab_data = self
             .inner
@@ -295,28 +298,17 @@ impl PyPackage {
             })?
             .to_vec();
 
-        let dest = destination_dir.to_string();
-
         py.detach(move || {
             let reader = CabinetReader::new(&cab_data).map_err(|e| to_py_err(&e))?;
-            fs::create_dir_all(&dest).map_err(|e| {
-                to_py_err(&msi::MsiError::Io(msi::error::IoContext::from_string(
-                    e.to_string(),
-                )))
-            })?;
+            fs::create_dir_all(&destination_dir).map_err(|e| to_py_err(&msi::MsiError::from(e)))?;
 
-            let mut extracted = Vec::new();
-            for file in reader.files() {
-                let file_data = reader
-                    .extract_file(&file.filename)
+            let entries = reader.extract_all().map_err(|e| to_py_err(&e))?;
+            let mut extracted = Vec::with_capacity(entries.len());
+            for (safe_path, file_data) in entries {
+                safe_path
+                    .write_under(&destination_dir, &file_data)
                     .map_err(|e| to_py_err(&e))?;
-                let file_path = Path::new(&dest).join(&file.filename);
-                fs::write(&file_path, file_data).map_err(|e| {
-                    to_py_err(&msi::MsiError::Io(msi::error::IoContext::from_string(
-                        e.to_string(),
-                    )))
-                })?;
-                extracted.push(file.filename.clone());
+                extracted.push(safe_path.as_str().to_string());
             }
 
             Ok(extracted)
@@ -347,7 +339,10 @@ impl PyPackage {
     /// # Returns
     ///
     /// `false` so any raised exception propagates normally.
-    #[allow(clippy::unused_self)]
+    #[allow(
+        clippy::unused_self,
+        reason = "PyO3 context-manager __exit__ protocol requires an instance receiver"
+    )]
     #[pyo3(signature = (_exc_type=None, _exc_val=None, _exc_tb=None))]
     const fn __exit__(
         &self,
@@ -368,7 +363,7 @@ mod tests {
     use msi::database::StringPoolId;
     use msi::package::{PackageMetadata, ProductVersion};
     use msi::wix::linker::LinkedDatabase;
-    use pyo3::types::{PyBytes, PyTuple};
+    use pyo3::types::PyBytes;
     use std::fs;
 
     /// Helper constructing a valid or failing test package with embedded cabinets and rich database records.
@@ -386,8 +381,8 @@ mod tests {
     /// Returns [`msi::MsiError`] on validation or packaging failure.
     fn create_test_package_helper(fail_build: bool) -> Result<PyPackage, msi::MsiError> {
         let mut cw = CabinetWriter::new(CompressionType::None);
-        let _ = cw.add_file("sample.txt", b"sample file content");
-        let cab_bytes = cw.build().unwrap_or_default();
+        cw.add_file("sample.txt", b"sample file content")?;
+        let cab_bytes = cw.build()?;
 
         let mut b = Package::builder();
         if !fail_build {
@@ -465,7 +460,10 @@ mod tests {
     /// # Returns
     ///
     /// `true` if `res` is `Ok` and all property and table assertions pass, `false` otherwise.
-    #[allow(clippy::redundant_clone)]
+    #[allow(
+        clippy::redundant_clone,
+        reason = "Explicitly exercises derived Clone implementation on PyPackage"
+    )]
     fn check_package_properties(res: Result<PyPackage, msi::MsiError>) -> bool {
         res.is_ok_and(|py_pkg| {
             // Test Debug and Clone derives
@@ -589,7 +587,6 @@ mod tests {
     /// # Returns
     ///
     /// `true` if `res` is `Ok` and all table row assertions pass, `false` otherwise.
-    #[allow(dead_code)]
     fn check_package_get_table(res: Result<PyPackage, msi::MsiError>) -> bool {
         res.is_ok_and(|py_pkg| {
             Python::attach(|py| {
@@ -604,8 +601,13 @@ mod tests {
                 // Media table: Short, String, Null
                 assert!(py_pkg.get_table(py, "Media").is_ok_and(|rows| {
                     assert_eq!(rows.len(), 1);
-                    assert!(rows[0].contains("DiskId").unwrap_or(false));
-                    assert!(rows[0].contains("Cabinet").unwrap_or(false));
+                    let first = rows.first();
+                    assert!(first
+                        .and_then(|r| r.contains("DiskId").ok())
+                        .unwrap_or(false));
+                    assert!(first
+                        .and_then(|r| r.contains("Cabinet").ok())
+                        .unwrap_or(false));
                     true
                 }));
 
@@ -633,7 +635,10 @@ mod tests {
                 // Binary table: Stream
                 assert!(py_pkg.get_table(py, "Binary").is_ok_and(|rows| {
                     assert_eq!(rows.len(), 1);
-                    assert!(rows[0].contains("Data").unwrap_or(false));
+                    assert!(rows
+                        .first()
+                        .and_then(|r| r.contains("Data").ok())
+                        .unwrap_or(false));
                     true
                 }));
                 true
@@ -661,45 +666,43 @@ mod tests {
         res.is_ok_and(|py_pkg| {
             Python::attach(|py| {
                 let temp_dir = std::env::temp_dir().join("msi_test_py_cab_extract");
-                let _ = fs::remove_dir_all(&temp_dir);
-
-                let temp_dir_str = temp_dir.to_str().unwrap_or("");
+                drop(fs::remove_dir_all(&temp_dir));
 
                 // 1. Success path
-                let ext_res = py_pkg.extract_cabinet(py, "#cab1.cab", temp_dir_str);
+                let ext_res = py_pkg.extract_cabinet(py, "#cab1.cab", temp_dir.clone());
                 assert!(ext_res.is_ok_and(|files| files == vec!["sample.txt".to_string()]));
                 let extracted_file = temp_dir.join("sample.txt");
                 assert!(extracted_file.exists());
-                let _ = fs::remove_dir_all(&temp_dir);
+                drop(fs::remove_dir_all(&temp_dir));
 
                 // 2. Non-existent cabinet
                 assert!(py_pkg
-                    .extract_cabinet(py, "#missing.cab", temp_dir_str)
+                    .extract_cabinet(py, "#missing.cab", temp_dir.clone())
                     .is_err());
 
                 // 3. Corrupt cabinet
                 assert!(py_pkg
-                    .extract_cabinet(py, "#corrupt.cab", temp_dir_str)
+                    .extract_cabinet(py, "#corrupt.cab", temp_dir)
                     .is_err());
 
                 // 4. Destination create_dir failure: path is a file
                 let blocker_file = std::env::temp_dir().join("msi_test_py_blocker_file");
-                let _ = fs::write(&blocker_file, b"blocker");
+                assert!(fs::write(&blocker_file, b"blocker").is_ok());
                 let impossible_dir = blocker_file.join("sub_dir");
                 assert!(py_pkg
-                    .extract_cabinet(py, "#cab1.cab", impossible_dir.to_str().unwrap_or(""))
+                    .extract_cabinet(py, "#cab1.cab", impossible_dir)
                     .is_err());
-                let _ = fs::remove_file(&blocker_file);
+                drop(fs::remove_file(&blocker_file));
 
                 // 5. File write failure: destination file path is already an existing directory
                 let write_fail_dir = std::env::temp_dir().join("msi_test_py_write_fail");
-                let _ = fs::create_dir_all(&write_fail_dir);
+                assert!(fs::create_dir_all(&write_fail_dir).is_ok());
                 let conflicting_subfolder = write_fail_dir.join("sample.txt");
-                let _ = fs::create_dir_all(&conflicting_subfolder);
+                assert!(fs::create_dir_all(&conflicting_subfolder).is_ok());
                 assert!(py_pkg
-                    .extract_cabinet(py, "#cab1.cab", write_fail_dir.to_str().unwrap_or(""))
+                    .extract_cabinet(py, "#cab1.cab", write_fail_dir.clone())
                     .is_err());
-                let _ = fs::remove_dir_all(&write_fail_dir);
+                drop(fs::remove_dir_all(&write_fail_dir));
 
                 // 6. Extraction failure inside reader.extract_file: multi-cabinet continuation file
                 let mut cw_unsupp = CabinetWriter::new(CompressionType::None);
@@ -722,11 +725,11 @@ mod tests {
                 assert!(b_unsupp.build().is_ok_and(|unsupp_pkg| {
                     let py_unsupp = PyPackage { inner: unsupp_pkg };
                     let unsupp_dir = std::env::temp_dir().join("msi_test_py_unsupp");
-                    let _ = fs::create_dir_all(&unsupp_dir);
+                    assert!(fs::create_dir_all(&unsupp_dir).is_ok());
                     let err_res = py_unsupp
-                        .extract_cabinet(py, "#unsupp.cab", unsupp_dir.to_str().unwrap_or(""))
+                        .extract_cabinet(py, "#unsupp.cab", unsupp_dir.clone())
                         .is_err();
-                    let _ = fs::remove_dir_all(&unsupp_dir);
+                    drop(fs::remove_dir_all(&unsupp_dir));
                     err_res
                 }));
                 true
@@ -760,7 +763,7 @@ mod tests {
             Python::attach(|py| {
                 // to_bytes & from_bytes
                 assert!(py_pkg.to_bytes(py).is_ok_and(|bytes| {
-                    assert!(!bytes.is_empty());
+                    assert_ne!(bytes.len(), 0);
                     PyPackage::from_bytes(py, &bytes).is_ok_and(|p| {
                         p.get_property("ProductName") == Some("TestProduct".to_string())
                     })
@@ -786,18 +789,21 @@ mod tests {
 
                 // save & open
                 let temp_msi = std::env::temp_dir().join("test_pkg_roundtrip.msi");
-                let temp_msi_str = temp_msi.to_str().unwrap_or("");
-                assert!(py_pkg.save(py, temp_msi_str).is_ok());
-                assert!(PyPackage::open(py, temp_msi_str).is_ok_and(|p| {
+                assert!(py_pkg.save(py, temp_msi.clone()).is_ok());
+                assert!(PyPackage::open(py, temp_msi.clone()).is_ok_and(|p| {
                     p.get_property("ProductName") == Some("TestProduct".to_string())
                 }));
-                let _ = fs::remove_file(&temp_msi);
+                drop(fs::remove_file(&temp_msi));
 
                 // save error with invalid path
-                assert!(py_pkg.save(py, "/nonexistent_dir_99999/out.msi").is_err());
+                assert!(py_pkg
+                    .save(py, PathBuf::from("/nonexistent_dir_99999/out.msi"))
+                    .is_err());
 
                 // open error with non-existent file
-                assert!(PyPackage::open(py, "/nonexistent_dir_99999/out.msi").is_err());
+                assert!(
+                    PyPackage::open(py, PathBuf::from("/nonexistent_dir_99999/out.msi")).is_err()
+                );
                 true
             })
         })
@@ -819,7 +825,7 @@ mod tests {
     ///
     /// # Arguments
     ///
-    /// * `res` - Result of constructing the test Python module.
+    /// * `res` - Result of constructing the test [`PyPackage`].
     /// * `py_pkg` - Test [`PyPackage`] instance to exercise in Python.
     ///
     /// # Returns
@@ -831,47 +837,22 @@ mod tests {
             assert!(m.add_class::<PyPackage>().is_ok());
 
             // Direct Rust invocation of __enter__, __exit__, and PyO3 pymethod error branches
-            let bad_obj = PyDict::new(py);
-            let empty_args = PyTuple::empty(py);
             assert!(Py::new(py, py_pkg.clone()).is_ok_and(|inst| {
-                let _ = PyPackage::__enter__(inst.borrow(py));
-                let _mut_borrow = inst.borrow_mut(py);
-                // SAFETY: inst is a valid non-null PyPackage pointer (currently mutably borrowed) and bad_obj is a valid PyDict pointer with GIL held.
-                unsafe {
-                    let inst_nn = std::ptr::NonNull::new_unchecked(inst.as_ptr());
-                    let _ = PyPackage::__pymethod_to_bytes__(py, inst.as_ptr());
-                    let _ = PyPackage::__pymethod_get_properties__(py, inst_nn);
-                    let _ = PyPackage::__pymethod_get_table_names__(py, inst_nn);
-                    let _ = PyPackage::__pymethod_get_architecture__(py, inst_nn);
-                    let _ = PyPackage::__pymethod_get_template__(py, inst_nn);
-                    let _ = PyPackage::__pymethod___enter____(py, inst.as_ptr());
-                    let _ = PyPackage::__pymethod___exit____(
-                        py,
-                        inst.as_ptr(),
-                        empty_args.as_ptr(),
-                        std::ptr::null_mut(),
-                    );
-                    let mut holder_ref =
-                        pyo3::impl_::extract_argument::FunctionArgumentHolder::INIT;
-                    let _ = <&PyPackage as pyo3::impl_::extract_argument::PyFunctionArgument<
-                        '_,
-                        '_,
-                        '_,
-                        false,
-                    >>::extract(
-                        bad_obj.as_any().as_borrowed(), &mut holder_ref
-                    );
-                    let mut holder_mut =
-                        pyo3::impl_::extract_argument::FunctionArgumentHolder::INIT;
-                    let _ = <&mut PyPackage as pyo3::impl_::extract_argument::PyFunctionArgument<
-                        '_,
-                        '_,
-                        '_,
-                        false,
-                    >>::extract(
-                        bad_obj.as_any().as_borrowed(), &mut holder_mut
-                    );
+                {
+                    let entered = PyPackage::__enter__(inst.borrow(py));
+                    assert_eq!(entered.as_ptr(), inst.as_ptr());
                 }
+                let _mut_guard = inst.borrow_mut(py);
+                let bound = inst.bind(py);
+                assert!(bound.call_method0("to_bytes").is_err());
+                assert!(bound.getattr("properties").is_err());
+                assert!(bound.getattr("table_names").is_err());
+                assert!(bound.getattr("architecture").is_err());
+                assert!(bound.getattr("template").is_err());
+                assert!(bound.call_method0("__enter__").is_err());
+                assert!(bound
+                    .call_method1("__exit__", (py.None(), py.None(), py.None()))
+                    .is_err());
                 true
             }));
             assert!(!py_pkg.__exit__(None, None, None));
@@ -884,7 +865,7 @@ mod tests {
 
             // Python runtime module test with context manager
             let temp_dir = std::env::temp_dir().join("msi_py_pkg_ctx_test");
-            let _ = fs::create_dir_all(&temp_dir);
+            assert!(fs::create_dir_all(&temp_dir).is_ok());
             let saved_msi = temp_dir.join("saved.msi");
             let ext_dir = temp_dir.join("extracted");
             let bytes_vec = py_pkg.to_bytes(py).unwrap_or_default();
@@ -926,9 +907,18 @@ with m.Package.from_bytes(bytes(pkg_bytes)) as p:
 
 with m.Package.open(saved_msi) as p2:
     assert p2.get_property(\"ProductName\") == \"TestProduct\"
+
+for fn_call in (
+    lambda: m.Package.to_bytes(\"wrong\"),
+    lambda: m.Package.__exit__(\"wrong\", None, None, None),
+):
+    raised = False
+    try: fn_call()
+    except TypeError: raised = True
+    assert raised
 ";
             let ok = py.run(script, Some(&globals), None).is_ok();
-            let _ = fs::remove_dir_all(&temp_dir);
+            drop(fs::remove_dir_all(&temp_dir));
             ok
         })
     }

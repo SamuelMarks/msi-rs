@@ -368,6 +368,254 @@ pub fn validate_ice105(db: &LinkedDatabase) -> Option<IceReport> {
     None
 }
 
+/// ICE61: Validates `Upgrade.VersionMin` bounds against the package's `ProductVersion`.
+///
+/// # Arguments
+///
+/// * `db` - In-memory [`LinkedDatabase`] to inspect.
+///
+/// # Returns
+///
+/// `Some(IceReport)` if `Upgrade.VersionMin` exceeds `ProductVersion`, otherwise `None`.
+#[must_use]
+pub fn validate_ice61(db: &LinkedDatabase) -> Option<IceReport> {
+    use crate::package::ProductVersion;
+
+    let product_version_str =
+        db.get_records("Property")
+            .iter()
+            .find_map(|r| match (r.get(0), r.get(1)) {
+                (Some(FieldValue::String(p)), Some(FieldValue::String(v)))
+                    if p == "ProductVersion" =>
+                {
+                    Some(v.clone())
+                }
+                _ => None,
+            });
+
+    if let Some(p_ver_str) = product_version_str {
+        if let Ok(current_ver) = ProductVersion::parse(&p_ver_str) {
+            for r in db.get_records("Upgrade") {
+                if let Some(FieldValue::String(min_ver)) = r.get(1) {
+                    if let Ok(min_v) = ProductVersion::parse(min_ver) {
+                        if min_v > current_ver {
+                            return Some(
+                                IceReport::error(
+                                    "ICE61",
+                                    format!(
+                                        "Upgrade table VersionMin '{min_ver}' exceeds current ProductVersion '{p_ver_str}'"
+                                    ),
+                                )
+                                .with_table("Upgrade"),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Validates `_BoundFilePeArch` records against component bitness and package [`crate::database::summary_info::Architecture`].
+fn validate_ice80_bound_pe_arch(
+    db: &LinkedDatabase,
+    declared_arch: Option<crate::database::summary_info::Architecture>,
+    comp_bitness: &std::collections::HashMap<String, bool>,
+) -> Option<IceReport> {
+    use crate::database::summary_info::Architecture;
+
+    for r in db.get_records("_BoundFilePeArch") {
+        let file_id = r.get(0).map_or_else(String::new, ToString::to_string);
+        let comp_id = r.get(1).map_or_else(String::new, ToString::to_string);
+        let pe_arch_str = r.get(2).map_or_else(String::new, ToString::to_string);
+        let is_native = r.get(3) == Some(&FieldValue::Short(0));
+        let pe_arch = Architecture::parse(&pe_arch_str).unwrap_or(Architecture::X86);
+        if is_native && pe_arch.is_64bit() && comp_bitness.get(&comp_id) == Some(&false) {
+            return Some(
+                IceReport::error(
+                    "ICE80",
+                    format!(
+                        "64-bit native PE file '{file_id}' ('{pe_arch_str}') cannot be packaged inside 32-bit component '{comp_id}'"
+                    ),
+                )
+                .with_table("_BoundFilePeArch"),
+            );
+        }
+        let cross_64_mismatch = matches!(
+            (declared_arch, pe_arch),
+            (Some(Architecture::X64), Architecture::Arm64)
+                | (Some(Architecture::Arm64), Architecture::X64)
+        );
+        if is_native && cross_64_mismatch {
+            return Some(
+                IceReport::error(
+                    "ICE80",
+                    format!(
+                        "Native '{pe_arch_str}' PE file '{file_id}' in component '{comp_id}' is incompatible with package architecture"
+                    ),
+                )
+                .with_table("_BoundFilePeArch"),
+            );
+        }
+    }
+    None
+}
+
+/// ICE80: Validates 32/64-bit component attributes, folder references, `InstallerVersion`, and PE payloads.
+///
+/// # Arguments
+///
+/// * `db` - In-memory [`LinkedDatabase`] to inspect.
+///
+/// # Returns
+///
+/// `Some(IceReport)` if 32/64-bit architecture invariants are violated, otherwise `None`.
+#[must_use]
+pub fn validate_ice80(db: &LinkedDatabase) -> Option<IceReport> {
+    use crate::database::summary_info::{Architecture, TemplateSummary};
+    use std::collections::HashMap;
+
+    let mut declared_arch: Option<Architecture> = None;
+    let mut installer_version: Option<i32> = None;
+
+    for r in db.get_records("Property") {
+        let k = r.get(0).map_or_else(String::new, ToString::to_string);
+        let v = r.get(1).map_or_else(String::new, ToString::to_string);
+        if k == "SummaryTemplate" {
+            declared_arch = TemplateSummary::parse(&v).ok().map(|t| t.architecture);
+        } else if (k == "ProductPlatform" || k == "ModulePlatform" || k == "Platform")
+            && declared_arch.is_none()
+        {
+            declared_arch = Architecture::parse(&v).ok();
+        } else if k == "InstallerVersion" {
+            installer_version = v.trim().parse::<i32>().ok();
+        }
+    }
+
+    if let (Some(arch), Some(iv)) = (declared_arch, installer_version) {
+        let min_req = arch.min_installer_version();
+        if iv < min_req {
+            return Some(
+                IceReport::error(
+                    "ICE80",
+                    format!(
+                        "Package targeting '{}' requires InstallerVersion >= {min_req}, found {iv}",
+                        arch.as_wix_str()
+                    ),
+                )
+                .with_table("Property"),
+            );
+        }
+    }
+
+    let is_32bit_pkg = declared_arch.is_some_and(Architecture::is_32bit);
+    let mut comp_bitness: HashMap<String, bool> = HashMap::new();
+    for r in db.get_records("Component") {
+        let comp_id = r.get(0).map_or_else(String::new, ToString::to_string);
+        let dir_id = r.get(2).map_or_else(String::new, ToString::to_string);
+        let is_64 = matches!(r.get(3), Some(&FieldValue::Short(attr)) if (attr & 0x0100) != 0);
+        comp_bitness.insert(comp_id.clone(), is_64);
+
+        if is_32bit_pkg && is_64 {
+            return Some(
+                IceReport::error(
+                    "ICE80",
+                    format!("64-bit component '{comp_id}' cannot be present in a 32-bit package"),
+                )
+                .with_table("Component"),
+            );
+        }
+        if is_32bit_pkg && dir_id.ends_with("64Folder") {
+            return Some(
+                IceReport::error(
+                    "ICE80",
+                    format!(
+                        "Component '{comp_id}' in 32-bit package references 64-bit directory '{dir_id}'"
+                    ),
+                )
+                .with_table("Component"),
+            );
+        }
+    }
+
+    validate_ice80_bound_pe_arch(db, declared_arch, &comp_bitness)
+}
+
+/// Returns all 12 upgrade, assembly, patch, digital-signature, and 64-bit [`super::StandardIceRule`] definitions.
+///
+/// # Returns
+///
+/// Registered advanced [`super::StandardIceRule`] list.
+#[must_use]
+pub fn rules() -> Vec<super::StandardIceRule> {
+    use super::{IceCode, StandardIceRule};
+    vec![
+        StandardIceRule::new(
+            IceCode::new(25),
+            "Validates ModuleDependency and ModuleSignature version compatibility",
+            validate_ice25,
+        ),
+        StandardIceRule::new(
+            IceCode::new(61),
+            "Validates Upgrade table version ranges against current ProductVersion",
+            validate_ice61,
+        )
+        .as_core_link_rule(),
+        StandardIceRule::new(
+            IceCode::new(62),
+            "Validates IsolatedComponent shared/application component mappings",
+            validate_ice62,
+        ),
+        StandardIceRule::new(
+            IceCode::new(66),
+            "Warns when tables require higher InstallerVersion schema than declared",
+            validate_ice66,
+        ),
+        StandardIceRule::new(
+            IceCode::new(76),
+            "Verifies MsiDigitalSignature references valid MsiDigitalCertificate entries",
+            validate_ice76,
+        ),
+        StandardIceRule::new(
+            IceCode::new(80),
+            "Validates mixing 32-bit and 64-bit components, directories, and templates",
+            validate_ice80,
+        )
+        .as_core_link_rule(),
+        StandardIceRule::new(
+            IceCode::new(81),
+            "Warns on unreferenced MsiDigitalCertificate entries",
+            validate_ice81,
+        ),
+        StandardIceRule::new(
+            IceCode::new(83),
+            "Validates MsiAssembly and MsiAssemblyName references and attributes",
+            validate_ice83,
+        ),
+        StandardIceRule::new(
+            IceCode::new(94),
+            "Verifies non-advertised assembly components specify File_Manifest",
+            validate_ice94,
+        ),
+        StandardIceRule::new(
+            IceCode::new(97),
+            "Validates MsiAssemblyName Name/Value pairs are non-empty",
+            validate_ice97,
+        ),
+        StandardIceRule::new(
+            IceCode::new(98),
+            "Validates MsiPatchHeaders StreamRef identifiers",
+            validate_ice98,
+        ),
+        StandardIceRule::new(
+            IceCode::new(105),
+            "Validates patch sequencing metadata",
+            validate_ice105,
+        ),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

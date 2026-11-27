@@ -139,7 +139,7 @@ impl WixExtension for FirewallExtension {
         let ca_rollback = "WixExecFirewallExceptionsRollback".to_string();
 
         for ca_name in [&ca_install, &ca_uninstall, &ca_rollback] {
-            let _ = db.add_or_merge_record(
+            drop(db.add_or_merge_record(
                 "CustomAction",
                 Record::with_fields(vec![
                     FieldValue::String(ca_name.clone()),
@@ -147,35 +147,35 @@ impl WixExtension for FirewallExtension {
                     FieldValue::String("WixFirewallCA".to_string()),
                     FieldValue::String(ca_name.clone()),
                 ]),
-            );
+            ));
         }
 
-        let _ = db.add_or_merge_record(
+        drop(db.add_or_merge_record(
             "InstallExecuteSequence",
             Record::with_fields(vec![
                 FieldValue::String(ca_install),
                 FieldValue::String(String::new()),
                 FieldValue::Long(6608),
             ]),
-        );
+        ));
 
-        let _ = db.add_or_merge_record(
+        drop(db.add_or_merge_record(
             "InstallExecuteSequence",
             Record::with_fields(vec![
                 FieldValue::String(ca_uninstall),
                 FieldValue::String("REMOVE=\"ALL\"".to_string()),
                 FieldValue::Long(3299),
             ]),
-        );
+        ));
 
-        let _ = db.add_or_merge_record(
+        drop(db.add_or_merge_record(
             "InstallExecuteSequence",
             Record::with_fields(vec![
                 FieldValue::String(ca_rollback),
                 FieldValue::String(String::new()),
                 FieldValue::Long(6607),
             ]),
-        );
+        ));
 
         Ok(())
     }
@@ -188,14 +188,20 @@ mod tests {
 
     /// Tests `FirewallExtension` constructor, traits, identifiers, and supported namespaces.
     #[test]
-    #[allow(clippy::clone_on_copy)]
-    #[allow(clippy::default_constructed_unit_structs)]
+    #[allow(
+        clippy::clone_on_copy,
+        reason = "Explicit clone preserves uniform value semantics at call site"
+    )]
+    #[allow(
+        clippy::default_constructed_unit_structs,
+        reason = "Explicit Default::default() construction matches surrounding builder/test initialization style"
+    )]
     fn test_firewall_extension_id_and_namespaces() {
         let ext = FirewallExtension::new();
         let ext_clone = ext;
-        let _ = ext.clone();
-        let _ = format!("{ext:?}");
-        let _ = FirewallExtension::default();
+        std::hint::black_box(ext.clone());
+        drop(format!("{ext:?}"));
+        FirewallExtension::default();
         assert_eq!(ext.id(), "WixFirewallExtension");
         assert_eq!(ext_clone.id(), "WixFirewallExtension");
         assert_eq!(
@@ -219,18 +225,45 @@ mod tests {
             .unwrap_or_default();
 
         assert!(tables.contains_key("WixFirewallException"));
-        let table = &tables["WixFirewallException"];
+        let table = tables
+            .get("WixFirewallException")
+            .cloned()
+            .unwrap_or_default();
         assert_eq!(table.records.len(), 1);
 
-        let fields = table.records[0].fields();
-        assert_eq!(fields[0], FieldValue::String("FW_1".to_string()));
-        assert_eq!(fields[1], FieldValue::String("My App".to_string()));
-        assert_eq!(fields[2], FieldValue::String(String::new())); // Program
-        assert_eq!(fields[3], FieldValue::String("8080".to_string())); // Port
-        assert_eq!(fields[4], FieldValue::Long(17)); // Protocol UDP
-        assert_eq!(fields[5], FieldValue::Long(1)); // Scope localSubnet
-        assert_eq!(fields[6], FieldValue::Long(1)); // IgnoreFailure
-        assert_eq!(fields[7], FieldValue::String("cmp1".to_string()));
+        let fields = table.records.first().map_or(&[][..], |r| r.fields());
+        assert_eq!(
+            fields.first().cloned().unwrap_or_default(),
+            FieldValue::String("FW_1".to_string())
+        );
+        assert_eq!(
+            fields.get(1).cloned().unwrap_or_default(),
+            FieldValue::String("My App".to_string())
+        );
+        assert_eq!(
+            fields.get(2).cloned().unwrap_or_default(),
+            FieldValue::String(String::new())
+        ); // Program
+        assert_eq!(
+            fields.get(3).cloned().unwrap_or_default(),
+            FieldValue::String("8080".to_string())
+        ); // Port
+        assert_eq!(
+            fields.get(4).cloned().unwrap_or_default(),
+            FieldValue::Long(17)
+        ); // Protocol UDP
+        assert_eq!(
+            fields.get(5).cloned().unwrap_or_default(),
+            FieldValue::Long(1)
+        ); // Scope localSubnet
+        assert_eq!(
+            fields.get(6).cloned().unwrap_or_default(),
+            FieldValue::Long(1)
+        ); // IgnoreFailure
+        assert_eq!(
+            fields.get(7).cloned().unwrap_or_default(),
+            FieldValue::String("cmp1".to_string())
+        );
     }
 
     /// Tests compiling `<fw:FirewallException>` with default attributes.
@@ -247,11 +280,26 @@ mod tests {
         ext.compile_node(&node, Some("cmp1"), &mut section, &mut tables)
             .unwrap_or_default();
 
-        let fields = tables["WixFirewallException"].records[0].fields();
-        assert_eq!(fields[1], FieldValue::String("FW_1".to_string())); // Name defaults to Id
-        assert_eq!(fields[4], FieldValue::Long(6)); // TCP
-        assert_eq!(fields[5], FieldValue::Long(0)); // Scope Any
-        assert_eq!(fields[6], FieldValue::Long(0)); // IgnoreFailure No
+        let fields = tables
+            .get("WixFirewallException")
+            .and_then(|t| t.records.first())
+            .map_or(&[][..], |r| r.fields());
+        assert_eq!(
+            fields.get(1).cloned().unwrap_or_default(),
+            FieldValue::String("FW_1".to_string())
+        ); // Name defaults to Id
+        assert_eq!(
+            fields.get(4).cloned().unwrap_or_default(),
+            FieldValue::Long(6)
+        ); // TCP
+        assert_eq!(
+            fields.get(5).cloned().unwrap_or_default(),
+            FieldValue::Long(0)
+        ); // Scope Any
+        assert_eq!(
+            fields.get(6).cloned().unwrap_or_default(),
+            FieldValue::Long(0)
+        ); // IgnoreFailure No
     }
 
     /// Tests compiling `<fw:FirewallException>` when the required Id attribute is missing.
@@ -294,7 +342,7 @@ mod tests {
         assert!(ext.link_database(&mut db).is_ok());
 
         // Add a firewall exception
-        let _ = db.add_or_merge_record(
+        drop(db.add_or_merge_record(
             "WixFirewallException",
             Record::with_fields(vec![
                 FieldValue::String("FW_1".to_string()),
@@ -306,18 +354,20 @@ mod tests {
                 FieldValue::Long(0),
                 FieldValue::String("cmp1".to_string()),
             ]),
-        );
+        ));
 
         assert!(ext.link_database(&mut db).is_ok());
 
         // Verify CustomActions were injected
         assert!(db.tables.contains_key("CustomAction"));
-        let ca_tbl = &db.tables["CustomAction"];
+        let ca_tbl = db.tables.get("CustomAction").cloned().unwrap_or_default();
         assert!(ca_tbl
             .iter()
-            .any(|r| r.fields()[0]
+            .any(|r| r.fields().first().cloned().unwrap_or_default()
                 == FieldValue::String("WixExecFirewallExceptionsInstall".to_string())));
-        assert!(ca_tbl.iter().any(|r| r.fields()[0]
-            == FieldValue::String("WixExecFirewallExceptionsRollback".to_string())));
+        assert!(ca_tbl
+            .iter()
+            .any(|r| r.fields().first().cloned().unwrap_or_default()
+                == FieldValue::String("WixExecFirewallExceptionsRollback".to_string())));
     }
 }

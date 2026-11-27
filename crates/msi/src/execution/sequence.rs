@@ -58,7 +58,7 @@ mod tests {
         use std::collections::hash_map::DefaultHasher;
         use std::hash::Hash;
         let name: SequenceName = "InstallUISequence".into();
-        let _ = format!("{name:?}");
+        drop(format!("{name:?}"));
 
         let mut hasher = DefaultHasher::new();
         name.hash(&mut hasher);
@@ -67,7 +67,7 @@ mod tests {
         let status2 = status; // Copy
         assert_eq!(status, status2);
         assert_eq!(status.clone(), status2);
-        let _ = format!("{status:?}");
+        drop(format!("{status:?}"));
 
         assert_eq!(name.0, "InstallUISequence");
         assert_eq!(name.to_string(), "InstallUISequence");

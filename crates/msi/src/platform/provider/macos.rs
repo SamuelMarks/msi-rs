@@ -82,8 +82,8 @@ impl PlatformProvider for MacOsProvider {
         );
         if let Some(parent) = shortcut_path.parent() {
             if !parent.as_os_str().is_empty() {
-                let _ = std::fs::create_dir_all(parent);
-                let _ = std::fs::write(shortcut_path, bundle.generate_info_plist());
+                std::fs::create_dir_all(parent)?;
+                std::fs::write(shortcut_path, bundle.generate_info_plist())?;
             }
         }
         Ok(())
@@ -111,7 +111,10 @@ impl PlatformProvider for MacOsProvider {
 }
 
 #[cfg(test)]
-#[allow(clippy::redundant_clone)]
+#[allow(
+    clippy::redundant_clone,
+    reason = "Separate owned value retained across multiple independent test or state mutations"
+)]
 mod tests {
     use super::*;
 
@@ -120,31 +123,32 @@ mod tests {
     fn test_macos_provider_defaults() -> Result<(), MsiError> {
         let provider = MacOsProvider::new().clone();
 
-        assert_eq!(format!("{provider:?}"), "MacOsProvider");
-        assert_eq!(provider.os_name(), "macos");
+        crate::check_eq!(format!("{provider:?}"), "MacOsProvider");
+        crate::check_eq!(provider.os_name(), "macos");
 
         let read_res = provider.read_registry_string(0, "", "")?;
-        assert!(read_res.is_none());
+        crate::check!(read_res.is_none());
 
         provider.write_registry_string(2, "Software/MacApp", "Path", "/Applications/MacApp.app")?;
-        assert_eq!(
+        crate::check_eq!(
             provider
                 .read_registry_string(2, "Software/MacApp", "Path")?
                 .as_deref(),
             Some("/Applications/MacApp.app")
         );
 
-        assert!(!provider.service_exists("com.acme.daemon")?);
+        crate::check!(!provider.service_exists("com.acme.daemon")?);
         provider.register_service("com.acme.daemon");
-        assert!(provider.service_exists("com.acme.daemon")?);
+        crate::check!(provider.service_exists("com.acme.daemon")?);
 
         provider.create_shortcut(Path::new(""), Path::new(""))?;
+        provider.create_shortcut(Path::new(""), Path::new("bare.plist"))?;
 
         let temp_dir = tempfile::tempdir()?;
         let target = temp_dir.path().join("MacApp");
         let shortcut = temp_dir.path().join("MacApp.plist");
         provider.create_shortcut(&target, &shortcut)?;
-        assert!(shortcut.exists());
+        crate::check!(shortcut.exists());
         Ok(())
     }
 
@@ -154,12 +158,12 @@ mod tests {
         let provider = MacOsProvider::default();
         let app = Path::new("/Applications/TextEdit.app");
         provider.register_file_association(".txt", "txtfile", "Text File", app)?;
-        assert_eq!(
+        crate::check_eq!(
             provider.read_registry_string(0, ".txt", "")?.as_deref(),
             Some("txtfile")
         );
         provider.register_com_class("clsid", "context", Path::new("/lib/plugin.dylib"))?;
-        assert_eq!(
+        crate::check_eq!(
             provider
                 .read_registry_string(0, r"CLSID\clsid\context", "")?
                 .as_deref(),

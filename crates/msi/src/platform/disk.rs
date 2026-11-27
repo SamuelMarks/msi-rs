@@ -159,10 +159,9 @@ impl BlockDevice {
     /// Total sector count.
     #[must_use]
     pub const fn total_sectors(&self) -> u64 {
-        if self.sector_size == 0 {
-            0
-        } else {
-            self.size_bytes / (self.sector_size as u64)
+        match self.size_bytes.checked_div(self.sector_size as u64) {
+            Some(sectors) => sectors,
+            None => 0,
         }
     }
 
@@ -249,7 +248,7 @@ impl BlockDeviceScanner {
     ///
     /// # Returns
     ///
-    /// Computed `BlockDevice` value.
+    /// Populated [`BlockDevice`] descriptor read from the sysfs device directory.
     fn parse_sysfs_device(dev_dir: &Path, name: &str) -> BlockDevice {
         let kind = if name.starts_with("loop") {
             DeviceKind::Loopback
@@ -506,7 +505,7 @@ mod tests {
 
         let filtered = BlockDeviceScanner::filter_target_disks(&devices, Some(&live_path));
         assert_eq!(filtered.len(), 1);
-        assert_eq!(filtered[0].path, target.path);
+        assert_eq!(filtered.first().map(|v| &v.path), Some(&(target.path)));
 
         let filtered_no_live = BlockDeviceScanner::filter_target_disks(&devices, None);
         assert_eq!(filtered_no_live.len(), 2);
@@ -520,55 +519,58 @@ mod tests {
         let sda_queue = sda_dir.join("queue");
         let sda_device = sda_dir.join("device");
 
-        let _ = std::fs::create_dir_all(&sda_queue);
-        let _ = std::fs::create_dir_all(&sda_device);
+        drop(std::fs::create_dir_all(&sda_queue));
+        drop(std::fs::create_dir_all(&sda_device));
 
-        let _ = std::fs::write(sda_dir.join("size"), "209715200\n"); // 100 GiB
-        let _ = std::fs::write(sda_queue.join("logical_block_size"), "512\n");
-        let _ = std::fs::write(sda_dir.join("ro"), "0\n");
-        let _ = std::fs::write(sda_dir.join("removable"), "0\n");
-        let _ = std::fs::write(sda_device.join("model"), "MOCK DISK\n");
-        let _ = std::fs::write(sda_device.join("serial"), "MOCK123\n");
+        drop(std::fs::write(sda_dir.join("size"), "209715200\n")); // 100 GiB
+        drop(std::fs::write(
+            sda_queue.join("logical_block_size"),
+            "512\n",
+        ));
+        drop(std::fs::write(sda_dir.join("ro"), "0\n"));
+        drop(std::fs::write(sda_dir.join("removable"), "0\n"));
+        drop(std::fs::write(sda_device.join("model"), "MOCK DISK\n"));
+        drop(std::fs::write(sda_device.join("serial"), "MOCK123\n"));
 
         // Ramdisk to verify filtering of zram/ram
         let ram0_dir = temp_dir.join("ram0");
-        let _ = std::fs::create_dir_all(&ram0_dir);
+        drop(std::fs::create_dir_all(&ram0_dir));
         let zram0_dir = temp_dir.join("zram0");
-        let _ = std::fs::create_dir_all(&zram0_dir);
+        drop(std::fs::create_dir_all(&zram0_dir));
 
         // Loopback device
         let loop0_dir = temp_dir.join("loop0");
-        let _ = std::fs::create_dir_all(&loop0_dir);
+        drop(std::fs::create_dir_all(&loop0_dir));
 
         // Optical drive
         let sr0_dir = temp_dir.join("sr0");
-        let _ = std::fs::create_dir_all(&sr0_dir);
+        drop(std::fs::create_dir_all(&sr0_dir));
 
         // NVMe drive
         let nvme0_dir = temp_dir.join("nvme0n1");
-        let _ = std::fs::create_dir_all(&nvme0_dir);
+        drop(std::fs::create_dir_all(&nvme0_dir));
 
         // VirtIO drive
         let vda_dir = temp_dir.join("vda");
-        let _ = std::fs::create_dir_all(&vda_dir);
+        drop(std::fs::create_dir_all(&vda_dir));
 
         // Device with name fallback
         let named_dir = temp_dir.join("other_named");
         let named_device = named_dir.join("device");
-        let _ = std::fs::create_dir_all(&named_device);
-        let _ = std::fs::write(named_device.join("name"), "NAMED DEV\n");
+        drop(std::fs::create_dir_all(&named_device));
+        drop(std::fs::write(named_device.join("name"), "NAMED DEV\n"));
 
         // Device without model or name
         let unnamed_dir = temp_dir.join("other_unnamed");
-        let _ = std::fs::create_dir_all(&unnamed_dir);
+        drop(std::fs::create_dir_all(&unnamed_dir));
 
         // Symlink device to exercise read_link branch
         #[cfg(unix)]
         {
             let target_link = temp_dir.join("usb_target/usb1/1-1/1-1:1.0");
-            let _ = std::fs::create_dir_all(&target_link);
+            drop(std::fs::create_dir_all(&target_link));
             let sdb_link = temp_dir.join("sdb");
-            let _ = std::os::unix::fs::symlink(&target_link, &sdb_link);
+            drop(std::os::unix::fs::symlink(&target_link, &sdb_link));
         }
 
         let scan_res = BlockDeviceScanner::scan_sysfs(Some(&temp_dir));
@@ -576,16 +578,16 @@ mod tests {
         assert_eq!(scan_res.as_ref().map(Vec::is_empty), Ok(false));
 
         // Scan sysfs with None (tests default /sys/block path)
-        let _ = BlockDeviceScanner::scan_sysfs(None);
+        drop(BlockDeviceScanner::scan_sysfs(None));
 
         // Reading directory error (when block_dir is a file instead of a directory)
         let block_file = temp_dir.join("file_not_dir");
-        let _ = std::fs::write(&block_file, b"content");
+        drop(std::fs::write(&block_file, b"content"));
         let err_scan = BlockDeviceScanner::scan_sysfs(Some(&block_file));
         assert!(err_scan.is_err());
 
         // Clean up mock directory
-        let _ = std::fs::remove_dir_all(&temp_dir);
+        drop(std::fs::remove_dir_all(&temp_dir));
 
         // Non-existent directory returns empty list
         let nonexistent = temp_dir.join("nonexistent");

@@ -172,11 +172,11 @@ impl SourceList {
     ///
     /// # Arguments
     ///
-    /// * `unc` - The unc argument.
+    /// * `unc` - Windows UNC network share path (`\\server\share\...`).
     ///
     /// # Returns
     ///
-    /// Computed `PathBuf` value.
+    /// Resolved host [`PathBuf`] (native UNC path on Windows, or `/mnt/<server>/<share>` mount path on POSIX).
     fn map_unc_path(unc: &str) -> PathBuf {
         #[cfg(windows)]
         {
@@ -188,7 +188,10 @@ impl SourceList {
             let stripped = unc.strip_prefix(r"\\").unwrap_or(unc);
             let normalized = stripped.replace('\\', "/");
 
-            let base = ["/mnt/", "/tmp/msi_test_mnt/"][usize::from(cfg!(test))];
+            let base = ["/mnt/", "/tmp/msi_test_mnt/"]
+                .get(usize::from(cfg!(test)))
+                .copied()
+                .unwrap_or_default();
             PathBuf::from(format!("{base}{normalized}"))
         }
     }
@@ -200,12 +203,12 @@ mod tests {
 
     #[test]
     #[cfg(not(windows))]
-    fn test_network_source_resolution() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    fn test_network_source_resolution() -> Result<()> {
         use std::fs;
         let base_mnt = Path::new("/tmp/msi_test_mnt/");
-        assert!(fs::create_dir_all(base_mnt.join("myshare")).is_ok());
+        crate::check!(fs::create_dir_all(base_mnt.join("myshare")).is_ok());
         let test_file = base_mnt.join("myshare").join("test_file.txt");
-        assert!(fs::write(&test_file, "data").is_ok());
+        crate::check!(fs::write(&test_file, "data").is_ok());
 
         let mut list = SourceList {
             sources: Vec::new(),
@@ -217,7 +220,10 @@ mod tests {
         }));
 
         let res = list.resolve_file(Path::new("test_file.txt"), None::<fn(&str) -> bool>)?;
-        assert_eq!(res.file_name().ok_or("none")?, "test_file.txt");
+        crate::check_eq!(
+            res.file_name().and_then(|s| s.to_str()),
+            Some("test_file.txt")
+        );
         Ok(())
     }
 
@@ -229,25 +235,31 @@ mod tests {
         let list = SourceList::parse(r"C:\Local;\\Server\Share;https://example.com/msi;");
         assert_eq!(list.sources.len(), 3);
         assert_eq!(
-            list.sources[0],
-            SourcePath::Media(MediaSource {
-                base_path: PathBuf::from(r"C:\Local"),
-                disk_id: None,
-                volume_label: None,
-                disk_prompt: None,
-            })
+            list.sources.first(),
+            Some(
+                &(SourcePath::Media(MediaSource {
+                    base_path: PathBuf::from(r"C:\Local"),
+                    disk_id: None,
+                    volume_label: None,
+                    disk_prompt: None,
+                }))
+            )
         );
         assert_eq!(
-            list.sources[1],
-            SourcePath::Network(NetworkSource {
-                unc_path: r"\\Server\Share".to_string()
-            })
+            list.sources.get(1),
+            Some(
+                &(SourcePath::Network(NetworkSource {
+                    unc_path: r"\\Server\Share".to_string()
+                }))
+            )
         );
         assert_eq!(
-            list.sources[2],
-            SourcePath::Url(UrlSource {
-                url: "https://example.com/msi".to_string()
-            })
+            list.sources.get(2),
+            Some(
+                &(SourcePath::Url(UrlSource {
+                    url: "https://example.com/msi".to_string()
+                }))
+            )
         );
     }
 
@@ -264,10 +276,10 @@ mod tests {
     }
 
     #[test]
-    fn test_resolve_file_local() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    fn test_resolve_file_local() -> Result<()> {
         let dir = tempdir()?;
         let file_path = dir.path().join("test.cab");
-        assert!(fs::write(&file_path, "dummy data").is_ok());
+        crate::check!(fs::write(&file_path, "dummy data").is_ok());
 
         let list = SourceList {
             sources: vec![SourcePath::Media(MediaSource {
@@ -280,15 +292,15 @@ mod tests {
         };
 
         let resolved = list.resolve_file(Path::new("test.cab"), None::<fn(&str) -> bool>)?;
-        assert_eq!(resolved, file_path);
+        crate::check_eq!(resolved, file_path);
         Ok(())
     }
 
     #[test]
-    fn test_resolve_file_last_used() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    fn test_resolve_file_last_used() -> Result<()> {
         let dir = tempdir()?;
         let file_path = dir.path().join("test.cab");
-        assert!(fs::write(&file_path, "dummy data").is_ok());
+        crate::check!(fs::write(&file_path, "dummy data").is_ok());
 
         let list = SourceList {
             sources: vec![],
@@ -301,12 +313,12 @@ mod tests {
         };
 
         let resolved = list.resolve_file(Path::new("test.cab"), None::<fn(&str) -> bool>)?;
-        assert_eq!(resolved, file_path);
+        crate::check_eq!(resolved, file_path);
         Ok(())
     }
 
     #[test]
-    fn test_resolve_file_prompt_retry() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    fn test_resolve_file_prompt_retry() -> Result<()> {
         let dir = tempdir()?;
         let file_path = dir.path().join("delayed.cab");
 
@@ -320,19 +332,23 @@ mod tests {
             last_used: None,
         };
 
-        let mut prompt_count = 0;
+        let mut prompt_count: usize = 0;
+        let mut saw_delayed_msg = true;
+        let mut write_ok = true;
         let callback = |msg: &str| -> bool {
-            assert!(msg.contains("delayed.cab"));
-            prompt_count += 1;
+            saw_delayed_msg &= msg.contains("delayed.cab");
+            prompt_count = prompt_count.saturating_add(1);
             if prompt_count == 2 {
                 // Simulate user inserting disk on 2nd prompt
-                assert!(fs::write(&file_path, "delayed data").is_ok());
+                write_ok &= fs::write(&file_path, "delayed data").is_ok();
             }
             true // keep retrying, or exit loop if found
         };
 
         let resolved = list.resolve_file(Path::new("delayed.cab"), Some(callback));
-        assert!(resolved.is_ok());
+        crate::check!(saw_delayed_msg);
+        crate::check!(write_ok);
+        crate::check!(resolved.is_ok());
 
         // Do another resolution for abort
         let temp2 = tempdir()?;
@@ -344,19 +360,21 @@ mod tests {
             disk_prompt: Some(String::new()),
         }));
 
-        let mut prompt_count2 = 0;
+        let mut prompt_count2: usize = 0;
+        let mut saw_abort_msg = true;
         let callback2 = |msg: &str| -> bool {
-            assert!(msg.contains("abort.cab"));
-            prompt_count2 += 1;
+            saw_abort_msg &= msg.contains("abort.cab");
+            prompt_count2 = prompt_count2.saturating_add(1);
             prompt_count2 < 2
         };
         let resolved2 = list2.resolve_file(Path::new("abort.cab"), Some(callback2));
-        assert!(resolved2.is_err());
+        crate::check!(saw_abort_msg);
+        crate::check!(resolved2.is_err());
         Ok(())
     }
 
     #[test]
-    fn test_resolve_file_prompt_cancel() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    fn test_resolve_file_prompt_cancel() -> Result<()> {
         let dir = tempdir()?;
 
         let list = SourceList {
@@ -374,7 +392,7 @@ mod tests {
         };
 
         let res = list.resolve_file(Path::new("missing.cab"), Some(callback));
-        assert!(res
+        crate::check!(res
             .err()
             .unwrap_or_default()
             .to_string()
@@ -402,10 +420,10 @@ mod source_resiliency_additional_tests {
     }
 
     #[test]
-    fn test_resolve_file_last_used() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    fn test_resolve_file_last_used() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let file_path = temp.path().join("last_used.txt");
-        assert!(std::fs::write(&file_path, "data").is_ok());
+        crate::check!(std::fs::write(&file_path, "data").is_ok());
 
         let mut list = SourceList::parse(temp.path().to_str().unwrap_or(""));
         list.last_used = Some(SourcePath::Media(MediaSource {
@@ -416,11 +434,11 @@ mod source_resiliency_additional_tests {
         }));
 
         let resolved = list.resolve_file(Path::new("last_used.txt"), None::<fn(&str) -> bool>)?;
-        assert_eq!(resolved, file_path);
+        crate::check_eq!(resolved, file_path);
 
         let res_missing =
             list.resolve_file(Path::new("does_not_exist.txt"), None::<fn(&str) -> bool>);
-        assert!(res_missing.is_err());
+        crate::check!(res_missing.is_err());
 
         let callback2_called = std::cell::Cell::new(false);
         let callback2 = |_: &str| -> bool {
@@ -428,9 +446,9 @@ mod source_resiliency_additional_tests {
             false
         };
         let resolved2 = list.resolve_file(Path::new("last_used.txt"), Some(&callback2))?;
-        assert_eq!(resolved2, file_path);
+        crate::check_eq!(resolved2, file_path);
         // callback should not be called because last_used works
-        assert!(!callback2_called.get());
+        crate::check!(!callback2_called.get());
 
         // Add a media source to trigger the prompt loop
         list.sources.push(SourcePath::Media(MediaSource {
@@ -440,8 +458,8 @@ mod source_resiliency_additional_tests {
             disk_prompt: Some(String::new()),
         }));
 
-        let _ = list.resolve_file(Path::new("trigger_false.txt"), Some(&callback2));
-        assert!(callback2_called.get());
+        drop(list.resolve_file(Path::new("trigger_false.txt"), Some(&callback2)));
+        crate::check!(callback2_called.get());
 
         // Add a media source to trigger the prompt loop
         list.sources.push(SourcePath::Media(MediaSource {
@@ -456,29 +474,29 @@ mod source_resiliency_additional_tests {
             callback3_called = true;
             false
         };
-        let _ = list.resolve_file(Path::new("last_used.txt"), Some(&mut callback3));
-        let _ = list.resolve_file(Path::new("trigger_false.txt"), Some(&mut callback3));
-        assert!(callback3_called);
+        drop(list.resolve_file(Path::new("last_used.txt"), Some(&mut callback3)));
+        drop(list.resolve_file(Path::new("trigger_false.txt"), Some(&mut callback3)));
+        crate::check!(callback3_called);
 
         // Also exercise Media source found & Network source found with None::<fn(&str) -> bool>
         list.last_used = None;
         let resolved_none_cb =
             list.resolve_file(Path::new("last_used.txt"), None::<fn(&str) -> bool>)?;
-        assert_eq!(resolved_none_cb, file_path);
+        crate::check_eq!(resolved_none_cb, file_path);
 
         #[cfg(not(windows))]
         {
             let mnt_dir = PathBuf::from("/tmp/msi_test_mnt/srv_none/share_none");
-            let _ = std::fs::create_dir_all(&mnt_dir);
+            drop(std::fs::create_dir_all(&mnt_dir));
             let net_file = mnt_dir.join("net_found.txt");
-            let _ = std::fs::write(&net_file, "net");
+            drop(std::fs::write(&net_file, "net"));
             list.sources.push(SourcePath::Network(NetworkSource {
                 unc_path: r"\\srv_none\share_none".to_string(),
             }));
             let resolved_net_none =
                 list.resolve_file(Path::new("net_found.txt"), None::<fn(&str) -> bool>)?;
-            assert_eq!(resolved_net_none, net_file);
-            let _ = std::fs::remove_dir_all("/tmp/msi_test_mnt/srv_none");
+            crate::check_eq!(resolved_net_none, net_file);
+            drop(std::fs::remove_dir_all("/tmp/msi_test_mnt/srv_none"));
         }
 
         {
@@ -488,13 +506,13 @@ mod source_resiliency_additional_tests {
                 FN_PTR_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0
             }
             let cb_ptr: fn(&str) -> bool = fn_ptr_retry_then_cancel;
-            let _ = list.resolve_file(Path::new("missing_fn_ptr.txt"), Some(cb_ptr));
+            drop(list.resolve_file(Path::new("missing_fn_ptr.txt"), Some(cb_ptr)));
         }
         Ok(())
     }
 
     #[test]
-    fn test_resolve_file_prompt_abort() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    fn test_resolve_file_prompt_abort() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let list = SourceList::parse(temp.path().to_str().unwrap_or(""));
 
@@ -509,17 +527,19 @@ mod source_resiliency_additional_tests {
         };
 
         let res = list.resolve_file(Path::new("missing.txt"), Some(callback));
-        assert!(res.is_err());
-        assert_eq!(prompt_count, 2);
+        crate::check!(res.is_err());
+        crate::check_eq!(prompt_count, 2);
         Ok(())
     }
 
     #[test]
-    fn test_source_list_cache() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    fn test_source_list_cache() {
         let cache = source_list_cache();
-        let is_empty = cache.read()?.is_empty();
+        let is_empty = cache
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty();
         assert!(is_empty);
-        Ok(())
     }
 
     #[test]
@@ -532,23 +552,23 @@ mod source_resiliency_additional_tests {
         };
         let ms2 = ms.clone();
         assert_eq!(ms, ms2);
-        let _ = format!("{ms:?}");
+        drop(format!("{ms:?}"));
 
         let ns = NetworkSource {
             unc_path: "\\\\server\\share".to_string(),
         };
-        let _ = format!("{ns:?}");
+        drop(format!("{ns:?}"));
 
         let us = UrlSource {
             url: "http://example.com".to_string(),
         };
-        let _ = format!("{us:?}");
+        drop(format!("{us:?}"));
 
         let sp = SourcePath::Media(ms);
-        let _ = format!("{sp:?}");
+        drop(format!("{sp:?}"));
 
         let sl = SourceList::default();
-        let _ = format!("{sl:?}");
+        drop(format!("{sl:?}"));
     }
 }
 
@@ -624,5 +644,9 @@ mod source_resiliency_exhaustive_derives {
         assert_eq!(list_a, list_a.clone());
         assert_ne!(list_a, list_b);
         assert!(!format!("{list_a:?}").is_empty(), "format check");
+
+        let parsed_http =
+            SourceList::parse("http://mirror.example.com/pkg;https://sec.example.com/pkg");
+        assert_eq!(parsed_http.sources.len(), 2);
     }
 }

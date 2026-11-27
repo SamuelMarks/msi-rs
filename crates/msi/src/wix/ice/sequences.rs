@@ -653,6 +653,142 @@ pub fn validate_ice78(db: &LinkedDatabase) -> Option<IceReport> {
     None
 }
 
+/// ICE20: Verifies standard action ordering (`InstallInitialize` < `InstallFinalize`, `CostInitialize` < `CostFinalize`).
+///
+/// # Arguments
+///
+/// * `db` - In-memory [`LinkedDatabase`] to inspect.
+///
+/// # Returns
+///
+/// `Some(IceReport)` if standard execute sequence pairs are inverted, otherwise `None`.
+#[must_use]
+pub fn validate_ice20(db: &LinkedDatabase) -> Option<IceReport> {
+    let mut action_orders: HashMap<&str, i16> = HashMap::new();
+    for r in db.get_records("InstallExecuteSequence") {
+        if let (Some(FieldValue::String(act)), Some(&FieldValue::Short(seq))) = (r.get(0), r.get(2))
+        {
+            action_orders.insert(act.as_str(), seq);
+        }
+    }
+
+    if let (Some(&init_seq), Some(&fin_seq)) = (
+        action_orders.get("InstallInitialize"),
+        action_orders.get("InstallFinalize"),
+    ) {
+        if init_seq >= fin_seq {
+            return Some(
+                IceReport::error(
+                    "ICE20",
+                    format!(
+                        "InstallInitialize ({init_seq}) must precede InstallFinalize ({fin_seq})"
+                    ),
+                )
+                .with_table("InstallExecuteSequence"),
+            );
+        }
+    }
+
+    if let (Some(&cinit_seq), Some(&cfin_seq)) = (
+        action_orders.get("CostInitialize"),
+        action_orders.get("CostFinalize"),
+    ) {
+        if cinit_seq >= cfin_seq {
+            return Some(
+                IceReport::error(
+                    "ICE20",
+                    format!("CostInitialize ({cinit_seq}) must precede CostFinalize ({cfin_seq})"),
+                )
+                .with_table("InstallExecuteSequence"),
+            );
+        }
+    }
+    None
+}
+
+/// Returns all 14 sequence and custom-action [`super::StandardIceRule`] definitions.
+///
+/// # Returns
+///
+/// Registered sequence/custom-action [`super::StandardIceRule`] list.
+#[must_use]
+pub fn rules() -> Vec<super::StandardIceRule> {
+    use super::{IceCode, StandardIceRule};
+    vec![
+        StandardIceRule::new(
+            IceCode::new(11),
+            "Verifies nested installer execution contexts and concurrency",
+            validate_ice11,
+        ),
+        StandardIceRule::new(
+            IceCode::new(12),
+            "Validates custom action target existence",
+            validate_ice12,
+        ),
+        StandardIceRule::new(
+            IceCode::new(20),
+            "Verifies standard action execution order in sequence tables",
+            validate_ice20,
+        )
+        .as_core_link_rule(),
+        StandardIceRule::new(
+            IceCode::new(26),
+            "Validates standard actions permitted in InstallExecuteSequence",
+            validate_ice26,
+        ),
+        StandardIceRule::new(
+            IceCode::new(27),
+            "Validates sequence order invariants across InstallExecuteSequence",
+            validate_ice27,
+        ),
+        StandardIceRule::new(
+            IceCode::new(28),
+            "Verifies ForceReboot / ResolveSource placement relative to InstallInitialize",
+            validate_ice28,
+        ),
+        StandardIceRule::new(
+            IceCode::new(42),
+            "Validates InprocHandler / Class context combinations",
+            validate_ice42,
+        ),
+        StandardIceRule::new(
+            IceCode::new(63),
+            "Validates RemoveExistingProducts scheduling boundaries",
+            validate_ice63,
+        ),
+        StandardIceRule::new(
+            IceCode::new(67),
+            "Verifies non-advertised shortcuts target components installed locally",
+            validate_ice67,
+        ),
+        StandardIceRule::new(
+            IceCode::new(68),
+            "Validates CustomAction Type bitflags against valid execution flags",
+            validate_ice68,
+        ),
+        StandardIceRule::new(
+            IceCode::new(72),
+            "Verifies only built-in standard actions appear in AdvtExecuteSequence",
+            validate_ice72,
+        ),
+        StandardIceRule::new(
+            IceCode::new(75),
+            "Verifies CustomAction Type 51/35 source property actions precede CostInitialize",
+            validate_ice75,
+        ),
+        StandardIceRule::new(
+            IceCode::new(77),
+            "Verifies in-script deferred custom actions are scheduled between InstallInitialize and InstallFinalize",
+            validate_ice77,
+        ),
+        StandardIceRule::new(
+            IceCode::new(78),
+            "Verifies AdvtExecuteSequence excludes disallowed actions",
+            validate_ice78,
+        ),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -720,13 +856,12 @@ mod tests {
         assert_eq!(entry, entry.clone());
         let entry_dbg = format!("{entry:?}");
         assert!(entry_dbg.contains("SequenceEntry"));
-        #[allow(clippy::redundant_clone)]
         let graph_clone = graph.clone();
         assert_eq!(graph.entries, graph_clone.entries);
         let graph_dbg = format!("{graph:?}");
         assert!(graph_dbg.contains("SequenceGraph"));
         let default_graph = SequenceGraph::default();
-        assert!(default_graph.entries.is_empty());
+        assert_eq!(default_graph.entries.len(), 0);
     }
 
     #[test]
@@ -827,104 +962,48 @@ mod tests {
         assert!(validate_ice11(&db_good).is_none());
     }
 
+    /// Tests `ICE12` `CustomAction` `File`/`Property` target existence validation.
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn test_ice12_custom_action_targets() {
-        let mut db = make_test_db();
-        db.add_record(
-            "CustomAction",
-            Record::with_fields(vec![
-                FieldValue::String("RunExe".to_string()),
-                FieldValue::Short(17), // File type 17
-                FieldValue::String("missing.exe".to_string()),
-                FieldValue::String(String::new()),
-            ]),
-        );
-        db.add_record(
-            "File",
-            Record::with_fields(vec![FieldValue::String("existing.exe".to_string())]),
-        );
+        for (act, ty, src, tbl, existing) in [
+            ("RunExe", 17, "missing.exe", "File", "existing.exe"),
+            ("SetProp", 18, "MISSING_PROP", "Property", "EXISTING_PROP"),
+            ("SetProp22", 22, "MISSING_PROP", "Property", "EXISTING_PROP"),
+            ("RunFile21", 21, "missing.exe", "File", "existing.exe"),
+        ] {
+            let mut db = make_test_db();
+            db.add_record(
+                "CustomAction",
+                Record::with_fields(vec![
+                    FieldValue::String(act.to_string()),
+                    FieldValue::Short(ty),
+                    FieldValue::String(src.to_string()),
+                    FieldValue::String(String::new()),
+                ]),
+            );
+            db.add_record(
+                tbl,
+                Record::with_fields(vec![FieldValue::String(existing.to_string())]),
+            );
+            assert!(validate_ice12(&db).is_some());
+        }
 
-        assert!(validate_ice12(&db).is_some());
-
-        // Missing Property target for type 18 and 22
-        let mut db_prop = make_test_db();
-        db_prop.add_record(
-            "CustomAction",
-            Record::with_fields(vec![
-                FieldValue::String("SetProp".to_string()),
-                FieldValue::Short(18),
-                FieldValue::String("MISSING_PROP".to_string()),
-                FieldValue::String("val".to_string()),
-            ]),
-        );
-        db_prop.add_record(
-            "Property",
-            Record::with_fields(vec![FieldValue::String("EXISTING_PROP".to_string())]),
-        );
-        assert!(validate_ice12(&db_prop).is_some());
-
-        let mut db_prop22 = make_test_db();
-        db_prop22.add_record(
-            "CustomAction",
-            Record::with_fields(vec![
-                FieldValue::String("SetProp22".to_string()),
-                FieldValue::Short(22),
-                FieldValue::String("MISSING_PROP".to_string()),
-                FieldValue::String("val".to_string()),
-            ]),
-        );
-        db_prop22.add_record(
-            "Property",
-            Record::with_fields(vec![FieldValue::String("EXISTING_PROP".to_string())]),
-        );
-        assert!(validate_ice12(&db_prop22).is_some());
-
-        let mut db_file21 = make_test_db();
-        db_file21.add_record(
-            "CustomAction",
-            Record::with_fields(vec![
-                FieldValue::String("RunFile21".to_string()),
-                FieldValue::Short(21),
-                FieldValue::String("missing.exe".to_string()),
-                FieldValue::String(String::new()),
-            ]),
-        );
-        db_file21.add_record(
-            "File",
-            Record::with_fields(vec![FieldValue::String("existing.exe".to_string())]),
-        );
-        assert!(validate_ice12(&db_file21).is_some());
-
-        // Good cases: files and properties match, other CA types, empty tables, non-string records
         let mut db_good = make_test_db();
-        db_good.add_record(
-            "CustomAction",
-            Record::with_fields(vec![
-                FieldValue::String("RunExe".to_string()),
-                FieldValue::Short(17),
-                FieldValue::String("existing.exe".to_string()),
-                FieldValue::String(String::new()),
-            ]),
-        );
-        db_good.add_record(
-            "CustomAction",
-            Record::with_fields(vec![
-                FieldValue::String("SetProp".to_string()),
-                FieldValue::Short(18),
-                FieldValue::String("EXISTING_PROP".to_string()),
-                FieldValue::String("val".to_string()),
-            ]),
-        );
-        db_good.add_record(
-            "CustomAction",
-            Record::with_fields(vec![
-                FieldValue::String("DllAction".to_string()),
-                FieldValue::Short(1),
-                FieldValue::String("my.dll".to_string()),
-                FieldValue::String("Entry".to_string()),
-            ]),
-        );
+        for (act, ty, src, tgt) in [
+            ("RunExe", 17, "existing.exe", ""),
+            ("SetProp", 18, "EXISTING_PROP", "val"),
+            ("DllAction", 1, "my.dll", "Entry"),
+        ] {
+            db_good.add_record(
+                "CustomAction",
+                Record::with_fields(vec![
+                    FieldValue::String(act.to_string()),
+                    FieldValue::Short(ty),
+                    FieldValue::String(src.to_string()),
+                    FieldValue::String(tgt.to_string()),
+                ]),
+            );
+        }
         db_good.add_record(
             "File",
             Record::with_fields(vec![FieldValue::String("existing.exe".to_string())]),
@@ -1057,154 +1136,66 @@ mod tests {
         assert!(validate_ice26(&db_no_init).is_none());
     }
 
+    /// Tests `ICE27` costing sequence order (`CostInitialize` < `FileCost` < `CostFinalize`).
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn test_ice27_sequence_continuity() {
-        let mut db = make_test_db();
-        db.add_record(
-            "InstallUISequence",
-            Record::with_fields(vec![
-                FieldValue::String("FileCost".to_string()),
-                FieldValue::Null,
-                FieldValue::Short(800),
-            ]),
-        );
-        db.add_record(
-            "InstallUISequence",
-            Record::with_fields(vec![
-                FieldValue::String("CostInitialize".to_string()),
-                FieldValue::Null,
-                FieldValue::Short(900),
-            ]),
-        );
-        assert!(validate_ice27(&db).is_some());
+        for (tbl, entries) in [
+            (
+                "InstallUISequence",
+                &[("FileCost", 800i16), ("CostInitialize", 900)][..],
+            ),
+            (
+                "InstallUISequence",
+                &[
+                    ("CostInitialize", 800),
+                    ("FileCost", 1000),
+                    ("CostFinalize", 900),
+                ][..],
+            ),
+            (
+                "InstallExecuteSequence",
+                &[("CostInitialize", 1000), ("FileCost", 900)][..],
+            ),
+            (
+                "InstallExecuteSequence",
+                &[
+                    ("CostInitialize", 800),
+                    ("FileCost", 1000),
+                    ("CostFinalize", 900),
+                ][..],
+            ),
+        ] {
+            let mut db = make_test_db();
+            for &(act, seq) in entries {
+                db.add_record(
+                    tbl,
+                    Record::with_fields(vec![
+                        FieldValue::String(act.to_string()),
+                        FieldValue::Null,
+                        FieldValue::Short(seq),
+                    ]),
+                );
+            }
+            assert!(validate_ice27(&db).is_some());
+        }
 
-        // UI sequence: FileCost >= CostFinalize
-        let mut db_ui_fin = make_test_db();
-        db_ui_fin.add_record(
-            "InstallUISequence",
-            Record::with_fields(vec![
-                FieldValue::String("CostInitialize".to_string()),
-                FieldValue::Null,
-                FieldValue::Short(800),
-            ]),
-        );
-        db_ui_fin.add_record(
-            "InstallUISequence",
-            Record::with_fields(vec![
-                FieldValue::String("FileCost".to_string()),
-                FieldValue::Null,
-                FieldValue::Short(1000),
-            ]),
-        );
-        db_ui_fin.add_record(
-            "InstallUISequence",
-            Record::with_fields(vec![
-                FieldValue::String("CostFinalize".to_string()),
-                FieldValue::Null,
-                FieldValue::Short(900),
-            ]),
-        );
-        assert!(validate_ice27(&db_ui_fin).is_some());
-
-        // Execute sequence: CostInitialize >= FileCost
-        let mut db_ex_init = make_test_db();
-        db_ex_init.add_record(
-            "InstallExecuteSequence",
-            Record::with_fields(vec![
-                FieldValue::String("CostInitialize".to_string()),
-                FieldValue::Null,
-                FieldValue::Short(1000),
-            ]),
-        );
-        db_ex_init.add_record(
-            "InstallExecuteSequence",
-            Record::with_fields(vec![
-                FieldValue::String("FileCost".to_string()),
-                FieldValue::Null,
-                FieldValue::Short(900),
-            ]),
-        );
-        assert!(validate_ice27(&db_ex_init).is_some());
-
-        // Execute sequence: FileCost >= CostFinalize
-        let mut db_ex_fin = make_test_db();
-        db_ex_fin.add_record(
-            "InstallExecuteSequence",
-            Record::with_fields(vec![
-                FieldValue::String("CostInitialize".to_string()),
-                FieldValue::Null,
-                FieldValue::Short(800),
-            ]),
-        );
-        db_ex_fin.add_record(
-            "InstallExecuteSequence",
-            Record::with_fields(vec![
-                FieldValue::String("FileCost".to_string()),
-                FieldValue::Null,
-                FieldValue::Short(1000),
-            ]),
-        );
-        db_ex_fin.add_record(
-            "InstallExecuteSequence",
-            Record::with_fields(vec![
-                FieldValue::String("CostFinalize".to_string()),
-                FieldValue::Null,
-                FieldValue::Short(900),
-            ]),
-        );
-        assert!(validate_ice27(&db_ex_fin).is_some());
-
-        // Good cases
         let mut db_good = make_test_db();
-        db_good.add_record(
-            "InstallUISequence",
-            Record::with_fields(vec![
-                FieldValue::String("CostInitialize".to_string()),
-                FieldValue::Null,
-                FieldValue::Short(800),
-            ]),
-        );
-        db_good.add_record(
-            "InstallUISequence",
-            Record::with_fields(vec![
-                FieldValue::String("FileCost".to_string()),
-                FieldValue::Null,
-                FieldValue::Short(900),
-            ]),
-        );
-        db_good.add_record(
-            "InstallUISequence",
-            Record::with_fields(vec![
-                FieldValue::String("CostFinalize".to_string()),
-                FieldValue::Null,
-                FieldValue::Short(1000),
-            ]),
-        );
-        db_good.add_record(
-            "InstallExecuteSequence",
-            Record::with_fields(vec![
-                FieldValue::String("CostInitialize".to_string()),
-                FieldValue::Null,
-                FieldValue::Short(800),
-            ]),
-        );
-        db_good.add_record(
-            "InstallExecuteSequence",
-            Record::with_fields(vec![
-                FieldValue::String("FileCost".to_string()),
-                FieldValue::Null,
-                FieldValue::Short(900),
-            ]),
-        );
-        db_good.add_record(
-            "InstallExecuteSequence",
-            Record::with_fields(vec![
-                FieldValue::String("CostFinalize".to_string()),
-                FieldValue::Null,
-                FieldValue::Short(1000),
-            ]),
-        );
+        for tbl in ["InstallUISequence", "InstallExecuteSequence"] {
+            for (act, seq) in [
+                ("CostInitialize", 800),
+                ("FileCost", 900),
+                ("CostFinalize", 1000),
+            ] {
+                db_good.add_record(
+                    tbl,
+                    Record::with_fields(vec![
+                        FieldValue::String(act.to_string()),
+                        FieldValue::Null,
+                        FieldValue::Short(seq),
+                    ]),
+                );
+            }
+        }
         assert!(validate_ice27(&db_good).is_none());
     }
 
@@ -1599,115 +1590,61 @@ mod tests {
         assert!(validate_ice72(&db_empty).is_none());
     }
 
+    /// Tests `ICE75` immediate state-modifying `CustomAction` detection.
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn test_ice75_modifying_immediate_action() {
-        let mut db = make_test_db();
-        db.add_record(
-            "CustomAction",
-            Record::with_fields(vec![
-                FieldValue::String("CreateState".to_string()),
-                FieldValue::Short(1), // Immediate (not deferred 0x400)
-                FieldValue::String("Bin".to_string()),
-                FieldValue::String("CreateFilesNow".to_string()),
-            ]),
-        );
-        db.add_record(
-            "InstallExecuteSequence",
-            Record::with_fields(vec![
-                FieldValue::String("CreateState".to_string()),
-                FieldValue::Null,
-                FieldValue::Short(2000),
-            ]),
-        );
-        assert!(validate_ice75(&db).is_some());
+        for (act, tgt) in [
+            ("CreateState", "CreateFilesNow"),
+            ("DeleteState", "DeleteRegistryKey"),
+            ("InstallState", "InstallCert"),
+        ] {
+            let mut db = make_test_db();
+            db.add_record(
+                "CustomAction",
+                Record::with_fields(vec![
+                    FieldValue::String(act.to_string()),
+                    FieldValue::Short(1),
+                    FieldValue::String("Bin".to_string()),
+                    FieldValue::String(tgt.to_string()),
+                ]),
+            );
+            db.add_record(
+                "InstallExecuteSequence",
+                Record::with_fields(vec![
+                    FieldValue::String(act.to_string()),
+                    FieldValue::Null,
+                    FieldValue::Short(2000),
+                ]),
+            );
+            assert!(validate_ice75(&db).is_some());
+        }
 
-        // Variations: target with "delete" or "install"
-        let mut db_del = make_test_db();
-        db_del.add_record(
-            "CustomAction",
-            Record::with_fields(vec![
-                FieldValue::String("DeleteState".to_string()),
-                FieldValue::Short(1),
-                FieldValue::String("Bin".to_string()),
-                FieldValue::String("DeleteRegistryKey".to_string()),
-            ]),
-        );
-        db_del.add_record(
-            "InstallExecuteSequence",
-            Record::with_fields(vec![
-                FieldValue::String("DeleteState".to_string()),
-                FieldValue::Null,
-                FieldValue::Short(2000),
-            ]),
-        );
-        assert!(validate_ice75(&db_del).is_some());
-
-        let mut db_inst = make_test_db();
-        db_inst.add_record(
-            "CustomAction",
-            Record::with_fields(vec![
-                FieldValue::String("InstallState".to_string()),
-                FieldValue::Short(1),
-                FieldValue::String("Bin".to_string()),
-                FieldValue::String("InstallCert".to_string()),
-            ]),
-        );
-        db_inst.add_record(
-            "InstallExecuteSequence",
-            Record::with_fields(vec![
-                FieldValue::String("InstallState".to_string()),
-                FieldValue::Null,
-                FieldValue::Short(2000),
-            ]),
-        );
-        assert!(validate_ice75(&db_inst).is_some());
-
-        // Good cases: marked deferred (0x400), not modifying, not sequenced in InstallExecuteSequence
         let mut db_good = make_test_db();
-        db_good.add_record(
-            "CustomAction",
-            Record::with_fields(vec![
-                FieldValue::String("DeferredMod".to_string()),
-                FieldValue::Short(0x0401),
-                FieldValue::String("Bin".to_string()),
-                FieldValue::String("CreateFilesNow".to_string()),
-            ]),
-        );
-        db_good.add_record(
-            "CustomAction",
-            Record::with_fields(vec![
-                FieldValue::String("ReadAction".to_string()),
-                FieldValue::Short(1),
-                FieldValue::String("Bin".to_string()),
-                FieldValue::String("QuerySystemStatus".to_string()),
-            ]),
-        );
-        db_good.add_record(
-            "CustomAction",
-            Record::with_fields(vec![
-                FieldValue::String("UnsequencedMod".to_string()),
-                FieldValue::Short(1),
-                FieldValue::String("Bin".to_string()),
-                FieldValue::String("DeleteFiles".to_string()),
-            ]),
-        );
-        db_good.add_record(
-            "InstallExecuteSequence",
-            Record::with_fields(vec![
-                FieldValue::String("DeferredMod".to_string()),
-                FieldValue::Null,
-                FieldValue::Short(2000),
-            ]),
-        );
-        db_good.add_record(
-            "InstallExecuteSequence",
-            Record::with_fields(vec![
-                FieldValue::String("ReadAction".to_string()),
-                FieldValue::Null,
-                FieldValue::Short(2100),
-            ]),
-        );
+        for (act, ty, tgt) in [
+            ("DeferredMod", 0x0401, "CreateFilesNow"),
+            ("ReadAction", 1, "QuerySystemStatus"),
+            ("UnsequencedMod", 1, "DeleteFiles"),
+        ] {
+            db_good.add_record(
+                "CustomAction",
+                Record::with_fields(vec![
+                    FieldValue::String(act.to_string()),
+                    FieldValue::Short(ty),
+                    FieldValue::String("Bin".to_string()),
+                    FieldValue::String(tgt.to_string()),
+                ]),
+            );
+        }
+        for (act, seq) in [("DeferredMod", 2000), ("ReadAction", 2100)] {
+            db_good.add_record(
+                "InstallExecuteSequence",
+                Record::with_fields(vec![
+                    FieldValue::String(act.to_string()),
+                    FieldValue::Null,
+                    FieldValue::Short(seq),
+                ]),
+            );
+        }
         assert!(validate_ice75(&db_good).is_none());
     }
 

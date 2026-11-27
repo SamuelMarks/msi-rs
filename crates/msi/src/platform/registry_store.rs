@@ -8,152 +8,12 @@
 //! - Native POSIX configuration bridges: drop-in environment scripts (`/etc/profile.d/<product>.sh`, `/etc/paths.d/<product>`).
 
 use crate::error::{MsiError, Result};
+pub use crate::platform::registry::types::{
+    RegistryRoot, RegistryValue, HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE,
+    HKEY_USERS,
+};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-
-/// Root Registry Key: `HKEY_CLASSES_ROOT` (`0`).
-pub const HKEY_CLASSES_ROOT: u32 = 0;
-
-/// Root Registry Key: `HKEY_CURRENT_USER` (`1`).
-pub const HKEY_CURRENT_USER: u32 = 1;
-
-/// Root Registry Key: `HKEY_LOCAL_MACHINE` (`2`).
-pub const HKEY_LOCAL_MACHINE: u32 = 2;
-
-/// Root Registry Key: `HKEY_USERS` (`3`).
-pub const HKEY_USERS: u32 = 3;
-
-/// Windows Registry Value data types.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RegistryValue {
-    /// Null-terminated string (`REG_SZ`).
-    Sz(String),
-    /// String containing unexpanded environment variable references (`REG_EXPAND_SZ`).
-    ExpandSz(String),
-    /// Raw binary byte buffer (`REG_BINARY`).
-    Binary(Vec<u8>),
-    /// 32-bit unsigned little-endian integer (`REG_DWORD`).
-    Dword(u32),
-    /// Array of null-terminated strings (`REG_MULTI_SZ`).
-    MultiSz(Vec<String>),
-    /// 64-bit unsigned little-endian integer (`REG_QWORD`).
-    Qword(u64),
-}
-
-impl RegistryValue {
-    /// Returns the type identifier tag string.
-    ///
-    /// # Returns
-    ///
-    /// Computed `&'static str` value.
-    #[must_use]
-    pub const fn type_name(&self) -> &'static str {
-        match self {
-            Self::Sz(_) => "REG_SZ",
-            Self::ExpandSz(_) => "REG_EXPAND_SZ",
-            Self::Binary(_) => "REG_BINARY",
-            Self::Dword(_) => "REG_DWORD",
-            Self::MultiSz(_) => "REG_MULTI_SZ",
-            Self::Qword(_) => "REG_QWORD",
-        }
-    }
-}
-
-/// Registry Root Key wrapper.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum RegistryRoot {
-    /// `HKEY_CLASSES_ROOT` (`0`).
-    ClassesRoot,
-    /// `HKEY_CURRENT_USER` (`1`).
-    CurrentUser,
-    /// `HKEY_LOCAL_MACHINE` (`2`).
-    LocalMachine,
-    /// `HKEY_USERS` (`3`).
-    Users,
-}
-
-impl RegistryRoot {
-    /// Creates a [`RegistryRoot`] from its numeric integer index.
-    ///
-    /// # Arguments
-    ///
-    /// * `root` - Root key index.
-    ///
-    /// # Returns
-    ///
-    /// Parsed [`RegistryRoot`] on success.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`MsiError::InvalidArgument`] if root index is invalid.
-    pub fn from_u32(root: u32) -> Result<Self> {
-        match root {
-            HKEY_CLASSES_ROOT => Ok(Self::ClassesRoot),
-            HKEY_CURRENT_USER => Ok(Self::CurrentUser),
-            HKEY_LOCAL_MACHINE => Ok(Self::LocalMachine),
-            HKEY_USERS => Ok(Self::Users),
-            other => Err(MsiError::InvalidArgument {
-                argument: "Registry.Root".to_string(),
-                reason: format!("Unknown registry root index {other}"),
-            }),
-        }
-    }
-
-    /// Returns the root key index.
-    ///
-    /// # Returns
-    ///
-    /// Computed `u32` numeric result or status code.
-    #[must_use]
-    pub const fn as_u32(self) -> u32 {
-        match self {
-            Self::ClassesRoot => HKEY_CLASSES_ROOT,
-            Self::CurrentUser => HKEY_CURRENT_USER,
-            Self::LocalMachine => HKEY_LOCAL_MACHINE,
-            Self::Users => HKEY_USERS,
-        }
-    }
-
-    /// Returns the standard root key prefix name.
-    ///
-    /// # Returns
-    ///
-    /// Canonical prefix string (`"HKCR"`, `"HKCU"`, `"HKLM"`, or `"HKU"`).
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::ClassesRoot => "HKCR",
-            Self::CurrentUser => "HKCU",
-            Self::LocalMachine => "HKLM",
-            Self::Users => "HKU",
-        }
-    }
-}
-
-impl TryFrom<u32> for RegistryRoot {
-    type Error = MsiError;
-
-    fn try_from(value: u32) -> Result<Self> {
-        Self::from_u32(value)
-    }
-}
-
-impl TryFrom<i32> for RegistryRoot {
-    type Error = MsiError;
-
-    fn try_from(value: i32) -> Result<Self> {
-        match value {
-            -1 | 2 => Ok(Self::LocalMachine),
-            0 => Ok(Self::ClassesRoot),
-            1 => Ok(Self::CurrentUser),
-            3 => Ok(Self::Users),
-            other => Err(MsiError::InvalidArgument {
-                argument: "Registry.Root".to_string(),
-                reason: format!("Unknown signed registry root index {other}"),
-            }),
-        }
-    }
-}
 
 /// Unique key tuple representing `(root, subkey_path, value_name)`.
 pub type RegistryKeyTuple = (RegistryRoot, String, Option<String>);
@@ -173,9 +33,17 @@ pub struct RegistryStore {
 impl RegistryStore {
     /// Retrieves the SQUID-encoded registry path for a machine product.
     ///
+    /// # Arguments
+    ///
+    /// * `product_code` - Canonical braced `ProductCode` GUID string.
+    ///
+    /// # Returns
+    ///
+    /// Per-machine `HKLM` `UserData\S-1-5-18\Products\<SQUID>` registry subkey path.
+    ///
     /// # Errors
     ///
-    /// Returns an error if the product code is invalid.
+    /// Returns [`MsiError::InvalidArgument`] if `product_code` is not a valid GUID.
     pub fn get_machine_product_path(product_code: &str) -> Result<String> {
         let squid = crate::platform::squid::encode_squid(product_code)?;
         Ok(format!("Software\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\Installer\\\\UserData\\\\S-1-5-18\\\\Products\\\\{squid}"))
@@ -183,9 +51,17 @@ impl RegistryStore {
 
     /// Retrieves the SQUID-encoded registry path for a machine component.
     ///
+    /// # Arguments
+    ///
+    /// * `component_guid` - Canonical braced `ComponentId` GUID string.
+    ///
+    /// # Returns
+    ///
+    /// Per-machine `HKLM` `UserData\S-1-5-18\Components\<SQUID>` registry subkey path.
+    ///
     /// # Errors
     ///
-    /// Returns an error if the component GUID is invalid.
+    /// Returns [`MsiError::InvalidArgument`] if `component_guid` is not a valid GUID.
     pub fn get_machine_component_path(component_guid: &str) -> Result<String> {
         let squid = crate::platform::squid::encode_squid(component_guid)?;
         Ok(format!("Software\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\Installer\\\\UserData\\\\S-1-5-18\\\\Components\\\\{squid}"))
@@ -193,9 +69,17 @@ impl RegistryStore {
 
     /// Retrieves the SQUID-encoded registry path for a machine upgrade code.
     ///
+    /// # Arguments
+    ///
+    /// * `upgrade_code` - Canonical braced `UpgradeCode` GUID string.
+    ///
+    /// # Returns
+    ///
+    /// Per-machine `HKLM` `Installer\UpgradeCodes\<SQUID>` registry subkey path.
+    ///
     /// # Errors
     ///
-    /// Returns an error if the upgrade code is invalid.
+    /// Returns [`MsiError::InvalidArgument`] if `upgrade_code` is not a valid GUID.
     pub fn get_machine_upgrade_path(upgrade_code: &str) -> Result<String> {
         let squid = crate::platform::squid::encode_squid(upgrade_code)?;
         Ok(format!("Software\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\Installer\\\\UpgradeCodes\\\\{squid}"))
@@ -203,9 +87,17 @@ impl RegistryStore {
 
     /// Retrieves the SQUID-encoded registry path for a user product.
     ///
+    /// # Arguments
+    ///
+    /// * `product_code` - Canonical braced `ProductCode` GUID string.
+    ///
+    /// # Returns
+    ///
+    /// Per-user `HKCU` `Software\Microsoft\Installer\Products\<SQUID>` registry subkey path.
+    ///
     /// # Errors
     ///
-    /// Returns an error if the product code is invalid.
+    /// Returns [`MsiError::InvalidArgument`] if `product_code` is not a valid GUID.
     pub fn get_user_product_path(product_code: &str) -> Result<String> {
         let squid = crate::platform::squid::encode_squid(product_code)?;
         Ok(format!(
@@ -215,9 +107,17 @@ impl RegistryStore {
 
     /// Retrieves the SQUID-encoded registry path for a user feature.
     ///
+    /// # Arguments
+    ///
+    /// * `product_code` - Canonical braced `ProductCode` GUID string.
+    ///
+    /// # Returns
+    ///
+    /// Per-user `HKCU` `Software\Microsoft\Installer\Features\<SQUID>` registry subkey path.
+    ///
     /// # Errors
     ///
-    /// Returns an error if the product code is invalid.
+    /// Returns [`MsiError::InvalidArgument`] if `product_code` is not a valid GUID.
     pub fn get_user_feature_path(product_code: &str) -> Result<String> {
         let squid = crate::platform::squid::encode_squid(product_code)?;
         Ok(format!(
@@ -227,9 +127,17 @@ impl RegistryStore {
 
     /// Retrieves the SQUID-encoded registry path for a user upgrade code.
     ///
+    /// # Arguments
+    ///
+    /// * `upgrade_code` - Canonical braced `UpgradeCode` GUID string.
+    ///
+    /// # Returns
+    ///
+    /// Per-user `HKCU` `Software\Microsoft\Installer\UpgradeCodes\<SQUID>` registry subkey path.
+    ///
     /// # Errors
     ///
-    /// Returns an error if the upgrade code is invalid.
+    /// Returns [`MsiError::InvalidArgument`] if `upgrade_code` is not a valid GUID.
     pub fn get_user_upgrade_path(upgrade_code: &str) -> Result<String> {
         let squid = crate::platform::squid::encode_squid(upgrade_code)?;
         Ok(format!(
@@ -255,7 +163,7 @@ impl RegistryStore {
     ///
     /// # Returns
     ///
-    /// The resolved or formatted string value.
+    /// Canonicalized backslash-delimited registry subkey path without leading or trailing slashes.
     #[must_use]
     pub fn normalize_key(key: &str) -> String {
         key.trim_matches('\\').trim_matches('/').replace('/', "\\")
@@ -417,6 +325,33 @@ impl RegistryStore {
         } else {
             false
         }
+    }
+
+    /// Deletes an entire hierarchical subtree under `key_prefix` in `root`, recording undo entries.
+    ///
+    /// # Arguments
+    ///
+    /// * `root` - Target [`RegistryRoot`].
+    /// * `key_prefix` - Subkey prefix to remove.
+    ///
+    /// # Returns
+    ///
+    /// Number of removed `(key, value_name)` entries.
+    pub fn delete_subtree(&mut self, root: RegistryRoot, key_prefix: &str) -> usize {
+        let norm = Self::normalize_key(key_prefix);
+        let sub_prefix = format!("{norm}\\");
+        let matching: Vec<(RegistryRoot, String, Option<String>)> = self
+            .values
+            .keys()
+            .filter(|(r, p, _)| *r == root && (p == &norm || p.starts_with(&sub_prefix)))
+            .cloned()
+            .collect();
+        let count = matching.len();
+        for fk in matching {
+            let prev = self.values.remove(&fk);
+            self.journal.push((fk, prev));
+        }
+        count
     }
 
     /// Rolls back all modifications recorded in the transaction journal in reverse order.
@@ -662,7 +597,7 @@ impl RegistryStore {
 
         if let Some(kp) = key_path {
             if !kp.trim().is_empty() {
-                let _ = self.increment_shared_dll_ref(kp)?;
+                self.increment_shared_dll_ref(kp)?;
             }
         }
 
@@ -712,7 +647,7 @@ impl RegistryStore {
 
         if let Some(kp) = key_path {
             if !kp.trim().is_empty() {
-                let _ = self.decrement_shared_dll_ref(kp)?;
+                self.decrement_shared_dll_ref(kp)?;
             }
         }
 
@@ -730,7 +665,10 @@ impl RegistryStore {
     ///
     /// Shell script content string.
     #[must_use]
-    #[allow(clippy::format_push_string)]
+    #[allow(
+        clippy::format_push_string,
+        reason = "Incremental formatted string construction prioritizes readability over Write::write_fmt"
+    )]
     pub fn generate_profile_script(product: &str, env_vars: &BTreeMap<String, String>) -> String {
         let mut out = String::new();
         out.push_str(&format!(
@@ -742,94 +680,104 @@ impl RegistryStore {
         out
     }
 
-    /// Returns the standard system and user SQLite/DB file paths.
+    /// Returns the standard system and user binary registry store file paths.
     ///
     /// # Returns
     ///
-    /// Tuple of `(system_db_path, user_db_path)`.
+    /// Tuple of `(system_store_path, user_store_path)`.
     #[must_use]
     pub fn standard_database_paths() -> (PathBuf, PathBuf) {
         (
-            PathBuf::from("/var/lib/msi/registry.db"),
-            PathBuf::from("~/.config/msi/registry.db"),
+            PathBuf::from("/var/lib/msi/registry.bin"),
+            PathBuf::from("~/.config/msi/registry.bin"),
         )
     }
 }
-#[allow(clippy::doc_markdown)]
-/// Relational SQLite DDL initialization script for registry emulation.
-pub const SQLITE_REGISTRY_INIT_SQL: &str = "
-PRAGMA journal_mode = WAL;
-PRAGMA busy_timeout = 5000;
-PRAGMA synchronous = NORMAL;
 
-CREATE TABLE IF NOT EXISTS roots (
-    id INTEGER PRIMARY KEY,
-    name TEXT UNIQUE NOT NULL
-);
+/// 4-byte magic header (`"MSIR"`) identifying a [`TransactionalPosixStore`] binary snapshot.
+pub const POSIX_REGISTRY_MAGIC: [u8; 4] = *b"MSIR";
 
-CREATE TABLE IF NOT EXISTS keys (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    root_id INTEGER NOT NULL REFERENCES roots(id),
-    path TEXT NOT NULL,
-    UNIQUE(root_id, path)
-);
+/// Binary format version for [`TransactionalPosixStore`] snapshots (`1`).
+const POSIX_REGISTRY_VERSION: u32 = 1;
 
-CREATE TABLE IF NOT EXISTS values (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    key_id INTEGER NOT NULL REFERENCES keys(id),
-    name TEXT,
-    type TEXT NOT NULL,
-    value_text TEXT,
-    value_blob BLOB,
-    UNIQUE(key_id, name)
-);
+/// Builds a structured [`MsiError::Validation`] for corrupt `MSIR` binary snapshots.
+fn msir_corrupt(reason: impl Into<String>) -> MsiError {
+    MsiError::Validation {
+        element: "TransactionalPosixStore".to_string(),
+        reason: reason.into(),
+    }
+}
 
-CREATE TABLE IF NOT EXISTS transaction_log (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    tx_id INTEGER NOT NULL,
-    action TEXT NOT NULL,
-    root_name TEXT NOT NULL,
-    key_path TEXT NOT NULL,
-    value_name TEXT,
-    old_type TEXT,
-    old_text TEXT,
-    old_blob BLOB,
-    timestamp DATETIME DEFAULT CURRENT_TIMESTAMP
-);
+/// Reads `len` contiguous bytes from `data` starting at `*cursor` with checked arithmetic.
+fn read_msir_bytes<'a>(data: &'a [u8], cursor: &mut usize, len: usize) -> Result<&'a [u8]> {
+    let end = cursor
+        .checked_add(len)
+        .filter(|&e| e <= data.len())
+        .ok_or_else(|| msir_corrupt("truncated or overflowing MSIR binary registry record"))?;
+    let slice = data.get(*cursor..end).unwrap_or_default();
+    *cursor = end;
+    Ok(slice)
+}
 
-INSERT OR IGNORE INTO roots (id, name) VALUES (0, 'HKCR'), (1, 'HKCU'), (2, 'HKLM'), (3, 'HKU');
-";
-#[allow(clippy::doc_markdown)]
-/// Relational transaction log entry for SQLite registry auditing and rollback.
+/// Appends a length-prefixed UTF-8 string (`[len: u32 LE][bytes...]`) into `buf`.
+fn write_lp_str(buf: &mut Vec<u8>, s: &str) {
+    let len = u32::try_from(s.len()).unwrap_or(u32::MAX);
+    buf.extend_from_slice(&len.to_le_bytes());
+    buf.extend_from_slice(s.as_bytes());
+}
+
+/// Reads a length-prefixed UTF-8 string (`[len: u32 LE][bytes...]`) from `data` at `*cursor`.
+fn read_lp_str(data: &[u8], cursor: &mut usize) -> Result<String> {
+    let len = read_u32_le(data, cursor)? as usize;
+    let raw = read_msir_bytes(data, cursor, len)?;
+    std::str::from_utf8(raw)
+        .map(ToString::to_string)
+        .map_err(|e| msir_corrupt(format!("invalid UTF-8 in binary registry store: {e}")))
+}
+
+/// Reads a little-endian `u32` from `data` at `*cursor`.
+fn read_u32_le(data: &[u8], cursor: &mut usize) -> Result<u32> {
+    let s = read_msir_bytes(data, cursor, 4)?;
+    Ok(crate::error::read_u32_le(s, 0))
+}
+
+/// Reads a little-endian `u64` from `data` at `*cursor`.
+fn read_u64_le(data: &[u8], cursor: &mut usize) -> Result<u64> {
+    let s = read_msir_bytes(data, cursor, 8)?;
+    Ok(crate::error::read_u64_le(s, 0))
+}
+
+/// Undo-log entry recorded by [`TransactionalPosixStore`] for ACID transaction rollback.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SqliteTransactionLogEntry {
+pub struct PosixRegistryJournalEntry {
     /// Active transaction identifier.
     pub tx_id: u64,
-    /// Action: INSERT, UPDATE, DELETE, `DELETE_SUBTREE`.
+    /// Operation tag (`INSERT`, `UPDATE`, `DELETE`, `DELETE_SUBTREE`).
     pub action: String,
-    /// Registry root name (e.g. "HKLM").
+    /// Registry root name (`"HKCR"`, `"HKCU"`, `"HKLM"`, `"HKU"`).
     pub root_name: String,
-    /// Registry subkey path.
+    /// Normalized registry subkey path.
     pub key_path: String,
-    /// Value name.
+    /// Optional value name (`None` denotes the unnamed default value).
     pub value_name: Option<String>,
-    /// Previous value before modification if updating/deleting.
+    /// Previous value prior to mutation, if any.
     pub old_value: Option<RegistryValue>,
 }
-#[allow(clippy::doc_markdown)]
-/// ACID relational storage driver for Windows Registry emulation backed by SQLite schema.
+
+/// Crash-safe transactional POSIX binary registry store (`MSIR` v1 format with CRC32 integrity
+/// verification and atomic temp-file rename commits).
 #[derive(Debug, Clone)]
-pub struct SqliteRegistryDriver {
-    /// Target database path on disk (`:memory:` for in-memory).
+pub struct TransactionalPosixStore {
+    /// Target binary store path on disk (`:memory:` for ephemeral in-memory stores).
     db_path: PathBuf,
-    /// Map of root index to root name.
+    /// Map of root index to canonical root name.
     roots: BTreeMap<u32, String>,
-    /// Map of (`root_id`, `normalized_path`) to `key_id`.
+    /// Map of `(root_id, normalized_path)` to `key_id`.
     keys: BTreeMap<(u32, String), u64>,
-    /// Map of (`key_id`, `value_name`) to [`RegistryValue`].
+    /// Map of `(key_id, value_name)` to [`RegistryValue`].
     values: BTreeMap<(u64, Option<String>), RegistryValue>,
-    /// Relational transaction log table recording operations for ACID rollback.
-    transaction_log: Vec<SqliteTransactionLogEntry>,
+    /// Undo journal recording mutations for rollback during an active transaction.
+    transaction_log: Vec<PosixRegistryJournalEntry>,
     /// Next key ID sequence counter.
     next_key_id: u64,
     /// Active transaction sequence counter.
@@ -838,25 +786,25 @@ pub struct SqliteRegistryDriver {
     is_in_transaction: bool,
 }
 
-impl Default for SqliteRegistryDriver {
+impl Default for TransactionalPosixStore {
     fn default() -> Self {
         Self::open_in_memory()
     }
 }
 
-impl SqliteRegistryDriver {
-    /// Creates a new [`SqliteRegistryDriver`] referencing the specified database file path.
+impl TransactionalPosixStore {
+    /// Creates a new [`TransactionalPosixStore`] bound to `db_path`.
     ///
     /// # Arguments
     ///
-    /// * `db_path` - Path to `.db` file.
+    /// * `db_path` - Path to `.bin` store file (or `":memory:"`).
     ///
     /// # Returns
     ///
-    /// A configured [`SqliteRegistryDriver`].
+    /// Newly initialized [`TransactionalPosixStore`].
     #[must_use]
     pub fn new(db_path: impl Into<PathBuf>) -> Self {
-        let mut driver = Self {
+        let mut store = Self {
             db_path: db_path.into(),
             roots: BTreeMap::new(),
             keys: BTreeMap::new(),
@@ -866,95 +814,282 @@ impl SqliteRegistryDriver {
             current_tx_id: 0,
             is_in_transaction: false,
         };
-        driver.initialize_schema();
-        driver
+        store.initialize_roots();
+        store
     }
-    #[allow(clippy::doc_markdown)]
-    /// Creates a new [`SqliteRegistryDriver`] configuring explicit WAL journal mode and normal synchronous flags.
+
+    /// Creates a [`TransactionalPosixStore`] configured for crash-safe atomic journal commits.
     ///
     /// # Arguments
     ///
-    /// * `db_path` - Path to the SQLite database file.
+    /// * `db_path` - Path to the binary registry store file.
     ///
     /// # Returns
     ///
-    /// Configured [`SqliteRegistryDriver`].
+    /// Newly initialized [`TransactionalPosixStore`].
     #[must_use]
-    pub fn new_wal(db_path: impl Into<PathBuf>) -> Self {
+    pub fn new_journaled(db_path: impl Into<PathBuf>) -> Self {
         Self::new(db_path)
     }
 
-    /// Returns the database path on disk.
+    /// Returns the configured binary store path on disk.
     ///
     /// # Returns
     ///
-    /// Computed `&Path` value.
+    /// Backing `&Path` (or `":memory:"`).
     #[must_use]
     pub fn db_path(&self) -> &Path {
         &self.db_path
     }
 
-    /// Creates an in-memory [`SqliteRegistryDriver`].
+    /// Creates an ephemeral in-memory [`TransactionalPosixStore`].
     ///
     /// # Returns
     ///
-    /// A newly constructed instance of `Self`.
+    /// Newly constructed in-memory [`TransactionalPosixStore`].
     #[must_use]
     pub fn open_in_memory() -> Self {
         Self::new(PathBuf::from(":memory:"))
     }
-    #[allow(clippy::doc_markdown)]
-    /// Returns the standard system SQLite database path (`/var/lib/msi/registry.db`).
+
+    /// Returns the standard system POSIX binary registry store path (`/var/lib/msi/registry.bin`).
     ///
     /// # Returns
     ///
-    /// Computed `&'static str` value.
+    /// Static system store path string.
     #[must_use]
     pub const fn system_db_path() -> &'static str {
-        "/var/lib/msi/registry.db"
+        "/var/lib/msi/registry.bin"
     }
-    #[allow(clippy::doc_markdown)]
-    /// Returns the standard user SQLite database path (`~/.config/msi/registry.db`).
+
+    /// Returns the standard user POSIX binary registry store path (`~/.config/msi/registry.bin`).
     ///
     /// # Returns
     ///
-    /// Computed `&'static str` value.
+    /// Static user store path string.
     #[must_use]
     pub const fn user_db_path() -> &'static str {
-        "~/.config/msi/registry.db"
+        "~/.config/msi/registry.bin"
     }
 
-    /// Returns the relational SQL DDL initialization string.
-    ///
-    /// # Returns
-    ///
-    /// Computed `&'static str` value.
-    #[must_use]
-    pub const fn initialize_schema_sql() -> &'static str {
-        SQLITE_REGISTRY_INIT_SQL
-    }
-
-    /// Initializes relational schema tables (`roots`, `keys`, `values`, `transaction_log`).
-    pub fn initialize_schema(&mut self) {
+    /// Populates the four canonical Windows Registry root identifiers (`HKCR`, `HKCU`, `HKLM`, `HKU`).
+    pub fn initialize_roots(&mut self) {
         self.roots.insert(0, "HKCR".to_string());
         self.roots.insert(1, "HKCU".to_string());
         self.roots.insert(2, "HKLM".to_string());
         self.roots.insert(3, "HKU".to_string());
     }
 
-    /// Saves the database state to its configured disk path (`self.db_path`).
-    ///
-    /// Generates valid SQL statements representing the complete database schema,
-    /// keys, values, and transaction log.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`MsiError::Io`] on filesystem write failure.
+    /// Serializes all keys and typed values into a `MSIR` v1 binary buffer with a trailing CRC32 checksum.
     ///
     /// # Returns
     ///
-    /// `Ok(())` on success, or an [`MsiError`] if the operation fails.
-    #[allow(clippy::format_push_string)]
+    /// Complete CRC32-authenticated `MSIR` binary snapshot.
+    #[must_use]
+    pub fn to_binary_bytes(&self) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&POSIX_REGISTRY_MAGIC);
+        buf.extend_from_slice(&POSIX_REGISTRY_VERSION.to_le_bytes());
+
+        let key_count = u32::try_from(self.keys.len()).unwrap_or(u32::MAX);
+        buf.extend_from_slice(&key_count.to_le_bytes());
+        for ((root_id, path), &key_id) in &self.keys {
+            buf.extend_from_slice(&key_id.to_le_bytes());
+            buf.extend_from_slice(&root_id.to_le_bytes());
+            write_lp_str(&mut buf, path);
+        }
+
+        let val_count = u32::try_from(self.values.len()).unwrap_or(u32::MAX);
+        buf.extend_from_slice(&val_count.to_le_bytes());
+        for ((key_id, name_opt), val) in &self.values {
+            buf.extend_from_slice(&key_id.to_le_bytes());
+            match name_opt {
+                None => buf.push(0),
+                Some(name) => {
+                    buf.push(1);
+                    write_lp_str(&mut buf, name);
+                }
+            }
+            match val {
+                RegistryValue::Sz(s) => {
+                    buf.push(1);
+                    write_lp_str(&mut buf, s);
+                }
+                RegistryValue::ExpandSz(s) => {
+                    buf.push(2);
+                    write_lp_str(&mut buf, s);
+                }
+                RegistryValue::Binary(b) => {
+                    buf.push(3);
+                    let blen = u32::try_from(b.len()).unwrap_or(u32::MAX);
+                    buf.extend_from_slice(&blen.to_le_bytes());
+                    buf.extend_from_slice(b);
+                }
+                RegistryValue::Dword(dw) => {
+                    buf.push(4);
+                    buf.extend_from_slice(&dw.to_le_bytes());
+                }
+                RegistryValue::MultiSz(items) => {
+                    buf.push(7);
+                    let count = u32::try_from(items.len()).unwrap_or(u32::MAX);
+                    buf.extend_from_slice(&count.to_le_bytes());
+                    for item in items {
+                        write_lp_str(&mut buf, item);
+                    }
+                }
+                RegistryValue::Qword(qw) => {
+                    buf.push(11);
+                    buf.extend_from_slice(&qw.to_le_bytes());
+                }
+            }
+        }
+
+        let crc = crate::platform::partition::compute_crc32(&buf);
+        buf.extend_from_slice(&crc.to_le_bytes());
+        buf
+    }
+
+    /// Deserializes a `MSIR` v1 binary snapshot and verifies its trailing CRC32 checksum.
+    ///
+    /// # Arguments
+    ///
+    /// * `data` - Raw bytes of the `MSIR` binary snapshot.
+    /// * `backing_path` - Path associated with the restored [`TransactionalPosixStore`].
+    ///
+    /// # Returns
+    ///
+    /// Restored [`TransactionalPosixStore`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MsiError::Validation`] if the magic header, version, CRC32 checksum, or cell records are invalid.
+    pub fn from_binary_bytes(data: &[u8], backing_path: impl Into<PathBuf>) -> Result<Self> {
+        Self::from_binary_bytes_impl(data, backing_path.into())
+    }
+
+    /// Concrete implementation of [`Self::from_binary_bytes`] taking an owned [`PathBuf`].
+    ///
+    /// # Arguments
+    ///
+    /// * `data` - Serialized `MSIR` binary store bytes.
+    /// * `backing_path` - Backing store path for subsequent commits.
+    ///
+    /// # Returns
+    ///
+    /// Restored [`TransactionalPosixStore`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MsiError::Validation`] if the magic header, version, CRC32 checksum, or cell records are invalid.
+    fn from_binary_bytes_impl(data: &[u8], backing_path: PathBuf) -> Result<Self> {
+        if data.len() < 20 || data.get(..4) != Some(POSIX_REGISTRY_MAGIC.as_slice()) {
+            return Err(MsiError::Validation {
+                element: "TransactionalPosixStore".to_string(),
+                reason: "invalid or truncated MSIR binary registry header".to_string(),
+            });
+        }
+        let payload_end = data.len().saturating_sub(4);
+        let expected_crc = u32::from_le_bytes([
+            data.get(payload_end).copied().unwrap_or_default(),
+            data.get(payload_end.saturating_add(1))
+                .copied()
+                .unwrap_or_default(),
+            data.get(payload_end.saturating_add(2))
+                .copied()
+                .unwrap_or_default(),
+            data.get(payload_end.saturating_add(3))
+                .copied()
+                .unwrap_or_default(),
+        ]);
+        let actual_crc =
+            crate::platform::partition::compute_crc32(data.get(..payload_end).unwrap_or_default());
+        if actual_crc != expected_crc {
+            return Err(MsiError::Validation {
+                element: "TransactionalPosixStore".to_string(),
+                reason: format!(
+                    "MSIR binary registry CRC32 mismatch (expected 0x{expected_crc:08X}, got 0x{actual_crc:08X})"
+                ),
+            });
+        }
+
+        let body = data.get(..payload_end).unwrap_or_default();
+        let mut cursor = 4usize;
+        let version = read_u32_le(body, &mut cursor)?;
+        if version != POSIX_REGISTRY_VERSION {
+            return Err(MsiError::Validation {
+                element: "TransactionalPosixStore".to_string(),
+                reason: format!("unsupported MSIR binary registry version {version}"),
+            });
+        }
+
+        let mut store = Self::new(backing_path);
+        let key_count = read_u32_le(body, &mut cursor)?;
+        for _ in 0..key_count {
+            let key_id = read_u64_le(body, &mut cursor)?;
+            let root_id = read_u32_le(body, &mut cursor)?;
+            let path = read_lp_str(body, &mut cursor)?;
+            store.keys.insert((root_id, path), key_id);
+            if key_id >= store.next_key_id {
+                store.next_key_id = key_id.saturating_add(1);
+            }
+        }
+
+        let val_count = read_u32_le(body, &mut cursor)?;
+        for _ in 0..val_count {
+            let key_id = read_u64_le(body, &mut cursor)?;
+            let has_name = read_msir_bytes(body, &mut cursor, 1)?
+                .first()
+                .copied()
+                .unwrap_or_default();
+            let name_opt = if has_name == 0 {
+                None
+            } else {
+                Some(read_lp_str(body, &mut cursor)?)
+            };
+
+            let val_tag = read_msir_bytes(body, &mut cursor, 1)?
+                .first()
+                .copied()
+                .unwrap_or_default();
+            let reg_val = match val_tag {
+                1 => RegistryValue::Sz(read_lp_str(body, &mut cursor)?),
+                2 => RegistryValue::ExpandSz(read_lp_str(body, &mut cursor)?),
+                3 => {
+                    let blen = read_u32_le(body, &mut cursor)? as usize;
+                    let slice = read_msir_bytes(body, &mut cursor, blen)?;
+                    RegistryValue::Binary(slice.to_vec())
+                }
+                4 => RegistryValue::Dword(read_u32_le(body, &mut cursor)?),
+                7 => {
+                    let icount = read_u32_le(body, &mut cursor)?;
+                    let mut items = Vec::new();
+                    for _ in 0..icount {
+                        items.push(read_lp_str(body, &mut cursor)?);
+                    }
+                    RegistryValue::MultiSz(items)
+                }
+                11 => RegistryValue::Qword(read_u64_le(body, &mut cursor)?),
+                other => {
+                    return Err(msir_corrupt(format!(
+                        "unknown MSIR registry value tag {other}"
+                    )))
+                }
+            };
+            store.values.insert((key_id, name_opt), reg_val);
+        }
+
+        Ok(store)
+    }
+
+    /// Atomically persists the binary snapshot to `self.db_path` via a sibling `.tmp` write and `rename`.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` when persisted (or no-op for `":memory:"`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MsiError::Io`] if directory creation, temporary write, or atomic rename fails.
     pub fn save_to_disk(&self) -> Result<()> {
         if self.db_path == Path::new(":memory:") {
             return Ok(());
@@ -964,122 +1099,32 @@ impl SqliteRegistryDriver {
         if !dir.as_os_str().is_empty() {
             std::fs::create_dir_all(&dir)?;
         }
-        let mut sql = String::from(SQLITE_REGISTRY_INIT_SQL);
-        sql.push_str("\n-- Keys and values\n");
-        for ((root_id, path), key_id) in &self.keys {
-            sql.push_str(&format!(
-                "INSERT OR REPLACE INTO keys (id, root_id, path) VALUES ({key_id}, {root_id}, '{path}');\n"
-            ));
+        let tmp_path = self.db_path.with_extension("bin.tmp");
+        let bytes = self.to_binary_bytes();
+        std::fs::write(&tmp_path, bytes)?;
+        if let Err(err) = std::fs::rename(&tmp_path, &self.db_path) {
+            drop(std::fs::remove_file(&tmp_path));
+            return Err(err.into());
         }
-        for ((key_id, name_opt), val) in &self.values {
-            let name_str = name_opt
-                .as_deref()
-                .map_or_else(|| "NULL".to_string(), |n| format!("'{n}'"));
-            let (v_type, v_text) = match val {
-                RegistryValue::Sz(s) => ("REG_SZ", s.clone()),
-                RegistryValue::ExpandSz(s) => ("REG_EXPAND_SZ", s.clone()),
-                RegistryValue::Dword(dw) => ("REG_DWORD", dw.to_string()),
-                RegistryValue::Qword(qw) => ("REG_QWORD", qw.to_string()),
-                RegistryValue::MultiSz(ms) => ("REG_MULTI_SZ", ms.join(";")),
-                RegistryValue::Binary(b) => {
-                    let mut hex = String::with_capacity(b.len() * 2);
-                    for byte in b {
-                        use std::fmt::Write as _;
-                        let _ = write!(hex, "{byte:02x}");
-                    }
-                    ("REG_BINARY", hex)
-                }
-            };
-            sql.push_str(&format!(
-                "INSERT OR REPLACE INTO values (key_id, name, type, value_text) VALUES ({key_id}, {name_str}, '{v_type}', '{v_text}');\n"
-            ));
-        }
-        std::fs::write(&self.db_path, sql)?;
         Ok(())
     }
-    #[allow(clippy::doc_markdown)]
-    /// Loads and parses an SQLite registry database script from disk.
+
+    /// Loads and verifies a `MSIR` v1 binary registry store from `path`.
     ///
     /// # Arguments
     ///
-    /// * `path` - Database file path.
+    /// * `path` - Path to the binary registry store file.
     ///
     /// # Returns
     ///
-    /// A restored [`SqliteRegistryDriver`].
+    /// Restored [`TransactionalPosixStore`].
     ///
     /// # Errors
     ///
-    /// Returns [`MsiError::Io`] on filesystem read failure.
+    /// Returns [`MsiError::Io`] on read failure or [`MsiError::Validation`] on corrupt header/CRC32.
     pub fn load_from_disk(path: impl AsRef<Path>) -> Result<Self> {
-        let content = std::fs::read_to_string(path.as_ref())?;
-        let mut driver = Self::new(path.as_ref());
-        for line in content.lines() {
-            let trimmed = line.trim();
-            if trimmed.starts_with("INSERT OR REPLACE INTO keys") {
-                if let Some(values_part) = trimmed.split("VALUES (").nth(1) {
-                    if let Some(clean) = values_part.strip_suffix(");") {
-                        let parts: Vec<&str> = clean.splitn(3, ',').map(str::trim).collect();
-                        if parts.len() == 3 {
-                            if let (Ok(key_id), Ok(root_id)) =
-                                (parts[0].parse::<u64>(), parts[1].parse::<u32>())
-                            {
-                                let p = parts[2].trim_matches('\'');
-                                driver.keys.insert((root_id, p.to_string()), key_id);
-                                if key_id >= driver.next_key_id {
-                                    driver.next_key_id = key_id + 1;
-                                }
-                            }
-                        }
-                    }
-                }
-            } else if trimmed.starts_with("INSERT OR REPLACE INTO values") {
-                if let Some(values_part) = trimmed.split("VALUES (").nth(1) {
-                    if let Some(clean) = values_part.strip_suffix(");") {
-                        let parts: Vec<&str> = clean.splitn(4, ',').map(str::trim).collect();
-                        if parts.len() == 4 {
-                            if let Ok(key_id) = parts[0].parse::<u64>() {
-                                let name = if parts[1] == "NULL" {
-                                    None
-                                } else {
-                                    Some(parts[1].trim_matches('\'').to_string())
-                                };
-                                let v_type = parts[2].trim_matches('\'');
-                                let v_text = parts[3].trim_matches('\'');
-                                let reg_val = match v_type {
-                                    "REG_DWORD" => {
-                                        RegistryValue::Dword(v_text.parse().unwrap_or(0))
-                                    }
-                                    "REG_QWORD" => {
-                                        RegistryValue::Qword(v_text.parse().unwrap_or(0))
-                                    }
-                                    "REG_EXPAND_SZ" => RegistryValue::ExpandSz(v_text.to_string()),
-                                    "REG_MULTI_SZ" => RegistryValue::MultiSz(
-                                        v_text.split(';').map(ToString::to_string).collect(),
-                                    ),
-                                    "REG_BINARY" => {
-                                        let bytes = (0..v_text.len())
-                                            .step_by(2)
-                                            .filter_map(|i| {
-                                                if i + 2 <= v_text.len() {
-                                                    u8::from_str_radix(&v_text[i..i + 2], 16).ok()
-                                                } else {
-                                                    None
-                                                }
-                                            })
-                                            .collect();
-                                        RegistryValue::Binary(bytes)
-                                    }
-                                    _ => RegistryValue::Sz(v_text.to_string()),
-                                };
-                                driver.values.insert((key_id, name), reg_val);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        Ok(driver)
+        let bytes = std::fs::read(path.as_ref())?;
+        Self::from_binary_bytes(&bytes, path.as_ref())
     }
 
     /// Begins an ACID transaction, allocating a new transaction ID.
@@ -1088,7 +1133,7 @@ impl SqliteRegistryDriver {
     ///
     /// Transaction ID.
     pub const fn begin_transaction(&mut self) -> u64 {
-        self.current_tx_id += 1;
+        self.current_tx_id = self.current_tx_id.saturating_add(1);
         self.is_in_transaction = true;
         self.current_tx_id
     }
@@ -1116,7 +1161,7 @@ impl SqliteRegistryDriver {
             .entry((root_id, norm_key.clone()))
             .or_insert_with(|| {
                 let id = self.next_key_id;
-                self.next_key_id += 1;
+                self.next_key_id = self.next_key_id.saturating_add(1);
                 id
             });
 
@@ -1125,7 +1170,7 @@ impl SqliteRegistryDriver {
         let previous = self.values.insert(val_key, val);
 
         if self.is_in_transaction {
-            self.transaction_log.push(SqliteTransactionLogEntry {
+            self.transaction_log.push(PosixRegistryJournalEntry {
                 tx_id: self.current_tx_id,
                 action: if previous.is_some() {
                     "UPDATE".to_string()
@@ -1220,7 +1265,7 @@ impl SqliteRegistryDriver {
 
         if let Some(prev) = self.values.remove(&val_key) {
             if self.is_in_transaction {
-                self.transaction_log.push(SqliteTransactionLogEntry {
+                self.transaction_log.push(PosixRegistryJournalEntry {
                     tx_id: self.current_tx_id,
                     action: "DELETE".to_string(),
                     root_name: root.as_str().to_string(),
@@ -1272,7 +1317,7 @@ impl SqliteRegistryDriver {
             for vk in val_keys {
                 let prev = self.values.remove(&vk);
                 if self.is_in_transaction {
-                    self.transaction_log.push(SqliteTransactionLogEntry {
+                    self.transaction_log.push(PosixRegistryJournalEntry {
                         tx_id: self.current_tx_id,
                         action: "DELETE_SUBTREE".to_string(),
                         root_name: root.as_str().to_string(),
@@ -1455,7 +1500,7 @@ impl NativeConfigBridge {
         let key_name = name.unwrap_or("Default");
         #[cfg(target_os = "macos")]
         {
-            let _ = root;
+            std::hint::black_box(root);
             let domain = format!(
                 "com.msi.{}",
                 RegistryStore::normalize_key(key).replace('\\', ".")
@@ -1464,7 +1509,7 @@ impl NativeConfigBridge {
         }
         #[cfg(target_os = "linux")]
         {
-            let _ = root;
+            std::hint::black_box(&(root));
             let schema = format!(
                 "/org/msi/{}",
                 RegistryStore::normalize_key(key)
@@ -1539,10 +1584,10 @@ impl Win32RegistryApi {
             RegistryValue::Dword(d) => ("REG_DWORD", d.to_string()),
             RegistryValue::Qword(q) => ("REG_QWORD", q.to_string()),
             RegistryValue::Binary(b) => {
-                let mut hex = String::with_capacity(b.len() * 2);
+                let mut hex = String::with_capacity(b.len().saturating_mul(2));
                 for byte in b {
                     use std::fmt::Write;
-                    let _ = write!(hex, "{byte:02X}");
+                    std::hint::black_box(write!(hex, "{byte:02X}").is_ok());
                 }
                 ("REG_BINARY", hex)
             }
@@ -1819,11 +1864,11 @@ mod tests {
         assert!(script.contains("export ACME_MODE=\"PRODUCTION\""));
 
         let (sys_db, user_db) = RegistryStore::standard_database_paths();
-        assert_eq!(sys_db, PathBuf::from("/var/lib/msi/registry.db"));
-        assert_eq!(user_db, PathBuf::from("~/.config/msi/registry.db"));
+        assert_eq!(sys_db, PathBuf::from("/var/lib/msi/registry.bin"));
+        assert_eq!(user_db, PathBuf::from("~/.config/msi/registry.bin"));
     }
 
-    /// Tests `SqliteRegistryDriver` memory mode, transactions, updates, and rollback.
+    /// Tests `TransactionalPosixStore` memory mode, transactions, updates, and rollback.
     #[test]
     fn test_registry_store_has_key() {
         let mut store = RegistryStore::new();
@@ -1839,8 +1884,8 @@ mod tests {
     }
 
     #[test]
-    fn test_sqlite_registry_driver_has_key() {
-        let mut driver = SqliteRegistryDriver::open_in_memory();
+    fn test_transactional_posix_store_has_key() {
+        let mut driver = TransactionalPosixStore::open_in_memory();
         driver.set_value(
             RegistryRoot::CurrentUser,
             "SOFTWARE\\TEST",
@@ -1853,22 +1898,20 @@ mod tests {
     }
 
     #[test]
-    fn test_sqlite_registry_driver_transactions() {
-        let mut driver = SqliteRegistryDriver::open_in_memory();
+    fn test_transactional_posix_store_transactions() {
+        let mut driver = TransactionalPosixStore::open_in_memory();
         assert_eq!(
-            SqliteRegistryDriver::system_db_path(),
-            "/var/lib/msi/registry.db"
+            TransactionalPosixStore::system_db_path(),
+            "/var/lib/msi/registry.bin"
         );
         assert_eq!(
-            SqliteRegistryDriver::user_db_path(),
-            "~/.config/msi/registry.db"
+            TransactionalPosixStore::user_db_path(),
+            "~/.config/msi/registry.bin"
         );
-        assert!(
-            SqliteRegistryDriver::initialize_schema_sql().contains("PRAGMA journal_mode = WAL;")
-        );
+        assert_eq!(&POSIX_REGISTRY_MAGIC, b"MSIR");
 
         // Test default constructor
-        let default_driver = SqliteRegistryDriver::default();
+        let default_driver = TransactionalPosixStore::default();
         assert_eq!(default_driver.db_path(), Path::new(":memory:"));
 
         // save_to_disk when in memory returns Ok(())
@@ -1924,10 +1967,10 @@ mod tests {
         driver.commit();
     }
 
-    /// Tests `SqliteRegistryDriver` value deletion, subtree deletion, and subkeys listing.
+    /// Tests `TransactionalPosixStore` value deletion, subtree deletion, and subkeys listing.
     #[test]
-    fn test_sqlite_registry_driver_deletions_and_subtrees() {
-        let mut driver = SqliteRegistryDriver::open_in_memory();
+    fn test_transactional_posix_store_deletions_and_subtrees() {
+        let mut driver = TransactionalPosixStore::open_in_memory();
 
         driver.set_value(
             RegistryRoot::LocalMachine,
@@ -2080,58 +2123,39 @@ mod tests {
         assert!(sync_bin.is_some());
     }
 
-    /// Tests `SqliteRegistryDriver` full schema persistence to and restoration from disk.
+    /// Tests `TransactionalPosixStore` full schema persistence to and restoration from disk.
     #[test]
-    #[allow(clippy::too_many_lines)]
-    fn test_sqlite_registry_driver_disk_roundtrip() {
+    fn test_transactional_posix_store_disk_roundtrip() {
         let temp_dir =
             std::env::temp_dir().join(format!("msi_test_reg_disk_{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&temp_dir);
-        let db_path = temp_dir.join("test_registry.db");
+        assert!(std::fs::create_dir_all(&temp_dir).is_ok());
+        let db_path = temp_dir.join("test_registry.bin");
 
-        let mut driver = SqliteRegistryDriver::new(&db_path);
+        let mut driver = TransactionalPosixStore::new(&db_path);
         assert_eq!(driver.db_path(), db_path.as_path());
         assert_eq!(
-            SqliteRegistryDriver::system_db_path(),
-            "/var/lib/msi/registry.db"
+            TransactionalPosixStore::system_db_path(),
+            "/var/lib/msi/registry.bin"
         );
         assert_eq!(
-            SqliteRegistryDriver::user_db_path(),
-            "~/.config/msi/registry.db"
+            TransactionalPosixStore::user_db_path(),
+            "~/.config/msi/registry.bin"
         );
-        assert_ne!(SqliteRegistryDriver::initialize_schema_sql(), "");
+        assert_eq!(&POSIX_REGISTRY_MAGIC, b"MSIR");
 
         let test_k = "Software\\TestVendor\\App";
-        driver.set_value(
-            RegistryRoot::LocalMachine,
-            test_k,
-            Some("Version"),
-            RegistryValue::Sz("3.1.4".to_string()),
-        );
-        driver.set_value(
-            RegistryRoot::LocalMachine,
-            test_k,
-            Some("Timeout"),
-            RegistryValue::Dword(30),
-        );
-        driver.set_value(
-            RegistryRoot::LocalMachine,
-            test_k,
-            Some("LargeInt"),
-            RegistryValue::Qword(999_888_777_666),
-        );
-        driver.set_value(
-            RegistryRoot::LocalMachine,
-            test_k,
-            Some("Paths"),
-            RegistryValue::MultiSz(vec!["/usr/bin".to_string(), "/usr/local/bin".to_string()]),
-        );
-        driver.set_value(
-            RegistryRoot::LocalMachine,
-            test_k,
-            Some("Data"),
-            RegistryValue::Binary(vec![1, 2, 3, 4]),
-        );
+        for (name, val) in [
+            ("Version", RegistryValue::Sz("3.1.4".to_string())),
+            ("Timeout", RegistryValue::Dword(30)),
+            ("LargeInt", RegistryValue::Qword(999_888_777_666)),
+            (
+                "Paths",
+                RegistryValue::MultiSz(vec!["/usr/bin".to_string(), "/usr/local/bin".to_string()]),
+            ),
+            ("Data", RegistryValue::Binary(vec![1, 2, 3, 4])),
+        ] {
+            driver.set_value(RegistryRoot::LocalMachine, test_k, Some(name), val);
+        }
         driver.set_value(
             RegistryRoot::CurrentUser,
             test_k,
@@ -2142,23 +2166,23 @@ mod tests {
         assert!(driver.save_to_disk().is_ok());
         assert!(db_path.exists());
 
-        // Test save failure when parent directory cannot be created (is a file)
         let blocking_file = temp_dir.join("blocking_file.txt");
         assert!(std::fs::write(&blocking_file, b"occupied").is_ok());
-        let uncreatable_driver =
-            SqliteRegistryDriver::new(blocking_file.join("sub").join("reg.db"));
-        assert!(uncreatable_driver.save_to_disk().is_err());
+        assert!(
+            TransactionalPosixStore::new(blocking_file.join("sub").join("reg.db"))
+                .save_to_disk()
+                .is_err()
+        );
+        assert!(TransactionalPosixStore::new(&temp_dir)
+            .save_to_disk()
+            .is_err());
 
-        // Test save failure when db_path cannot be written (is a directory)
-        let unwritable_driver = SqliteRegistryDriver::new(&temp_dir);
-        assert!(unwritable_driver.save_to_disk().is_err());
-
-        let nonexistent_db = temp_dir.join("nonexistent_db.sqlite");
-        assert!(SqliteRegistryDriver::load_from_disk(&nonexistent_db).is_err());
+        let nonexistent_db = temp_dir.join("nonexistent_store.bin");
+        assert!(TransactionalPosixStore::load_from_disk(&nonexistent_db).is_err());
 
         for restored in [
-            SqliteRegistryDriver::load_from_disk(&db_path),
-            SqliteRegistryDriver::load_from_disk(&nonexistent_db),
+            TransactionalPosixStore::load_from_disk(&db_path),
+            TransactionalPosixStore::load_from_disk(&nonexistent_db),
         ]
         .into_iter()
         .flatten()
@@ -2192,20 +2216,16 @@ mod tests {
             );
         }
 
-        let _ = std::fs::remove_file(&blocking_file);
-        let _ = std::fs::remove_file(&db_path);
-        let _ = std::fs::remove_dir(&temp_dir);
+        assert!(std::fs::remove_file(&blocking_file).is_ok());
+        assert!(std::fs::remove_file(&db_path).is_ok());
+        assert!(std::fs::remove_dir(&temp_dir).is_ok());
     }
 
-    /// Tests SQL parser edge cases, save without parent directory, subkeys filtering, and unknown root rollback.
+    /// Tests saving without a parent directory component, subkey filtering, and unknown-root rollback.
     #[test]
-    fn test_sqlite_registry_driver_parser_edge_cases_and_roots() {
-        let temp_dir = std::env::temp_dir().join(format!("msi_reg_edge_{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&temp_dir);
-
-        // Test save_to_disk when path has no parent directory component (parent is "")
+    fn test_posix_registry_store_save_subkeys_and_rollback() {
         let current_dir_db = PathBuf::from(format!("standalone_test_{}.db", std::process::id()));
-        let mut no_parent_driver = SqliteRegistryDriver::new(&current_dir_db);
+        let mut no_parent_driver = TransactionalPosixStore::new(&current_dir_db);
         no_parent_driver.set_value(
             RegistryRoot::LocalMachine,
             "Software\\Test",
@@ -2213,13 +2233,9 @@ mod tests {
             RegistryValue::Dword(1),
         );
         assert!(no_parent_driver.save_to_disk().is_ok());
-        let _ = std::fs::remove_file(&current_dir_db);
+        drop(std::fs::remove_file(&current_dir_db));
 
-        // Test list_subkeys branches:
-        // 1. Key where path == norm_parent (so p != norm_parent is false)
-        // 2. Key with different root_id (so *r == root_id is false)
-        // 3. Key with different prefix (so p.starts_with is false)
-        let mut sk_driver = SqliteRegistryDriver::default();
+        let mut sk_driver = TransactionalPosixStore::default();
         sk_driver.set_value(
             RegistryRoot::LocalMachine,
             "Software\\App",
@@ -2241,10 +2257,9 @@ mod tests {
         let subkeys = sk_driver.list_subkeys(RegistryRoot::LocalMachine, "Software\\App");
         assert_eq!(subkeys.len(), 0);
 
-        // Test rollback with unknown root_name (exercising continue; branch)
-        let mut rb_driver = SqliteRegistryDriver::default();
+        let mut rb_driver = TransactionalPosixStore::default();
         rb_driver.begin_transaction();
-        rb_driver.transaction_log.push(SqliteTransactionLogEntry {
+        rb_driver.transaction_log.push(PosixRegistryJournalEntry {
             tx_id: 1,
             action: "INSERT".to_string(),
             root_name: "INVALID_ROOT_NAME".to_string(),
@@ -2253,44 +2268,74 @@ mod tests {
             old_value: None,
         });
         rb_driver.rollback();
+    }
 
-        // Test load_from_disk with edge-case SQL lines
-        let edge_sql_path = temp_dir.join("edge_cases.sql");
-        let edge_sql = r"
-INSERT OR REPLACE INTO keys INVALID NO VALUES
-INSERT OR REPLACE INTO keys VALUES (1, 2)
-INSERT OR REPLACE INTO keys VALUES (1, 2);
-INSERT OR REPLACE INTO keys VALUES (not_int, 2, 'path');
-INSERT OR REPLACE INTO keys VALUES (1, not_int, 'path');
-INSERT OR REPLACE INTO keys VALUES (10, 2, 'valid\path');
-INSERT OR REPLACE INTO values INVALID NO VALUES
-INSERT OR REPLACE INTO values VALUES (1, 2)
-INSERT OR REPLACE INTO values VALUES (1, 2);
-INSERT OR REPLACE INTO values VALUES (not_int, NULL, 'REG_SZ', 'val');
-INSERT OR REPLACE INTO values VALUES (10, 'OddHex', 'REG_BINARY', '123');
-INSERT OR REPLACE INTO values VALUES (10, 'Fallback', 'REG_CUSTOM_TYPE', 'raw_text');
-";
-        assert!(std::fs::write(&edge_sql_path, edge_sql).is_ok());
-        let nonexistent_db = temp_dir.join("nonexistent_edge.sqlite");
-        for loaded in [
-            SqliteRegistryDriver::load_from_disk(&edge_sql_path),
-            SqliteRegistryDriver::load_from_disk(&nonexistent_db),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            assert_eq!(
-                loaded.get_value(RegistryRoot::LocalMachine, r"valid\path", Some("OddHex")),
-                Some(RegistryValue::Binary(vec![0x12]))
-            );
-            assert_eq!(
-                loaded.get_value(RegistryRoot::LocalMachine, r"valid\path", Some("Fallback")),
-                Some(RegistryValue::Sz("raw_text".to_string()))
-            );
-        }
+    /// Tests binary deserialization validation across corrupt headers, CRC32 mismatch, bad version, and truncated cells.
+    #[test]
+    fn test_posix_registry_store_binary_validation_edge_cases() {
+        assert!(TransactionalPosixStore::from_binary_bytes(b"short", ":memory:").is_err());
+        assert!(TransactionalPosixStore::from_binary_bytes(&[0u8; 24], ":memory:").is_err());
 
-        let _ = std::fs::remove_file(&edge_sql_path);
-        let _ = std::fs::remove_dir(&temp_dir);
+        let mut semi_store = TransactionalPosixStore::open_in_memory();
+        semi_store.set_value(
+            RegistryRoot::LocalMachine,
+            "Software\\Semi'Quote",
+            Some("List;Name"),
+            RegistryValue::MultiSz(vec!["a;b".to_string(), "c\nd".to_string()]),
+        );
+        let mut raw = semi_store.to_binary_bytes();
+        let round =
+            TransactionalPosixStore::from_binary_bytes(&raw, ":memory:").unwrap_or_default();
+        assert_eq!(
+            round.get_value(
+                RegistryRoot::LocalMachine,
+                "Software\\Semi'Quote",
+                Some("List;Name")
+            ),
+            Some(RegistryValue::MultiSz(vec![
+                "a;b".to_string(),
+                "c\nd".to_string()
+            ]))
+        );
+
+        let last = raw.len() - 1;
+        crate::error::slice_with_mut(&mut raw, last, |b| *b ^= 0xFF);
+        assert!(TransactionalPosixStore::from_binary_bytes(&raw, ":memory:").is_err());
+
+        let seal = |mut v: Vec<u8>| {
+            let c = crate::platform::partition::compute_crc32(&v);
+            v.extend_from_slice(&c.to_le_bytes());
+            v
+        };
+
+        let mut bad_ver = Vec::from(POSIX_REGISTRY_MAGIC);
+        bad_ver.extend_from_slice(&99u32.to_le_bytes());
+        bad_ver.extend_from_slice(&0u32.to_le_bytes());
+        bad_ver.extend_from_slice(&0u32.to_le_bytes());
+        assert!(TransactionalPosixStore::from_binary_bytes(&seal(bad_ver), ":memory:").is_err());
+
+        let mut bad_tag = Vec::from(POSIX_REGISTRY_MAGIC);
+        bad_tag.extend_from_slice(&1u32.to_le_bytes());
+        bad_tag.extend_from_slice(&0u32.to_le_bytes());
+        bad_tag.extend_from_slice(&1u32.to_le_bytes());
+        bad_tag.extend_from_slice(&1u64.to_le_bytes());
+        bad_tag.extend_from_slice(&[0, 99]);
+        assert!(TransactionalPosixStore::from_binary_bytes(&seal(bad_tag), ":memory:").is_err());
+
+        let mut trunc_key = Vec::from(POSIX_REGISTRY_MAGIC);
+        trunc_key.extend_from_slice(&1u32.to_le_bytes());
+        trunc_key.extend_from_slice(&1u32.to_le_bytes());
+        trunc_key.extend_from_slice(&0u32.to_le_bytes());
+        assert!(TransactionalPosixStore::from_binary_bytes(&seal(trunc_key), ":memory:").is_err());
+
+        let mut bad_utf8 = Vec::from(POSIX_REGISTRY_MAGIC);
+        bad_utf8.extend_from_slice(&1u32.to_le_bytes());
+        bad_utf8.extend_from_slice(&1u32.to_le_bytes());
+        bad_utf8.extend_from_slice(&1u64.to_le_bytes());
+        bad_utf8.extend_from_slice(&2u32.to_le_bytes());
+        bad_utf8.extend_from_slice(&2u32.to_le_bytes());
+        bad_utf8.extend_from_slice(&[0xFF, 0xFE]);
+        assert!(TransactionalPosixStore::from_binary_bytes(&seal(bad_utf8), ":memory:").is_err());
     }
 
     /// Tests `SharedDLLs` reference counting helpers on `RegistryStore`.
@@ -2326,7 +2371,7 @@ INSERT OR REPLACE INTO values VALUES (10, 'Fallback', 'REG_CUSTOM_TYPE', 'raw_te
         assert!(store.increment_shared_dll_ref("").is_err());
         assert!(store.decrement_shared_dll_ref("").is_err());
     }
-    #[allow(clippy::cognitive_complexity)]
+
     /// Tests component client `ProductCode` tracking per `ComponentId` GUID on `RegistryStore`.
     #[test]
     fn test_registry_store_component_client_tracking() {
@@ -2435,142 +2480,38 @@ INSERT OR REPLACE INTO values VALUES (10, 'Fallback', 'REG_CUSTOM_TYPE', 'raw_te
         assert!(store.is_component_shared("").is_err());
     }
 
-    /// Tests `Win32RegistryApi` command generation and in-store operations, and `SqliteRegistryDriver::new_wal`.
-    #[test]
-    #[allow(clippy::too_many_lines)]
-    fn test_win32_registry_api_and_wal_driver() {
-        // WAL driver constructor
-        let wal_driver = SqliteRegistryDriver::new_wal(":memory:");
-        assert_eq!(wal_driver.db_path(), Path::new(":memory:"));
-
-        // Win32 Registry API command generation
-        let create_cmd =
-            Win32RegistryApi::create_key_command(RegistryRoot::LocalMachine, r"Software\LibScript");
-        assert_eq!(create_cmd, r#"reg.exe add "HKLM\Software\LibScript" /f"#);
-
-        // Set value variants
-        let sz_cmd = Win32RegistryApi::set_value_command(
-            RegistryRoot::LocalMachine,
-            r"Software\LibScript",
-            Some("Version"),
-            &RegistryValue::Sz("2.0.0".to_string()),
-        );
+    /// Exercises `Win32RegistryApi` delete commands and `RegistryStore` in-store mutations.
+    fn assert_win32_registry_delete_and_store_ops() {
         assert_eq!(
-            sz_cmd,
-            r#"reg.exe add "HKLM\Software\LibScript" /v "Version" /t REG_SZ /d "2.0.0" /f"#
-        );
-
-        let expand_sz_cmd = Win32RegistryApi::set_value_command(
-            RegistryRoot::CurrentUser,
-            "Environment",
-            Some("PATH"),
-            &RegistryValue::ExpandSz("%PATH%;C:\\LibScript".to_string()),
-        );
-        assert_eq!(
-            expand_sz_cmd,
-            r#"reg.exe add "HKCU\Environment" /v "PATH" /t REG_EXPAND_SZ /d "%PATH%;C:\LibScript" /f"#
-        );
-
-        let dword_cmd = Win32RegistryApi::set_value_command(
-            RegistryRoot::LocalMachine,
-            r"Software\LibScript",
-            Some("Port"),
-            &RegistryValue::Dword(3306),
-        );
-        assert_eq!(
-            dword_cmd,
-            r#"reg.exe add "HKLM\Software\LibScript" /v "Port" /t REG_DWORD /d "3306" /f"#
-        );
-
-        let qword_cmd = Win32RegistryApi::set_value_command(
-            RegistryRoot::LocalMachine,
-            r"Software\LibScript",
-            Some("BigVal"),
-            &RegistryValue::Qword(10_000_000_000),
-        );
-        assert_eq!(
-            qword_cmd,
-            r#"reg.exe add "HKLM\Software\LibScript" /v "BigVal" /t REG_QWORD /d "10000000000" /f"#
-        );
-
-        let bin_cmd = Win32RegistryApi::set_value_command(
-            RegistryRoot::LocalMachine,
-            r"Software\LibScript",
-            Some("BinaryData"),
-            &RegistryValue::Binary(vec![0xDE, 0xAD, 0xBE, 0xEF]),
-        );
-        assert_eq!(
-            bin_cmd,
-            r#"reg.exe add "HKLM\Software\LibScript" /v "BinaryData" /t REG_BINARY /d "DEADBEEF" /f"#
-        );
-
-        let multi_sz_cmd = Win32RegistryApi::set_value_command(
-            RegistryRoot::LocalMachine,
-            r"Software\LibScript",
-            Some("MultiStrings"),
-            &RegistryValue::MultiSz(vec!["one".to_string(), "two".to_string()]),
-        );
-        assert_eq!(
-            multi_sz_cmd,
-            r#"reg.exe add "HKLM\Software\LibScript" /v "MultiStrings" /t REG_MULTI_SZ /d "one\0two" /f"#
-        );
-
-        let default_val_cmd = Win32RegistryApi::set_value_command(
-            RegistryRoot::ClassesRoot,
-            ".txt",
-            None,
-            &RegistryValue::Sz("txtfile".to_string()),
-        );
-        assert_eq!(
-            default_val_cmd,
-            r#"reg.exe add "HKCR\.txt" /ve /t REG_SZ /d "txtfile" /f"#
-        );
-        let empty_name_cmd = Win32RegistryApi::set_value_command(
-            RegistryRoot::ClassesRoot,
-            ".txt",
-            Some(""),
-            &RegistryValue::Sz("txtfile".to_string()),
-        );
-        assert_eq!(
-            empty_name_cmd,
-            r#"reg.exe add "HKCR\.txt" /ve /t REG_SZ /d "txtfile" /f"#
-        );
-
-        // Delete value commands
-        let del_val_cmd = Win32RegistryApi::delete_value_command(
-            RegistryRoot::LocalMachine,
-            r"Software\LibScript",
-            Some("Version"),
-        );
-        assert_eq!(
-            del_val_cmd,
+            Win32RegistryApi::delete_value_command(
+                RegistryRoot::LocalMachine,
+                r"Software\LibScript",
+                Some("Version")
+            ),
             r#"reg.exe delete "HKLM\Software\LibScript" /v "Version" /f"#
         );
-
-        let del_def_cmd =
-            Win32RegistryApi::delete_value_command(RegistryRoot::ClassesRoot, ".txt", None);
-        assert_eq!(del_def_cmd, r#"reg.exe delete "HKCR\.txt" /ve /f"#);
-        let del_empty_cmd =
-            Win32RegistryApi::delete_value_command(RegistryRoot::ClassesRoot, ".txt", Some(""));
-        assert_eq!(del_empty_cmd, r#"reg.exe delete "HKCR\.txt" /ve /f"#);
-
-        // Delete key command
-        let del_key_cmd =
-            Win32RegistryApi::delete_key_command(RegistryRoot::LocalMachine, r"Software\LibScript");
         assert_eq!(
-            del_key_cmd,
+            Win32RegistryApi::delete_value_command(RegistryRoot::ClassesRoot, ".txt", None),
+            r#"reg.exe delete "HKCR\.txt" /ve /f"#
+        );
+        assert_eq!(
+            Win32RegistryApi::delete_value_command(RegistryRoot::ClassesRoot, ".txt", Some("")),
+            r#"reg.exe delete "HKCR\.txt" /ve /f"#
+        );
+        assert_eq!(
+            Win32RegistryApi::delete_key_command(RegistryRoot::LocalMachine, r"Software\LibScript"),
             r#"reg.exe delete "HKLM\Software\LibScript" /va /f"#
         );
 
-        // In-store operations
         let mut store = RegistryStore::new();
-        let created = Win32RegistryApi::create_key_in_store(
-            &mut store,
-            RegistryRoot::LocalMachine,
-            r"Software\LibScript",
+        assert_eq!(
+            Win32RegistryApi::create_key_in_store(
+                &mut store,
+                RegistryRoot::LocalMachine,
+                r"Software\LibScript"
+            ),
+            r"Software\LibScript"
         );
-        assert_eq!(created, r"Software\LibScript");
-
         Win32RegistryApi::set_value_in_store(
             &mut store,
             RegistryRoot::LocalMachine,
@@ -2588,64 +2529,176 @@ INSERT OR REPLACE INTO values VALUES (10, 'Fallback', 'REG_CUSTOM_TYPE', 'raw_te
         );
     }
 
+    /// Tests `Win32RegistryApi` command generation and in-store operations, and `TransactionalPosixStore::new_journaled`.
+    #[test]
+    fn test_win32_registry_api_and_wal_driver() {
+        let wal_driver = TransactionalPosixStore::new_journaled(":memory:");
+        assert_eq!(wal_driver.db_path(), Path::new(":memory:"));
+        assert_eq!(
+            Win32RegistryApi::create_key_command(RegistryRoot::LocalMachine, r"Software\LibScript"),
+            r#"reg.exe add "HKLM\Software\LibScript" /f"#
+        );
+
+        for (root, key, name, val, expected) in [
+            (
+                RegistryRoot::LocalMachine,
+                r"Software\LibScript",
+                Some("Version"),
+                RegistryValue::Sz("2.0.0".to_string()),
+                r#"reg.exe add "HKLM\Software\LibScript" /v "Version" /t REG_SZ /d "2.0.0" /f"#,
+            ),
+            (
+                RegistryRoot::CurrentUser,
+                "Environment",
+                Some("PATH"),
+                RegistryValue::ExpandSz("%PATH%;C:\\LibScript".to_string()),
+                r#"reg.exe add "HKCU\Environment" /v "PATH" /t REG_EXPAND_SZ /d "%PATH%;C:\LibScript" /f"#,
+            ),
+            (
+                RegistryRoot::LocalMachine,
+                r"Software\LibScript",
+                Some("Port"),
+                RegistryValue::Dword(3306),
+                r#"reg.exe add "HKLM\Software\LibScript" /v "Port" /t REG_DWORD /d "3306" /f"#,
+            ),
+            (
+                RegistryRoot::LocalMachine,
+                r"Software\LibScript",
+                Some("BigVal"),
+                RegistryValue::Qword(10_000_000_000),
+                r#"reg.exe add "HKLM\Software\LibScript" /v "BigVal" /t REG_QWORD /d "10000000000" /f"#,
+            ),
+            (
+                RegistryRoot::LocalMachine,
+                r"Software\LibScript",
+                Some("BinaryData"),
+                RegistryValue::Binary(vec![0xDE, 0xAD, 0xBE, 0xEF]),
+                r#"reg.exe add "HKLM\Software\LibScript" /v "BinaryData" /t REG_BINARY /d "DEADBEEF" /f"#,
+            ),
+            (
+                RegistryRoot::LocalMachine,
+                r"Software\LibScript",
+                Some("MultiStrings"),
+                RegistryValue::MultiSz(vec!["one".to_string(), "two".to_string()]),
+                r#"reg.exe add "HKLM\Software\LibScript" /v "MultiStrings" /t REG_MULTI_SZ /d "one\0two" /f"#,
+            ),
+            (
+                RegistryRoot::ClassesRoot,
+                ".txt",
+                None,
+                RegistryValue::Sz("txtfile".to_string()),
+                r#"reg.exe add "HKCR\.txt" /ve /t REG_SZ /d "txtfile" /f"#,
+            ),
+            (
+                RegistryRoot::ClassesRoot,
+                ".txt",
+                Some(""),
+                RegistryValue::Sz("txtfile".to_string()),
+                r#"reg.exe add "HKCR\.txt" /ve /t REG_SZ /d "txtfile" /f"#,
+            ),
+        ] {
+            assert_eq!(
+                Win32RegistryApi::set_value_command(root, key, name, &val),
+                expected
+            );
+        }
+        assert_win32_registry_delete_and_store_ops();
+    }
+
     #[test]
     fn test_registry_root_try_from() -> Result<()> {
-        assert_eq!(RegistryRoot::try_from(0u32)?, RegistryRoot::ClassesRoot);
-        assert_eq!(RegistryRoot::try_from(-1i32)?, RegistryRoot::LocalMachine);
-        assert_eq!(RegistryRoot::try_from(0i32)?, RegistryRoot::ClassesRoot);
-        assert_eq!(RegistryRoot::try_from(1i32)?, RegistryRoot::CurrentUser);
-        assert_eq!(RegistryRoot::try_from(2i32)?, RegistryRoot::LocalMachine);
-        assert_eq!(RegistryRoot::try_from(3i32)?, RegistryRoot::Users);
-        assert!(RegistryRoot::try_from(99i32).is_err());
+        crate::check_eq!(RegistryRoot::try_from(0u32)?, RegistryRoot::ClassesRoot);
+        crate::check_eq!(RegistryRoot::try_from(-1i32)?, RegistryRoot::LocalMachine);
+        crate::check_eq!(RegistryRoot::try_from(0i32)?, RegistryRoot::ClassesRoot);
+        crate::check_eq!(RegistryRoot::try_from(1i32)?, RegistryRoot::CurrentUser);
+        crate::check_eq!(RegistryRoot::try_from(2i32)?, RegistryRoot::LocalMachine);
+        crate::check_eq!(RegistryRoot::try_from(3i32)?, RegistryRoot::Users);
+        crate::check!(RegistryRoot::try_from(99i32).is_err());
         Ok(())
     }
 
     #[test]
     fn test_registry_squid_paths() -> Result<()> {
         let p1 = RegistryStore::get_machine_product_path("{01234567-89AB-CDEF-0123-456789ABCDEF}")?;
-        assert!(p1.contains("S-1-5-18"));
-        assert!(p1.contains("Products"));
-        assert!(p1.contains("76543210BA98FEDC1032547698BADCFE"));
+        crate::check!(p1.contains("S-1-5-18"));
+        crate::check!(p1.contains("Products"));
+        crate::check!(p1.contains("76543210BA98FEDC1032547698BADCFE"));
 
         let p2 =
             RegistryStore::get_machine_component_path("{01234567-89AB-CDEF-0123-456789ABCDEF}")?;
-        assert!(p2.contains("S-1-5-18"));
-        assert!(p2.contains("Components"));
-        assert!(p2.contains("76543210BA98FEDC1032547698BADCFE"));
+        crate::check!(p2.contains("S-1-5-18"));
+        crate::check!(p2.contains("Components"));
+        crate::check!(p2.contains("76543210BA98FEDC1032547698BADCFE"));
 
         let p3 = RegistryStore::get_machine_upgrade_path("{01234567-89AB-CDEF-0123-456789ABCDEF}")?;
-        assert!(!p3.contains("S-1-5-18"));
-        assert!(p3.contains("UpgradeCodes"));
-        assert!(p3.contains("76543210BA98FEDC1032547698BADCFE"));
+        crate::check!(!p3.contains("S-1-5-18"));
+        crate::check!(p3.contains("UpgradeCodes"));
+        crate::check!(p3.contains("76543210BA98FEDC1032547698BADCFE"));
 
         let p4 = RegistryStore::get_user_product_path("{01234567-89AB-CDEF-0123-456789ABCDEF}")?;
-        assert!(!p4.contains("S-1-5-18"));
-        assert!(p4.contains("Installer\\\\Products"));
-        assert!(p4.contains("76543210BA98FEDC1032547698BADCFE"));
+        crate::check!(!p4.contains("S-1-5-18"));
+        crate::check!(p4.contains("Installer\\\\Products"));
+        crate::check!(p4.contains("76543210BA98FEDC1032547698BADCFE"));
 
         let p5 = RegistryStore::get_user_feature_path("{01234567-89AB-CDEF-0123-456789ABCDEF}")?;
-        assert!(!p5.contains("S-1-5-18"));
-        assert!(p5.contains("Installer\\\\Features"));
-        assert!(p5.contains("76543210BA98FEDC1032547698BADCFE"));
+        crate::check!(!p5.contains("S-1-5-18"));
+        crate::check!(p5.contains("Installer\\\\Features"));
+        crate::check!(p5.contains("76543210BA98FEDC1032547698BADCFE"));
 
         let p6 = RegistryStore::get_user_upgrade_path("{01234567-89AB-CDEF-0123-456789ABCDEF}")?;
-        assert!(!p6.contains("S-1-5-18"));
-        assert!(p6.contains("Installer\\\\UpgradeCodes"));
-        assert!(p6.contains("76543210BA98FEDC1032547698BADCFE"));
+        crate::check!(!p6.contains("S-1-5-18"));
+        crate::check!(p6.contains("Installer\\\\UpgradeCodes"));
+        crate::check!(p6.contains("76543210BA98FEDC1032547698BADCFE"));
 
-        let mut sqlite = SqliteRegistryDriver::default();
-        assert!(sqlite
-            .list_values(RegistryRoot::LocalMachine, r"Software\Nonexistent")
-            .is_empty());
-        sqlite.set_value(
+        let mut posix_store = TransactionalPosixStore::default();
+        crate::check_eq!(
+            posix_store
+                .list_values(RegistryRoot::LocalMachine, r"Software\Nonexistent")
+                .len(),
+            0
+        );
+        posix_store.set_value(
             RegistryRoot::LocalMachine,
             r"Software\TestListValues",
             Some("Val1"),
             RegistryValue::Sz("Hello".to_string()),
         );
-        let listed = sqlite.list_values(RegistryRoot::LocalMachine, r"Software\TestListValues");
-        assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].0.as_deref(), Some("Val1"));
+        let listed =
+            posix_store.list_values(RegistryRoot::LocalMachine, r"Software\TestListValues");
+        crate::check_eq!(listed.len(), 1);
+        crate::check_eq!(
+            crate::error::slice_get(&listed, 0)?.0.as_deref(),
+            Some("Val1")
+        );
+
+        crate::check_eq!(
+            RegistryStore::apply_wow6432node_reflection(
+                r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList",
+                true,
+                false,
+            ),
+            r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList"
+        );
+        let mut store = RegistryStore::new();
+        store.set_value(
+            RegistryRoot::CurrentUser,
+            r"Software\OtherRoot",
+            Some("K"),
+            RegistryValue::Sz("V".to_string()),
+        );
+        store.set_value(
+            RegistryRoot::LocalMachine,
+            r"Software\ExactKey",
+            Some("K"),
+            RegistryValue::Sz("V".to_string()),
+        );
+        crate::check!(store
+            .get_first_value_for_key(RegistryRoot::LocalMachine, r"Software\OtherRoot")
+            .is_none());
+        crate::check_eq!(
+            store.delete_subtree(RegistryRoot::LocalMachine, r"Software\ExactKey"),
+            1
+        );
         Ok(())
     }
 }

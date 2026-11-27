@@ -6,7 +6,7 @@ Whether you need to:
 1. Build Windows Installer (`.msi`) packages natively on Linux or macOS CI/CD runners without Windows or Wine,
 2. Execute, repair, or uninstall `.msi` packages on POSIX systems with two-phase rollback transactions,
 3. Replace the WiX Toolset (`candle`, `light`, `dark`, `heat`, `wix`, `torch`, `pyro`, `lit`, `smoke`),
-4. Replace GNOME MSI tools (`msiinfo`, `msibuild`, `msidump`, `msidiff`, `msiextract`, `wixl`) and `msiexec`,
+4. Replace GNOME MSI tools (`msiinfo`, `msibuild`, `msidump`, `msidiff`, `msiextract`, `wixl`), Windows SDK utilities (`msidb`, `msinfo32`), and `msiexec`,
 5. Embed MSI creation, manipulation, or SQL querying directly into a Rust application, or
 6. Automate installer packaging and extraction via Python scripts,
 
@@ -33,12 +33,15 @@ this guide provides end-to-end instructions and concrete, copy-pasteable example
     - [`pyro`: Patch Package Builder (`.msp`)](#pyro-patch-package-builder-msp)
     - [`lit`: WiX Library Builder (`.wixlib`)](#lit-wix-library-builder-wixlib)
     - [`smoke`: Package Validator (ICE Engine)](#smoke-package-validator-ice-engine)
-  - [GNOME MSI Toolset Compatible Binaries](#gnome-msi-toolset-compatible-binaries)
+  - [GNOME MSI Toolset & Windows SDK Compatible Binaries](#gnome-msi-toolset--windows-sdk-compatible-binaries)
     - [`msiinfo`: Metadata, Tables, and Stream Inspector](#msiinfo-metadata-tables-and-stream-inspector)
     - [`msibuild`: Stream and IDT Manipulator](#msibuild-stream-and-idt-manipulator)
+    - [`msidb`: Windows SDK Database Manipulator](#msidb-windows-sdk-database-manipulator)
     - [`msidump`: Package Archive Dumper](#msidump-package-archive-dumper)
     - [`msidiff`: Relational and Stream Diffing](#msidiff-relational-and-stream-diffing)
     - [`msiextract`: Cabinet Payload Extractor](#msiextract-cabinet-payload-extractor)
+    - [`wixl`: GNOME Single-Step WiX Builder](#wixl-gnome-single-step-wix-builder)
+    - [`msinfo32`: System Information & `.nfo` Generator](#msinfo32-system-information--nfo-generator)
   - [Graphical (GUI) and Terminal (TUI) Installers](#graphical-gui-and-terminal-tui-installers)
     - [`msi-gui`: Interactive Desktop Wizard](#msi-gui-interactive-desktop-wizard)
     - [Terminal TUI Wizard (`msi-cli --tui`)](#terminal-tui-wizard-msi-cli---tui)
@@ -128,10 +131,12 @@ pip install dist/msi-*.whl
 | `smoke` | Standalone ICE validation tool | WiX Toolset `smoke.exe` |
 | `msiinfo` | Summary information, table, and stream inspector | GNOME `msiinfo` |
 | `msibuild` | Low-level stream and table manipulator | GNOME `msibuild` |
+| `msidb` | Windows SDK database table, stream, storage, and transform utility | Windows SDK / Wine `msidb.exe` |
 | `msidump` | Archive dumper (IDT tables and binary streams) | GNOME `msidump` |
 | `msidiff` | Database diff tool | GNOME `msidiff` |
 | `msiextract` | File payload extractor from cabinets | GNOME `msiextract` |
 | `wixl` | Single-step `.wxs` to `.msi` compiler and linker shim | GNOME `wixl` |
+| `msinfo32` | System summary inspection and `.nfo` / plain-text report utility | Microsoft / Wine `msinfo32.exe` |
 | `msi-gui` | Desktop native GUI installer wizard | Windows Installer UI |
 
 ---
@@ -154,9 +159,36 @@ Package: MyApplication
 Version: 1.2.0
 Manufacturer: Acme Corporation
 ProductCode: {12345678-1234-1234-1234-1234567890AB}
+Architecture: x64 (64-bit)
+Template: x64;1033
+InstallerVersion: 500
 ```
 
-#### 2. Installing Packages (`install`)
+#### 2. Creating a New Package Scaffold (`create`)
+
+```bash
+msi create \
+  --name "MyApplication" \
+  --manufacturer "Acme Corporation" \
+  --version "1.2.0" \
+  --product-code "{12345678-1234-1234-1234-1234567890AB}"
+```
+
+#### 3. Compiling and Packing WiX Sources or JSON Manifests (`pack`)
+
+```bash
+# Compile and link .wxs source files directly into an MSI
+msi pack -o ./MyApplication.msi ./Product.wxs --arch x64 -d Version=1.2.0
+
+# Synthesize an MSI directly from a packaging.json manifest and optional variable schema
+msi pack -o ./MyApplication.msi \
+  --manifest ./packaging.json \
+  --schema ./vars.schema.json \
+  --arch arm64 \
+  ./payload.wxs
+```
+
+#### 4. Installing Packages (`install`)
 
 ```bash
 # Full interactive GUI installation
@@ -179,7 +211,7 @@ Available `--ui` options:
 - `reduced`: Reduced UI (`/qr`).
 - `full`: Full interactive modal dialogs (`/qf`).
 
-#### 3. Uninstalling Packages (`uninstall`)
+#### 5. Uninstalling Packages (`uninstall`)
 
 ```bash
 # Uninstall silently using package file
@@ -189,7 +221,7 @@ msi uninstall ./MyApplication.msi --ui quiet --log ./uninstall.log
 msi uninstall ./MyApplication.msi --ui basic
 ```
 
-#### 4. Repairing Installations (`repair`)
+#### 6. Repairing Installations (`repair`)
 
 ```bash
 # Repair with standard flags (reinstall missing files, registry, shortcuts)
@@ -211,7 +243,7 @@ Standard repair flag characters (`--flags`):
 - `s`: Reinstall all shortcuts and overwrite existing icons.
 - `v`: Run from source and re-cache local package.
 
-#### 5. Administrative Installation (`admin`)
+#### 7. Administrative Installation (`admin`)
 
 Creates a source image on a network share or local directory for administrative deployment:
 
@@ -219,7 +251,7 @@ Creates a source image on a network share or local directory for administrative 
 msi admin ./MyApplication.msi --ui basic --log ./admin.log
 ```
 
-#### 6. Advertising Products (`advertise`)
+#### 8. Advertising Products (`advertise`)
 
 Advertises product features to the system without copying local binaries:
 
@@ -231,13 +263,13 @@ msi advertise ./MyApplication.msi
 msi advertise ./MyApplication.msi --user
 ```
 
-#### 7. Applying Patch Packages (`patch`)
+#### 9. Applying Patch Packages (`patch`)
 
 ```bash
 msi patch ./MyApplication.msi ./Update1.msp --ui basic --log ./patch.log
 ```
 
-#### 8. Harvesting Files into WiX XML (`harvest`)
+#### 10. Harvesting Files into WiX XML (`harvest`)
 
 ```bash
 # Harvest a directory tree into a WiX ComponentGroup
@@ -254,7 +286,7 @@ msi harvest ./settings.reg
   --output ./registry.wxs
 ```
 
-#### 9. Decompiling an MSI Database (`decompile`)
+#### 11. Decompiling an MSI Database (`decompile`)
 
 ```bash
 # Decompile database into WiX XML and extract embedded cabinets/streams
@@ -263,7 +295,7 @@ msi decompile ./MyApplication.msi
   --extract-assets ./assets/
 ```
 
-#### 10. Privileged Worker Daemon (`worker`)
+#### 12. Privileged Worker Daemon (`worker`)
 
 Runs the background privileged transaction executor listening on a Unix domain socket or Windows named pipe:
 
@@ -351,7 +383,7 @@ candle
 ```
 
 Supported flags:
-- `-arch <x86|x64|arm64>`: Target processor architecture.
+- `-arch <x86|x64|arm|arm64|ia64|neutral>`: Target processor architecture.
 - `-d<var>=<val>`: Define preprocessor variable `$(var.NAME)`.
 - `-I<dir>`: Add directory to include resolution search path (`<?include?>`).
 - `-ext <extension>`: Load WiX compiler extension.
@@ -483,9 +515,9 @@ smoke MyApplication.msi -ice:ICE01 -ice:ICE03 -sice:ICE18
 
 ---
 
-### GNOME MSI Toolset Compatible Binaries
+### GNOME MSI Toolset & Windows SDK Compatible Binaries
 
-`msi-rs` provides full command and argument parity with the Linux `msitools` suite.
+`msi-rs` provides full command and argument parity with the Linux `msitools` suite as well as Windows SDK / Wine `msidb` and `msinfo32` utilities.
 
 #### `msiinfo`: Metadata, Tables, and Stream Inspector
 
@@ -519,6 +551,26 @@ msibuild MyApplication.msi -a "#cab1.cab" ./new_payload.cab
 
 # Remove a stream from the MSI CFB container
 msibuild MyApplication.msi -s "#old_stream"
+```
+
+#### `msidb`: Windows SDK Database Manipulator
+
+Replicates Windows SDK / Wine `msidb.exe` for importing/exporting `.idt` tables, merging databases, managing streams/storages, and applying or generating transforms:
+
+```bash
+# Export specific tables (or '*' for all tables) to .idt files
+msidb -d MyApplication.msi -f ./idt_tables -e Property File Component
+
+# Create a new MSI database and import .idt table definitions
+msidb -d NewDatabase.msi -f ./idt_tables -c -i Property.idt Directory.idt
+
+# Add a binary stream (-a), extract a stream (-x), or kill a stream (-k)
+msidb -d MyApplication.msi -a ./payload.cab
+msidb -d MyApplication.msi -x payload.cab
+msidb -d MyApplication.msi -k payload.cab
+
+# Merge another database (-m) or apply a transform (-s)
+msidb -d MyApplication.msi -m MergeModule.msm -s CustomTransform.mst
 ```
 
 #### `msidump`: Package Archive Dumper
@@ -559,6 +611,26 @@ msiextract -C ./extracted_payload --component MainExecutable MyApplication.msi
 msiextract -C ./extracted_payload --feature CoreFeature MyApplication.msi
 ```
 
+#### `wixl`: GNOME Single-Step WiX Builder
+
+Compiles and links `.wxs` XML source files into an `.msi` package in a single command (compatible with GNOME `msitools` `wixl`):
+
+```bash
+wixl -o MyApplication.msi -a x64 -D Version=1.2.0 --sourcedir ./dist Product.wxs
+```
+
+#### `msinfo32`: System Information & `.nfo` Generator
+
+Cross-platform system summary inspection utility replicating `msinfo32.exe` with plain-text and XML `.nfo` output:
+
+```bash
+# Print system summary to stdout
+msinfo32
+
+# Export XML .nfo report and plain-text report filtered by category
+msinfo32 /categories SystemSummary /nfo ./sysinfo.nfo /report ./sysinfo.txt
+```
+
 ---
 
 ### Graphical (GUI) and Terminal (TUI) Installers
@@ -574,14 +646,18 @@ msi-gui ./MyApplication.msi --theme mondo
 # Launch Feature Tree theme with custom window size
 msi-gui ./MyApplication.msi --theme feature-tree --width 640 --height 480
 
-# Launch with pure software rasterizer (for systems without GPU acceleration)
-msi-gui ./MyApplication.msi --backend softbuffer
+# Launch with pure-Rust CPU software framebuffer in headless mode and capture PNG screenshot
+msi-gui ./MyApplication.msi --headless --backend software --screenshot ./welcome.png
 ```
 
 Available CLI options:
-- `--theme <mondo|installdir|feature-tree>`: Dialog layout flow.
-- `--backend <wgpu|glow|softbuffer>`: Graphics hardware acceleration.
-- `--width <u32>` / `--height <u32>`: Initial window dimensions.
+- `--theme <mondo|install-dir|feature-tree|minimal>`: Dialog layout flow.
+- `--backend <native|software|tui>`: Display presentation backend (`native` X11 window, `software` RGBA rasterizer, `tui` terminal fallback).
+- `--headless`: Run deterministically without opening an OS window.
+- `--script-events <SCRIPT>`: Semicolon/comma-delimited input script (e.g. `tab-next;toggle:AcceptCheck;submit`).
+- `--screenshot <PATH>`: Save rendered `SoftwareBuffer` dialog frame directly to a PNG file.
+- `--dump-state <PATH>`: Export evaluated dialog, control, feature tree, and property state.
+- `--width <u32>` / `--height <u32>`: Explicit client window dimensions in pixels.
 
 #### Terminal TUI Wizard (`msi-cli --tui`)
 
@@ -612,30 +688,29 @@ msi = { version = "0.0.1", path = "../msi-rs/crates/msi" }
 
 ### Creating Packages with `PackageBuilder`
 
-The following complete Rust example demonstrates creating an MSI package from scratch, configuring metadata, adding directory hierarchies, components, features, files, media records, and packing an embedded MSZIP cabinet:
+The following complete Rust example demonstrates creating an MSI package from scratch, configuring metadata and target architecture, adding directory hierarchies, components, features, files, media records, and packing an embedded MSZIP cabinet:
 
 ```rust
 use msi::cab::{CabinetWriter, CompressionType};
 use msi::database::tables::core::{
-    ComponentRow, DirectoryRow, FeatureRow, FileRow, MediaRow,
+    file_attributes, ComponentRow, DirectoryRow, FeatureRow, FileRow, MediaRow,
 };
-use msi::database::tables::record::Record;
 use msi::database::tables::types::{
-    ComponentGuid, ComponentId, DirectoryId, DiskId, FeatureId, FileId, FileName,
+    ComponentGuid, ComponentName, DirectoryId, FeatureName, FileKey,
 };
-use msi::{Package, ProductVersion, Result};
+use msi::{Architecture, Package, ProductVersion, Result};
 use std::path::Path;
 
 fn main() -> Result<()> {
-    let output_path = Path::new("MyApplication.msi");
+    let output_path = std::env::temp_dir().join("msi_rs_usage_example.msi");
 
     // 1. Pack application payload into an MSZIP cabinet archive
-    let mut cab_writer = CabinetWriter::new(CompressionType::MsZip);
+    let mut cab_writer = CabinetWriter::new(CompressionType::Mszip);
     let app_binary_content = b"echo 'Hello from Rust MSI!'";
     cab_writer.add_file("app.sh", app_binary_content)?;
-    let cabinet_bytes = cab_writer.build().unwrap_or_default();
+    let cabinet_bytes = cab_writer.build()?;
 
-    // 2. Initialize PackageBuilder with Product metadata
+    // 2. Initialize PackageBuilder with Product metadata and target architecture
     let version = ProductVersion::new(1, 0, 0);
     let mut builder = Package::builder()
         .product_name("My Custom Rust App")
@@ -643,33 +718,34 @@ fn main() -> Result<()> {
         .version(version)
         .product_code("{A1B2C3D4-E5F6-7890-1234-567890ABCDEF}")
         .upgrade_code("{F1E2D3C4-B5A6-0987-6543-210FEDCBA987}")
+        .architecture(Architecture::X64)
         .add_property("INSTALLLEVEL", "1")
         .add_property("ARPCOMMENTS", "Built with pure Rust msi-rs");
 
     // 3. Define Directory layout
-    // TARGETDIR -> ProgramFilesFolder -> INSTALLDIR
+    // TARGETDIR -> ProgramFiles64Folder -> INSTALLDIR
     builder = builder
         .add_directory(DirectoryRow {
-            directory: DirectoryId::from("TARGETDIR"),
+            directory: DirectoryId::new("TARGETDIR")?,
             directory_parent: None,
             default_dir: "SourceDir".to_string(),
         })
         .add_directory(DirectoryRow {
-            directory: DirectoryId::from("ProgramFilesFolder"),
-            directory_parent: Some(DirectoryId::from("TARGETDIR")),
+            directory: DirectoryId::new("ProgramFiles64Folder")?,
+            directory_parent: Some(DirectoryId::new("TARGETDIR")?),
             default_dir: "PFiles|Program Files".to_string(),
         })
         .add_directory(DirectoryRow {
-            directory: DirectoryId::from("INSTALLDIR"),
-            directory_parent: Some(DirectoryId::from("ProgramFilesFolder")),
+            directory: DirectoryId::new("INSTALLDIR")?,
+            directory_parent: Some(DirectoryId::new("ProgramFiles64Folder")?),
             default_dir: "AppDir|MyCustomApp".to_string(),
         });
 
     // 4. Define Component
     builder = builder.add_component(ComponentRow {
-        component: ComponentId::from("MainComponent"),
-        component_id: Some(ComponentGuid::from("{11111111-2222-3333-4444-555555555555}")),
-        directory: DirectoryId::from("INSTALLDIR"),
+        component: ComponentName::new("MainComponent")?,
+        component_id: Some(ComponentGuid::parse("{11111111-2222-3333-4444-555555555555}")?),
+        directory: DirectoryId::new("INSTALLDIR")?,
         attributes: 0,
         condition: None,
         key_path: Some("app_file".to_string()),
@@ -677,34 +753,31 @@ fn main() -> Result<()> {
 
     // 5. Define Feature
     builder = builder.add_feature(FeatureRow {
-        feature: FeatureId::from("MainFeature"),
+        feature: FeatureName::new("MainFeature")?,
         feature_parent: None,
         title: Some("Core Executable".to_string()),
         description: Some("Installs application binaries".to_string()),
         display: Some(1),
         level: 1,
-        directory: Some(DirectoryId::from("INSTALLDIR")),
+        directory: Some(DirectoryId::new("INSTALLDIR")?),
         attributes: 0,
     });
 
     // 6. Define File record
     builder = builder.add_file(FileRow {
-        file: FileId::from("app_file"),
-        component: ComponentId::from("MainComponent"),
-        file_name: FileName::parse("app.sh").map_err(|e| msi::Error::InvalidArgument {
-            argument: "file_name".to_string(),
-            reason: e.to_string(),
-        })?,
-        file_size: app_binary_content.len() as u32,
+        file: FileKey::new("app_file")?,
+        component: ComponentName::new("MainComponent")?,
+        file_name: "app.sh".to_string(),
+        file_size: i32::try_from(app_binary_content.len()).unwrap_or(0),
         version: None,
         language: None,
-        attributes: Some(512), // msidbFileAttributesChecksum
+        attributes: Some(file_attributes::CHECKSUM),
         sequence: 1,
     });
 
     // 7. Define Media table entry pointing to embedded cabinet
     builder = builder.add_media(MediaRow {
-        disk_id: DiskId::from(1),
+        disk_id: 1,
         last_sequence: 1,
         disk_prompt: None,
         cabinet: Some("#cab1.cab".to_string()),
@@ -717,9 +790,10 @@ fn main() -> Result<()> {
 
     // 9. Build and serialize package to disk
     let package = builder.build()?;
-    package.save(output_path)?;
+    package.save(&output_path)?;
 
     println!("Successfully built '{}'", output_path.display());
+    let _ = std::fs::remove_file(&output_path);
     Ok(())
 }
 ```
@@ -776,9 +850,9 @@ fn inspect_package(path: &Path) -> Result<()> {
         let reader = CabinetReader::new(cab_data)?;
 
         for file in reader.files() {
-            println!("  Extracting '{}' ({} bytes)", file.filename(), file.uncompressed_size());
-            let extracted_bytes = reader.extract_file(file.filename())?;
-            fs::write(file.filename(), extracted_bytes)?;
+            println!("  Extracting '{}' ({} bytes)", file.filename, file.file_size);
+            let extracted_bytes = reader.extract_file(&file.filename)?;
+            fs::write(&file.filename, extracted_bytes)?;
         }
     }
 
@@ -790,7 +864,7 @@ fn inspect_package(path: &Path) -> Result<()> {
 
 ### Executing Windows Installer SQL Dialect
 
-`msi-rs` contains a native pure-Rust SQL executor supporting official Windows Installer SQL queries against [`LinkedDatabase`]:
+`msi-rs` contains a native pure-Rust SQL executor supporting official Windows Installer SQL queries against [`Database`]:
 
 ```rust
 use msi::database::sql::{execute_sql, QueryResult};
@@ -804,7 +878,7 @@ fn run_database_queries(package: &mut Package) -> Result<()> {
     let select_sql = "SELECT `Property`, `Value` FROM `Property` WHERE `Property` = 'ProductName'";
     let result = execute_sql(db, select_sql, &[])?;
 
-    if let QueryResult::Select(rows) = result {
+    if let QueryResult::Select { rows, .. } = result {
         for row in rows {
             println!("Property: {:?} = {:?}", row.get(0), row.get(1));
         }
@@ -839,17 +913,17 @@ use std::fs;
 
 fn cabinet_roundtrip_example() -> Result<()> {
     // 1. Compress files into a CAB archive using MSZIP
-    let mut writer = CabinetWriter::new(CompressionType::MsZip);
+    let mut writer = CabinetWriter::new(CompressionType::Mszip);
     writer.add_file("readme.txt", b"Cabinet archive generated by msi-rs.")?;
     writer.add_file("data.json", b"{\"name\": \"msi-rs\", \"pure_rust\": true}")?;
 
-    let cab_bytes = writer.build();
+    let cab_bytes = writer.build()?;
     fs::write("archive.cab", &cab_bytes)?;
 
     // 2. Read and decompress files from the CAB archive
     let reader = CabinetReader::new(&cab_bytes)?;
     for file_entry in reader.files() {
-        let name = file_entry.filename();
+        let name = &file_entry.filename;
         let payload = reader.extract_file(name)?;
         println!("Decompressed '{}' ({} bytes)", name, payload.len());
     }
@@ -982,6 +1056,7 @@ msi.build_msi(
     product_code="{11111111-2222-3333-4444-555555555555}",
     upgrade_code="{88888888-9999-0000-1111-222222222222}",
     install_dir_name="MyApplication",
+    arch="x64",
     compression=msi.CompressionType.MSZIP,
     progress_callback=on_progress,
 )
@@ -991,7 +1066,7 @@ msi.build_msi(
 
 ### Fluent Package Construction (`msi.PackageBuilder`)
 
-For granular control over GUIDs, directory hierarchies, features, components, and embedded cabinets, use `msi.PackageBuilder`:
+For granular control over GUIDs, target architecture, directory hierarchies, features, components, and embedded cabinets, use `msi.PackageBuilder`:
 
 ```python
 import msi
@@ -1004,15 +1079,16 @@ with msi.PackageBuilder(
     product_code="{AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}",
     upgrade_code="{FFFFFFFF-0000-1111-2222-333333333333}",
 ) as builder:
-    # 1. Add Custom Properties
+    # 1. Configure Target Architecture and Custom Properties
+    builder.set_architecture("x64")
     builder.add_property("ARPHELPLINK", "https://help.example.com")
     builder.add_property("ALLUSERS", "1")
 
     # 2. Define Directory Hierarchy
-    # TARGETDIR -> ProgramFilesFolder -> INSTALLDIR
+    # TARGETDIR -> ProgramFiles64Folder -> INSTALLDIR
     builder.add_directory("TARGETDIR", None, "SourceDir")
-    builder.add_directory("ProgramFilesFolder", "TARGETDIR", "PFiles|Program Files")
-    builder.add_directory("INSTALLDIR", "ProgramFilesFolder", "AppDir|CustomApp")
+    builder.add_directory("ProgramFiles64Folder", "TARGETDIR", "PFiles|Program Files")
+    builder.add_directory("INSTALLDIR", "ProgramFiles64Folder", "AppDir|CustomApp")
 
     # 3. Add Component
     builder.add_component(
@@ -1024,9 +1100,13 @@ with msi.PackageBuilder(
     # 4. Add Features and link Components
     builder.add_feature(
         feat_id="Complete",
+        parent_id=None,
         title="Complete Application",
         description="All binaries and documentation",
+        display=1,
         level=1,
+        dir_id="INSTALLDIR",
+        attributes=0,
     )
     builder.add_feature_component("Complete", "MainBinaryComp")
 

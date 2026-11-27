@@ -1,7 +1,7 @@
 //! Database merge operations.
 
+use crate::database::memory::LinkedDatabase;
 use crate::error::{MsiError, Result};
-use crate::wix::linker::LinkedDatabase;
 
 /// Configuration for a database merge operation.
 #[derive(Debug, Clone, Default)]
@@ -14,27 +14,28 @@ pub struct MergeConfig {
 ///
 /// # Errors
 ///
-/// Returns `MsiError::DatabaseMergeError` if a schema mismatch or a primary key collision occurs.
+/// Returns [`MsiError::DatabaseMerge`] if a schema mismatch or a primary key collision occurs.
 pub(crate) fn merge_databases(
     target: &mut LinkedDatabase,
     other: &LinkedDatabase,
     config: &MergeConfig,
 ) -> Result<()> {
-    let tables_to_merge = config
+    let tables_to_merge: Vec<&str> = config
         .table_name
-        .as_ref()
-        .map_or_else(|| other.catalog.table_names(), |name| vec![name.as_str()]);
+        .as_deref()
+        .map_or_else(|| other.catalog.table_names(), |name| vec![name]);
 
     for table_name in tables_to_merge {
         if let Some(source_schema) = other.catalog.get_table(table_name) {
             if let Some(target_schema) = target.catalog.get_table(table_name) {
                 if source_schema.columns() != target_schema.columns() {
-                    return Err(MsiError::DatabaseMergeError(format!(
-                        "Schema mismatch for table '{table_name}'"
-                    )));
+                    return Err(MsiError::DatabaseMerge {
+                        table: table_name.to_string(),
+                        reason: format!("Schema mismatch for table '{table_name}'"),
+                    });
                 }
             } else {
-                let _ = target.catalog.add_table(source_schema.clone());
+                drop(target.catalog.add_table(source_schema.clone()));
             }
 
             let source_rows: &[crate::database::tables::record::Record] =
@@ -62,14 +63,16 @@ pub(crate) fn merge_databases(
 
                     if same_pk {
                         if source_row.fields() != target_row.fields() {
-                            return Err(MsiError::DatabaseMergeError(format!(
-                                "Merge conflict in table '{table_name}'"
-                            )));
+                            return Err(MsiError::DatabaseMerge {
+                                table: table_name.to_string(),
+                                reason: format!("Merge conflict in table '{table_name}'"),
+                            });
                         }
                         found_collision = true;
                         break;
                     }
                 }
+
                 if !found_collision {
                     rows_to_add.push(source_row.clone());
                 }
@@ -80,9 +83,10 @@ pub(crate) fn merge_databases(
                 target_table.extend(rows_to_add);
             }
         } else {
-            return Err(MsiError::DatabaseMergeError(format!(
-                "Table '{table_name}' not found in source database"
-            )));
+            return Err(MsiError::DatabaseMerge {
+                table: table_name.to_string(),
+                reason: format!("Table '{table_name}' not found in source database"),
+            });
         }
     }
 
@@ -109,8 +113,7 @@ mod tests {
     }
 
     #[test]
-    fn test_merge_success_missing_table_in_target(
-    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    fn test_merge_success_missing_table_in_target() -> Result<()> {
         let mut target = LinkedDatabase::default();
         let mut source = LinkedDatabase::default();
 
@@ -124,15 +127,15 @@ mod tests {
         let config = MergeConfig {
             table_name: Some("TestTable".to_string()),
         };
-        assert!(target.merge(&source, &config).is_ok());
+        crate::check!(target.merge(&source, &config).is_ok());
 
-        assert!(target.catalog.get_table("TestTable").is_some());
-        assert_eq!(target.tables["TestTable"].len(), 1);
+        crate::check!(target.catalog.get_table("TestTable").is_some());
+        crate::check_eq!(crate::error::map_get(&target.tables, "TestTable")?.len(), 1);
         Ok(())
     }
 
     #[test]
-    fn test_merge_success_identical_rows() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    fn test_merge_success_identical_rows() -> Result<()> {
         let mut target = LinkedDatabase::default();
         let mut source = LinkedDatabase::default();
 
@@ -150,14 +153,14 @@ mod tests {
         let config = MergeConfig {
             table_name: Some("TestTable".to_string()),
         };
-        assert!(target.merge(&source, &config).is_ok());
+        crate::check!(target.merge(&source, &config).is_ok());
 
-        assert_eq!(target.tables["TestTable"].len(), 1);
+        crate::check_eq!(crate::error::map_get(&target.tables, "TestTable")?.len(), 1);
         Ok(())
     }
 
     #[test]
-    fn test_merge_success_different_rows() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    fn test_merge_success_different_rows() -> Result<()> {
         let mut target = LinkedDatabase::default();
         let mut source = LinkedDatabase::default();
 
@@ -180,14 +183,14 @@ mod tests {
         let config = MergeConfig {
             table_name: Some("TestTable".to_string()),
         };
-        assert!(target.merge(&source, &config).is_ok());
+        crate::check!(target.merge(&source, &config).is_ok());
 
-        assert_eq!(target.tables["TestTable"].len(), 2);
+        crate::check_eq!(crate::error::map_get(&target.tables, "TestTable")?.len(), 2);
         Ok(())
     }
 
     #[test]
-    fn test_merge_conflict() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    fn test_merge_conflict() -> Result<()> {
         let mut target = LinkedDatabase::default();
         let mut source = LinkedDatabase::default();
 
@@ -211,15 +214,15 @@ mod tests {
             table_name: Some("TestTable".to_string()),
         };
         let err = target.merge(&source, &config).err().unwrap_or_default();
-        assert_eq!(
+        crate::check_eq!(
             err.to_string(),
-            "Database merge error: Merge conflict in table 'TestTable'"
+            "Database merge error on table 'TestTable': Merge conflict in table 'TestTable'"
         );
         Ok(())
     }
 
     #[test]
-    fn test_merge_schema_mismatch() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    fn test_merge_schema_mismatch() -> Result<()> {
         let mut target = LinkedDatabase::default();
         let mut source = LinkedDatabase::default();
 
@@ -227,15 +230,15 @@ mod tests {
 
         let schema2 = TableSchema::new("TestTable")
             .with_column(ColumnDef::new("Id", DataType::String { max_len: 72 }).primary_key()); // missing 'Value' column
-        assert!(source.catalog.add_table(schema2).is_ok());
+        crate::check!(source.catalog.add_table(schema2).is_ok());
 
         let config = MergeConfig {
             table_name: Some("TestTable".to_string()),
         };
         let err = target.merge(&source, &config).err().unwrap_or_default();
-        assert_eq!(
+        crate::check_eq!(
             err.to_string(),
-            "Database merge error: Schema mismatch for table 'TestTable'"
+            "Database merge error on table 'TestTable': Schema mismatch for table 'TestTable'"
         );
         Ok(())
     }
@@ -250,13 +253,13 @@ mod tests {
         };
         let err = target.merge(&source, &config).err().unwrap_or_default();
         assert_eq!(
-            err.to_string(),
-            "Database merge error: Table 'MissingTable' not found in source database"
-        );
+                    err.to_string(),
+                    "Database merge error on table 'MissingTable': Table 'MissingTable' not found in source database"
+                    );
     }
 
     #[test]
-    fn test_merge_all_tables() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    fn test_merge_all_tables() -> Result<()> {
         let mut target = LinkedDatabase::default();
         let mut source = LinkedDatabase::default();
 
@@ -264,10 +267,10 @@ mod tests {
         source.catalog.add_table(make_schema("TestTable2"))?;
 
         let config = MergeConfig::default();
-        assert!(target.merge(&source, &config).is_ok());
+        crate::check!(target.merge(&source, &config).is_ok());
 
-        assert!(target.catalog.get_table("TestTable1").is_some());
-        assert!(target.catalog.get_table("TestTable2").is_some());
+        crate::check!(target.catalog.get_table("TestTable1").is_some());
+        crate::check!(target.catalog.get_table("TestTable2").is_some());
         Ok(())
     }
 

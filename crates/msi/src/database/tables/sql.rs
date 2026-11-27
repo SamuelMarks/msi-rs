@@ -106,17 +106,17 @@ impl SqlDatabaseRow {
     ///
     /// # Arguments
     ///
-    /// * `sql_database` - Appropriate argument value.
-    /// * `server` - Appropriate argument value.
-    /// * `instance` - Appropriate argument value.
-    /// * `database` - Appropriate argument value.
-    /// * `component` - Appropriate argument value.
-    /// * `user` - Appropriate argument value.
-    /// * `attributes` - Appropriate argument value.
+    /// * `sql_database` - Primary key identifier for the `SqlDatabase` row.
+    /// * `server` - Target SQL server hostname or formatted property expression.
+    /// * `instance` - Optional named SQL server instance.
+    /// * `database` - Target database catalog name.
+    /// * `component` - Owning [`ComponentName`] controlling installation lifecycle.
+    /// * `user` - Optional `User` table foreign key for connection credentials.
+    /// * `attributes` - Bitmask of `SqlDatabase` provisioning attributes.
     ///
     /// # Returns
     ///
-    /// An instance of this struct, or an appropriate return type.
+    /// Validated [`SqlDatabaseRow`] instance.
     fn new_impl(
         sql_database: String,
         server: String,
@@ -361,16 +361,16 @@ impl SqlStringRow {
     ///
     /// # Arguments
     ///
-    /// * `sql_string` - Appropriate argument value.
-    /// * `sql_database` - Appropriate argument value.
-    /// * `sql` - Appropriate argument value.
-    /// * `user` - Appropriate argument value.
-    /// * `attributes` - Appropriate argument value.
-    /// * `sequence` - Appropriate argument value.
+    /// * `sql_string` - Primary key identifier for the `SqlString` row.
+    /// * `sql_database` - Foreign key referencing `SqlDatabase`.
+    /// * `sql` - Inline SQL statement text to execute.
+    /// * `user` - Optional `User` table foreign key for connection credentials.
+    /// * `attributes` - Bitmask of `SqlString` execution attributes.
+    /// * `sequence` - Optional execution ordering number.
     ///
     /// # Returns
     ///
-    /// An instance of this struct, or an appropriate return type.
+    /// Validated [`SqlStringRow`] instance.
     fn new_impl(
         sql_string: String,
         sql_database: String,
@@ -603,17 +603,17 @@ impl SqlScriptRow {
     ///
     /// # Arguments
     ///
-    /// * `sql_script` - Appropriate argument value.
-    /// * `sql_database` - Appropriate argument value.
-    /// * `component` - Appropriate argument value.
-    /// * `script_file` - Appropriate argument value.
-    /// * `user` - Appropriate argument value.
-    /// * `attributes` - Appropriate argument value.
-    /// * `sequence` - Appropriate argument value.
+    /// * `sql_script` - Primary key identifier for the `SqlScript` row.
+    /// * `sql_database` - Foreign key referencing `SqlDatabase`.
+    /// * `component` - Owning [`ComponentName`] controlling script execution lifecycle.
+    /// * `script_file` - Foreign key referencing `Binary` stream containing the SQL script.
+    /// * `user` - Optional `User` table foreign key for connection credentials.
+    /// * `attributes` - Bitmask of `SqlScript` execution attributes.
+    /// * `sequence` - Optional execution ordering number.
     ///
     /// # Returns
     ///
-    /// An instance of this struct, or an appropriate return type.
+    /// Validated [`SqlScriptRow`] instance.
     fn new_impl(
         sql_script: String,
         sql_database: String,
@@ -772,10 +772,49 @@ impl SqlScriptRow {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[allow(clippy::cognitive_complexity)]
+
+    /// Verifies negative validation branches in [`SqlDatabaseRow`].
+    fn assert_sql_database_validation_errors(comp: &ComponentName) {
+        assert!(SqlDatabaseRow::new("", "srv", None, "db", comp.clone(), None, 0).is_err());
+        assert!(
+            SqlDatabaseRow::new("A".repeat(73), "srv", None, "db", comp.clone(), None, 0).is_err()
+        );
+        assert!(SqlDatabaseRow::new("Db", "", None, "db", comp.clone(), None, 0).is_err());
+        assert!(SqlDatabaseRow::new("Db", "srv", None, "", comp.clone(), None, 0).is_err());
+        assert!(
+            SqlDatabaseRow::from_record(&Record::with_fields(vec![FieldValue::String(
+                "A".to_string()
+            )]))
+            .is_err()
+        );
+
+        let long_id = "A".repeat(73);
+        for (pk, srv, db, cmp) in [
+            (None, Some("s"), Some("d"), Some("c")),
+            (Some(""), Some("s"), Some("d"), Some("c")),
+            (Some("id"), None, Some("d"), Some("c")),
+            (Some("id"), Some(""), Some("d"), Some("c")),
+            (Some("id"), Some("s"), None, Some("c")),
+            (Some("id"), Some("s"), Some(""), Some("c")),
+            (Some("id"), Some("s"), Some("d"), None),
+            (Some("id"), Some("s"), Some("d"), Some("")),
+            (Some(long_id.as_str()), Some("s"), Some("d"), Some("C_Db")),
+        ] {
+            let rec = Record::with_fields(vec![
+                pk.map_or(FieldValue::Null, |v| FieldValue::String(v.to_string())),
+                srv.map_or(FieldValue::Null, |v| FieldValue::String(v.to_string())),
+                FieldValue::Null,
+                db.map_or(FieldValue::Null, |v| FieldValue::String(v.to_string())),
+                cmp.map_or(FieldValue::Null, |v| FieldValue::String(v.to_string())),
+                FieldValue::Null,
+                FieldValue::Long(0),
+            ]);
+            assert!(SqlDatabaseRow::from_record(&rec).is_err());
+        }
+    }
+
     /// Tests `SqlDatabase` schema and typed row conversions.
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn test_sql_database_schema_and_row() {
         let schema = sql_database_schema();
         assert_eq!(schema.name, "SqlDatabase");
@@ -783,7 +822,6 @@ mod tests {
         assert_eq!(schema.primary_keys(), vec!["SqlDatabase"]);
 
         let comp = ComponentName::from_static("C_Db");
-
         let row = SqlDatabaseRow {
             sql_database: "OpenEdXDb".to_string(),
             server: "127.0.0.1".to_string(),
@@ -793,13 +831,10 @@ mod tests {
             user: Some("root_user".to_string()),
             attributes: 1,
         };
-
         let rec = row.to_record();
         assert_eq!(rec.len(), 7);
-        let parsed = SqlDatabaseRow::from_record(&rec);
-        assert_eq!(parsed.as_ref(), Ok(&row));
+        assert_eq!(SqlDatabaseRow::from_record(&rec).as_ref(), Ok(&row));
 
-        // Minimal row (None branches for instance and user)
         let row_min = SqlDatabaseRow {
             sql_database: "MinDb".to_string(),
             server: "localhost".to_string(),
@@ -812,10 +847,8 @@ mod tests {
         let rec_min = row_min.to_record();
         assert_eq!(rec_min.get(2), Some(&FieldValue::Null));
         assert_eq!(rec_min.get(5), Some(&FieldValue::Null));
-        let parsed_min = SqlDatabaseRow::from_record(&rec_min);
-        assert_eq!(parsed_min.as_ref(), Ok(&row_min));
+        assert_eq!(SqlDatabaseRow::from_record(&rec_min).as_ref(), Ok(&row_min));
 
-        // from_record with empty string for optional fields (instance, user)
         let rec_empty_opts = Record::with_fields(vec![
             FieldValue::String("DbEmptyOpts".to_string()),
             FieldValue::String("127.0.0.1".to_string()),
@@ -836,144 +869,63 @@ mod tests {
         );
         assert_eq!(parsed_empty_opts.as_ref().map(|p| p.attributes), Ok(2));
 
-        // from_record with Null user (covering line 227 _ => None branch)
         let mut rec_null_user = rec_empty_opts.clone();
         rec_null_user.set(5, FieldValue::Null);
-        let parsed_null_user = SqlDatabaseRow::from_record(&rec_null_user);
         assert_eq!(
-            parsed_null_user.as_ref().map(|p| p.user.as_deref()),
+            SqlDatabaseRow::from_record(&rec_null_user).map(|p| p.user),
             Ok(None)
         );
 
-        // from_record with Null attributes (fallback to 0)
         let mut rec_null_attrs = rec_empty_opts;
         rec_null_attrs.set(6, FieldValue::Null);
-        let parsed_null_attrs = SqlDatabaseRow::from_record(&rec_null_attrs);
-        assert_eq!(parsed_null_attrs.as_ref().map(|p| p.attributes), Ok(0));
-
-        // Validation errors
-        assert!(SqlDatabaseRow::new("", "srv", None, "db", comp.clone(), None, 0).is_err());
-        assert!(
-            SqlDatabaseRow::new("A".repeat(73), "srv", None, "db", comp.clone(), None, 0).is_err()
+        assert_eq!(
+            SqlDatabaseRow::from_record(&rec_null_attrs).map(|p| p.attributes),
+            Ok(0)
         );
-        assert!(SqlDatabaseRow::new("Db", "", None, "db", comp.clone(), None, 0).is_err());
-        assert!(SqlDatabaseRow::new("Db", "srv", None, "", comp, None, 0).is_err());
 
-        // Short record
-        let short_rec = Record::with_fields(vec![FieldValue::String("A".to_string())]);
-        assert!(SqlDatabaseRow::from_record(&short_rec).is_err());
-
-        // Missing fields in record
-        let empty_pk = Record::with_fields(vec![
-            FieldValue::Null,
-            FieldValue::String("s".to_string()),
-            FieldValue::Null,
-            FieldValue::String("d".to_string()),
-            FieldValue::String("c".to_string()),
-            FieldValue::Null,
-            FieldValue::Long(0),
-        ]);
-        assert!(SqlDatabaseRow::from_record(&empty_pk).is_err());
-
-        let empty_str_pk = Record::with_fields(vec![
-            FieldValue::String(String::new()),
-            FieldValue::String("s".to_string()),
-            FieldValue::Null,
-            FieldValue::String("d".to_string()),
-            FieldValue::String("c".to_string()),
-            FieldValue::Null,
-            FieldValue::Long(0),
-        ]);
-        assert!(SqlDatabaseRow::from_record(&empty_str_pk).is_err());
-
-        let empty_srv = Record::with_fields(vec![
-            FieldValue::String("id".to_string()),
-            FieldValue::Null,
-            FieldValue::Null,
-            FieldValue::String("d".to_string()),
-            FieldValue::String("c".to_string()),
-            FieldValue::Null,
-            FieldValue::Long(0),
-        ]);
-        assert!(SqlDatabaseRow::from_record(&empty_srv).is_err());
-
-        let empty_str_srv = Record::with_fields(vec![
-            FieldValue::String("id".to_string()),
-            FieldValue::String(String::new()),
-            FieldValue::Null,
-            FieldValue::String("d".to_string()),
-            FieldValue::String("c".to_string()),
-            FieldValue::Null,
-            FieldValue::Long(0),
-        ]);
-        assert!(SqlDatabaseRow::from_record(&empty_str_srv).is_err());
-
-        let empty_db = Record::with_fields(vec![
-            FieldValue::String("id".to_string()),
-            FieldValue::String("s".to_string()),
-            FieldValue::Null,
-            FieldValue::Null,
-            FieldValue::String("c".to_string()),
-            FieldValue::Null,
-            FieldValue::Long(0),
-        ]);
-        assert!(SqlDatabaseRow::from_record(&empty_db).is_err());
-
-        let empty_str_db = Record::with_fields(vec![
-            FieldValue::String("id".to_string()),
-            FieldValue::String("s".to_string()),
-            FieldValue::Null,
-            FieldValue::String(String::new()),
-            FieldValue::String("c".to_string()),
-            FieldValue::Null,
-            FieldValue::Long(0),
-        ]);
-        assert!(SqlDatabaseRow::from_record(&empty_str_db).is_err());
-
-        let empty_comp = Record::with_fields(vec![
-            FieldValue::String("id".to_string()),
-            FieldValue::String("s".to_string()),
-            FieldValue::Null,
-            FieldValue::String("d".to_string()),
-            FieldValue::Null,
-            FieldValue::Null,
-            FieldValue::Long(0),
-        ]);
-        assert!(SqlDatabaseRow::from_record(&empty_comp).is_err());
-
-        let empty_str_comp = Record::with_fields(vec![
-            FieldValue::String("id".to_string()),
-            FieldValue::String("s".to_string()),
-            FieldValue::Null,
-            FieldValue::String("d".to_string()),
-            FieldValue::String(String::new()),
-            FieldValue::Null,
-            FieldValue::Long(0),
-        ]);
-        assert!(SqlDatabaseRow::from_record(&empty_str_comp).is_err());
-
-        // from_record with fields exceeding 72 chars
-        let long_id_rec = Record::with_fields(vec![
-            FieldValue::String("A".repeat(73)),
-            FieldValue::String("s".to_string()),
-            FieldValue::Null,
-            FieldValue::String("d".to_string()),
-            FieldValue::String("C_Db".to_string()),
-            FieldValue::Null,
-            FieldValue::Long(0),
-        ]);
-        assert!(SqlDatabaseRow::from_record(&long_id_rec).is_err());
-
-        // clone, debug, equality
-        #[allow(clippy::redundant_clone)]
-        let row_cloned = row.clone();
+        assert_sql_database_validation_errors(&comp);
+        let row_cloned = [row.clone()][0].clone();
         assert_eq!(row_cloned, row);
         assert!(format!("{row:?}").contains("OpenEdXDb"), "format check");
     }
-    #[allow(clippy::cognitive_complexity)]
+
+    /// Verifies negative validation branches in [`SqlStringRow`].
+    fn assert_sql_string_validation_errors() {
+        assert!(SqlStringRow::new("", "Db", "SQL", None, 0, None).is_err());
+        assert!(SqlStringRow::new("A".repeat(73), "Db", "SQL", None, 0, None).is_err());
+        assert!(SqlStringRow::new("Id", "", "SQL", None, 0, None).is_err());
+        assert!(SqlStringRow::new("Id", "Db", "", None, 0, None).is_err());
+        assert!(
+            SqlStringRow::from_record(&Record::with_fields(vec![FieldValue::String(
+                "A".to_string()
+            )]))
+            .is_err()
+        );
+
+        let long_id = "A".repeat(73);
+        for (pk, db, sql) in [
+            (None, Some("db"), Some("sql")),
+            (Some(""), Some("db"), Some("sql")),
+            (Some("id"), None, Some("sql")),
+            (Some("id"), Some(""), Some("sql")),
+            (Some("id"), Some("db"), None),
+            (Some("id"), Some("db"), Some("")),
+            (Some(long_id.as_str()), Some("db"), Some("sql")),
+        ] {
+            let rec = Record::with_fields(vec![
+                pk.map_or(FieldValue::Null, |v| FieldValue::String(v.to_string())),
+                db.map_or(FieldValue::Null, |v| FieldValue::String(v.to_string())),
+                sql.map_or(FieldValue::Null, |v| FieldValue::String(v.to_string())),
+                FieldValue::Null,
+                FieldValue::Long(0),
+                FieldValue::Null,
+            ]);
+            assert!(SqlStringRow::from_record(&rec).is_err());
+        }
+    }
+
     /// Tests `SqlString` schema and typed row conversions.
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn test_sql_string_schema_and_row() {
         let schema = sql_string_schema();
         assert_eq!(schema.name, "SqlString");
@@ -988,13 +940,10 @@ mod tests {
             attributes: 1,
             sequence: Some(10),
         };
-
         let rec = row.to_record();
         assert_eq!(rec.len(), 6);
-        let parsed = SqlStringRow::from_record(&rec);
-        assert_eq!(parsed.as_ref(), Ok(&row));
+        assert_eq!(SqlStringRow::from_record(&rec).as_ref(), Ok(&row));
 
-        // Minimal row (None branches for user and sequence)
         let row_min = SqlStringRow {
             sql_string: "MinSql".to_string(),
             sql_database: "Db".to_string(),
@@ -1006,10 +955,8 @@ mod tests {
         let rec_min = row_min.to_record();
         assert_eq!(rec_min.get(3), Some(&FieldValue::Null));
         assert_eq!(rec_min.get(5), Some(&FieldValue::Null));
-        let parsed_min = SqlStringRow::from_record(&rec_min);
-        assert_eq!(parsed_min.as_ref(), Ok(&row_min));
+        assert_eq!(SqlStringRow::from_record(&rec_min).as_ref(), Ok(&row_min));
 
-        // from_record with empty string for user
         let rec_empty_user = Record::with_fields(vec![
             FieldValue::String("StrEmptyUser".to_string()),
             FieldValue::String("OpenEdXDb".to_string()),
@@ -1026,16 +973,13 @@ mod tests {
         assert_eq!(parsed_empty_user.as_ref().map(|p| p.attributes), Ok(2));
         assert_eq!(parsed_empty_user.as_ref().map(|p| p.sequence), Ok(Some(5)));
 
-        // from_record with Null user (covering line 430 _ => None branch)
         let mut rec_null_user = rec_empty_user.clone();
         rec_null_user.set(3, FieldValue::Null);
-        let parsed_null_user = SqlStringRow::from_record(&rec_null_user);
         assert_eq!(
-            parsed_null_user.as_ref().map(|p| p.user.as_deref()),
+            SqlStringRow::from_record(&rec_null_user).map(|p| p.user),
             Ok(None)
         );
 
-        // from_record with Null attributes and Null sequence
         let mut rec_null_attrs = rec_empty_user;
         rec_null_attrs.set(4, FieldValue::Null);
         rec_null_attrs.set(5, FieldValue::Null);
@@ -1043,96 +987,59 @@ mod tests {
         assert_eq!(parsed_null_attrs.as_ref().map(|p| p.attributes), Ok(0));
         assert_eq!(parsed_null_attrs.as_ref().map(|p| p.sequence), Ok(None));
 
-        // Validation errors
-        assert!(SqlStringRow::new("", "Db", "SQL", None, 0, None).is_err());
-        assert!(SqlStringRow::new("A".repeat(73), "Db", "SQL", None, 0, None).is_err());
-        assert!(SqlStringRow::new("Id", "", "SQL", None, 0, None).is_err());
-        assert!(SqlStringRow::new("Id", "Db", "", None, 0, None).is_err());
-
-        let short_rec = Record::with_fields(vec![FieldValue::String("A".to_string())]);
-        assert!(SqlStringRow::from_record(&short_rec).is_err());
-
-        let empty_pk = Record::with_fields(vec![
-            FieldValue::Null,
-            FieldValue::String("db".to_string()),
-            FieldValue::String("sql".to_string()),
-            FieldValue::Null,
-            FieldValue::Long(0),
-            FieldValue::Null,
-        ]);
-        assert!(SqlStringRow::from_record(&empty_pk).is_err());
-
-        let empty_str_pk = Record::with_fields(vec![
-            FieldValue::String(String::new()),
-            FieldValue::String("db".to_string()),
-            FieldValue::String("sql".to_string()),
-            FieldValue::Null,
-            FieldValue::Long(0),
-            FieldValue::Null,
-        ]);
-        assert!(SqlStringRow::from_record(&empty_str_pk).is_err());
-
-        let empty_db = Record::with_fields(vec![
-            FieldValue::String("id".to_string()),
-            FieldValue::Null,
-            FieldValue::String("sql".to_string()),
-            FieldValue::Null,
-            FieldValue::Long(0),
-            FieldValue::Null,
-        ]);
-        assert!(SqlStringRow::from_record(&empty_db).is_err());
-
-        let empty_str_db = Record::with_fields(vec![
-            FieldValue::String("id".to_string()),
-            FieldValue::String(String::new()),
-            FieldValue::String("sql".to_string()),
-            FieldValue::Null,
-            FieldValue::Long(0),
-            FieldValue::Null,
-        ]);
-        assert!(SqlStringRow::from_record(&empty_str_db).is_err());
-
-        let empty_sql = Record::with_fields(vec![
-            FieldValue::String("id".to_string()),
-            FieldValue::String("db".to_string()),
-            FieldValue::Null,
-            FieldValue::Null,
-            FieldValue::Long(0),
-            FieldValue::Null,
-        ]);
-        assert!(SqlStringRow::from_record(&empty_sql).is_err());
-
-        let empty_str_sql = Record::with_fields(vec![
-            FieldValue::String("id".to_string()),
-            FieldValue::String("db".to_string()),
-            FieldValue::String(String::new()),
-            FieldValue::Null,
-            FieldValue::Long(0),
-            FieldValue::Null,
-        ]);
-        assert!(SqlStringRow::from_record(&empty_str_sql).is_err());
-
-        // from_record with id > 72 chars
-        let long_id_rec = Record::with_fields(vec![
-            FieldValue::String("A".repeat(73)),
-            FieldValue::String("db".to_string()),
-            FieldValue::String("sql".to_string()),
-            FieldValue::Null,
-            FieldValue::Long(0),
-            FieldValue::Null,
-        ]);
-        assert!(SqlStringRow::from_record(&long_id_rec).is_err());
-
-        // clone, debug, equality
-        #[allow(clippy::redundant_clone)]
-        let row_cloned = row.clone();
+        assert_sql_string_validation_errors();
+        let row_cloned = [row.clone()][0].clone();
         assert_eq!(row_cloned, row);
         assert!(format!("{row:?}").contains("CreateSchema"), "format check");
     }
-    #[allow(clippy::cognitive_complexity)]
+
+    /// Verifies negative validation branches in [`SqlScriptRow`].
+    fn assert_sql_script_validation_errors(comp: &ComponentName) {
+        assert!(SqlScriptRow::new("", "Db", comp.clone(), "f.sql", None, 0, None).is_err());
+        assert!(
+            SqlScriptRow::new("A".repeat(73), "Db", comp.clone(), "f.sql", None, 0, None).is_err()
+        );
+        assert!(SqlScriptRow::new("Id", "", comp.clone(), "f.sql", None, 0, None).is_err());
+        assert!(SqlScriptRow::new("Id", "Db", comp.clone(), "", None, 0, None).is_err());
+        assert!(
+            SqlScriptRow::from_record(&Record::with_fields(vec![FieldValue::String(
+                "A".to_string()
+            )]))
+            .is_err()
+        );
+
+        let long_id = "A".repeat(73);
+        for (pk, db, cmp, file) in [
+            (None, Some("db"), Some("c"), Some("f")),
+            (Some(""), Some("db"), Some("c"), Some("f")),
+            (Some("id"), None, Some("c"), Some("f")),
+            (Some("id"), Some(""), Some("c"), Some("f")),
+            (Some("id"), Some("db"), None, Some("f")),
+            (Some("id"), Some("db"), Some(""), Some("f")),
+            (Some("id"), Some("db"), Some("c"), None),
+            (Some("id"), Some("db"), Some("c"), Some("")),
+            (
+                Some(long_id.as_str()),
+                Some("db"),
+                Some("C_Db"),
+                Some("f.sql"),
+            ),
+        ] {
+            let rec = Record::with_fields(vec![
+                pk.map_or(FieldValue::Null, |v| FieldValue::String(v.to_string())),
+                db.map_or(FieldValue::Null, |v| FieldValue::String(v.to_string())),
+                cmp.map_or(FieldValue::Null, |v| FieldValue::String(v.to_string())),
+                file.map_or(FieldValue::Null, |v| FieldValue::String(v.to_string())),
+                FieldValue::Null,
+                FieldValue::Long(0),
+                FieldValue::Null,
+            ]);
+            assert!(SqlScriptRow::from_record(&rec).is_err());
+        }
+    }
+
     /// Tests `SqlScript` schema and typed row conversions.
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn test_sql_script_schema_and_row() {
         let schema = sql_script_schema();
         assert_eq!(schema.name, "SqlScript");
@@ -1140,7 +1047,6 @@ mod tests {
         assert_eq!(schema.primary_keys(), vec!["SqlScript"]);
 
         let comp = ComponentName::from_static("C_Db");
-
         let row = SqlScriptRow {
             sql_script: "InitScript".to_string(),
             sql_database: "OpenEdXDb".to_string(),
@@ -1150,13 +1056,10 @@ mod tests {
             attributes: 0,
             sequence: Some(1),
         };
-
         let rec = row.to_record();
         assert_eq!(rec.len(), 7);
-        let parsed = SqlScriptRow::from_record(&rec);
-        assert_eq!(parsed.as_ref(), Ok(&row));
+        assert_eq!(SqlScriptRow::from_record(&rec).as_ref(), Ok(&row));
 
-        // Row with user present (Some branch for user in to_record)
         let row_with_user = SqlScriptRow {
             sql_script: "ScriptUser".to_string(),
             sql_database: "OpenEdXDb".to_string(),
@@ -1172,10 +1075,11 @@ mod tests {
             Some(&FieldValue::String("admin".to_string()))
         );
         assert_eq!(rec_user.get(6), Some(&FieldValue::Null));
-        let parsed_user = SqlScriptRow::from_record(&rec_user);
-        assert_eq!(parsed_user.as_ref(), Ok(&row_with_user));
+        assert_eq!(
+            SqlScriptRow::from_record(&rec_user).as_ref(),
+            Ok(&row_with_user)
+        );
 
-        // from_record with empty user, Short attributes, Short sequence
         let rec_empty_user = Record::with_fields(vec![
             FieldValue::String("ScrEmptyUser".to_string()),
             FieldValue::String("OpenEdXDb".to_string()),
@@ -1193,16 +1097,13 @@ mod tests {
         assert_eq!(parsed_empty_user.as_ref().map(|p| p.attributes), Ok(4));
         assert_eq!(parsed_empty_user.as_ref().map(|p| p.sequence), Ok(Some(8)));
 
-        // from_record with Null user (covering line 654 _ => None branch)
         let mut rec_null_user = rec_empty_user.clone();
         rec_null_user.set(4, FieldValue::Null);
-        let parsed_null_user = SqlScriptRow::from_record(&rec_null_user);
         assert_eq!(
-            parsed_null_user.as_ref().map(|p| p.user.as_deref()),
+            SqlScriptRow::from_record(&rec_null_user).map(|p| p.user),
             Ok(None)
         );
 
-        // from_record with Null attributes and Null sequence
         let mut rec_null = rec_empty_user;
         rec_null.set(5, FieldValue::Null);
         rec_null.set(6, FieldValue::Null);
@@ -1210,120 +1111,8 @@ mod tests {
         assert_eq!(parsed_null.as_ref().map(|p| p.attributes), Ok(0));
         assert_eq!(parsed_null.as_ref().map(|p| p.sequence), Ok(None));
 
-        // Validation errors
-        assert!(SqlScriptRow::new("", "Db", comp.clone(), "f.sql", None, 0, None).is_err());
-        assert!(
-            SqlScriptRow::new("A".repeat(73), "Db", comp.clone(), "f.sql", None, 0, None).is_err()
-        );
-        assert!(SqlScriptRow::new("Id", "", comp.clone(), "f.sql", None, 0, None).is_err());
-        assert!(SqlScriptRow::new("Id", "Db", comp, "", None, 0, None).is_err());
-
-        let short_rec = Record::with_fields(vec![FieldValue::String("A".to_string())]);
-        assert!(SqlScriptRow::from_record(&short_rec).is_err());
-
-        let empty_pk = Record::with_fields(vec![
-            FieldValue::Null,
-            FieldValue::String("db".to_string()),
-            FieldValue::String("c".to_string()),
-            FieldValue::String("f".to_string()),
-            FieldValue::Null,
-            FieldValue::Long(0),
-            FieldValue::Null,
-        ]);
-        assert!(SqlScriptRow::from_record(&empty_pk).is_err());
-
-        let empty_str_pk = Record::with_fields(vec![
-            FieldValue::String(String::new()),
-            FieldValue::String("db".to_string()),
-            FieldValue::String("c".to_string()),
-            FieldValue::String("f".to_string()),
-            FieldValue::Null,
-            FieldValue::Long(0),
-            FieldValue::Null,
-        ]);
-        assert!(SqlScriptRow::from_record(&empty_str_pk).is_err());
-
-        let empty_db = Record::with_fields(vec![
-            FieldValue::String("id".to_string()),
-            FieldValue::Null,
-            FieldValue::String("c".to_string()),
-            FieldValue::String("f".to_string()),
-            FieldValue::Null,
-            FieldValue::Long(0),
-            FieldValue::Null,
-        ]);
-        assert!(SqlScriptRow::from_record(&empty_db).is_err());
-
-        let empty_str_db = Record::with_fields(vec![
-            FieldValue::String("id".to_string()),
-            FieldValue::String(String::new()),
-            FieldValue::String("c".to_string()),
-            FieldValue::String("f".to_string()),
-            FieldValue::Null,
-            FieldValue::Long(0),
-            FieldValue::Null,
-        ]);
-        assert!(SqlScriptRow::from_record(&empty_str_db).is_err());
-
-        let empty_comp = Record::with_fields(vec![
-            FieldValue::String("id".to_string()),
-            FieldValue::String("db".to_string()),
-            FieldValue::Null,
-            FieldValue::String("f".to_string()),
-            FieldValue::Null,
-            FieldValue::Long(0),
-            FieldValue::Null,
-        ]);
-        assert!(SqlScriptRow::from_record(&empty_comp).is_err());
-
-        let empty_str_comp = Record::with_fields(vec![
-            FieldValue::String("id".to_string()),
-            FieldValue::String("db".to_string()),
-            FieldValue::String(String::new()),
-            FieldValue::String("f".to_string()),
-            FieldValue::Null,
-            FieldValue::Long(0),
-            FieldValue::Null,
-        ]);
-        assert!(SqlScriptRow::from_record(&empty_str_comp).is_err());
-
-        let empty_f = Record::with_fields(vec![
-            FieldValue::String("id".to_string()),
-            FieldValue::String("db".to_string()),
-            FieldValue::String("c".to_string()),
-            FieldValue::Null,
-            FieldValue::Null,
-            FieldValue::Long(0),
-            FieldValue::Null,
-        ]);
-        assert!(SqlScriptRow::from_record(&empty_f).is_err());
-
-        let empty_str_f = Record::with_fields(vec![
-            FieldValue::String("id".to_string()),
-            FieldValue::String("db".to_string()),
-            FieldValue::String("c".to_string()),
-            FieldValue::String(String::new()),
-            FieldValue::Null,
-            FieldValue::Long(0),
-            FieldValue::Null,
-        ]);
-        assert!(SqlScriptRow::from_record(&empty_str_f).is_err());
-
-        // from_record with id > 72 chars
-        let long_id_rec = Record::with_fields(vec![
-            FieldValue::String("A".repeat(73)),
-            FieldValue::String("db".to_string()),
-            FieldValue::String("C_Db".to_string()),
-            FieldValue::String("f.sql".to_string()),
-            FieldValue::Null,
-            FieldValue::Long(0),
-            FieldValue::Null,
-        ]);
-        assert!(SqlScriptRow::from_record(&long_id_rec).is_err());
-
-        // clone, debug, equality
-        #[allow(clippy::redundant_clone)]
-        let row_cloned = row.clone();
+        assert_sql_script_validation_errors(&comp);
+        let row_cloned = [row.clone()][0].clone();
         assert_eq!(row_cloned, row);
         assert!(format!("{row:?}").contains("InitScript"), "format check");
     }

@@ -25,7 +25,7 @@ impl WineMsiRpcPacket {
     /// Framed wire bytes (`MSIPC\x01` + length + CRC32 + `[action_id, handle, payload]`).
     #[must_use]
     pub fn to_ipc_bytes(&self) -> Vec<u8> {
-        let mut inner = Vec::with_capacity(8 + self.payload.len());
+        let mut inner = Vec::with_capacity(self.payload.len().saturating_add(8));
         inner.extend_from_slice(&self.action_id.to_le_bytes());
         inner.extend_from_slice(&self.handle.to_le_bytes());
         inner.extend_from_slice(&self.payload);
@@ -53,19 +53,9 @@ impl WineMsiRpcPacket {
                 reason: "RPC packet payload shorter than 8-byte header".to_string(),
             });
         }
-        let action_id = u32::from_le_bytes([
-            raw_payload[0],
-            raw_payload[1],
-            raw_payload[2],
-            raw_payload[3],
-        ]);
-        let handle = u32::from_le_bytes([
-            raw_payload[4],
-            raw_payload[5],
-            raw_payload[6],
-            raw_payload[7],
-        ]);
-        let payload = raw_payload[8..].to_vec();
+        let action_id = crate::error::read_u32_le(raw_payload, 0);
+        let handle = crate::error::read_u32_le(raw_payload, 4);
+        let payload = raw_payload.get(8..).unwrap_or_default().to_vec();
         Ok(Self {
             action_id,
             handle,
@@ -172,24 +162,24 @@ mod tests {
         };
 
         let p_clone = p.clone();
-        assert_eq!(p, p_clone);
+        crate::check_eq!(p, p_clone);
         let p_dbg = format!("{p:?}");
-        assert!(p_dbg.contains("WineMsiRpcPacket"));
+        crate::check!(p_dbg.contains("WineMsiRpcPacket"));
 
         let p2 = client.dispatch(p)?;
         let p3 = server.handle_request(p2)?;
 
-        assert_eq!(p3.action_id, 1);
-        assert_eq!(p3.handle, 42);
-        assert_eq!(p3.payload, vec![1, 2, 3]);
+        crate::check_eq!(p3.action_id, 1);
+        crate::check_eq!(p3.handle, 42);
+        crate::check_eq!(p3.payload, vec![1, 2, 3]);
 
         // Short payload inside a valid IpcFrame returns error
         let short_frame = IpcFrame::new(vec![1, 2, 3]).encode();
-        assert!(WineMsiRpcPacket::from_ipc_bytes(&short_frame).is_err());
+        crate::check!(WineMsiRpcPacket::from_ipc_bytes(&short_frame).is_err());
 
-        assert_eq!(wine_msi_call_dll_function(1234, "guid")?, 0);
-        assert!(wine_msi_call_dll_function(0, "guid").is_err());
-        assert!(wine_msi_call_dll_function(1234, "").is_err());
+        crate::check_eq!(wine_msi_call_dll_function(1234, "guid")?, 0);
+        crate::check!(wine_msi_call_dll_function(0, "guid").is_err());
+        crate::check!(wine_msi_call_dll_function(1234, "").is_err());
         Ok(())
     }
 }

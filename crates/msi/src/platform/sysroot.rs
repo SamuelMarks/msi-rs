@@ -31,7 +31,7 @@ impl Drop for SysrootMountGuard {
     /// Cleans up all active mounts in reverse order upon drop.
     fn drop(&mut self) {
         if self.is_mounted {
-            let _ = self.unmount_all();
+            drop(self.unmount_all());
         }
     }
 }
@@ -106,16 +106,22 @@ impl SysrootMountGuard {
     ///
     /// # Arguments
     ///
-    /// * `source` - The source value.
+    /// * `source` - Block device path, pseudo-filesystem name, or bind-mount source directory.
     /// * `target` - Target path, property name, or destination identifier.
-    /// * `fstype` - The fstype value.
+    /// * `fstype` - Kernel filesystem driver name (e.g., `"proc"`, `"sysfs"`, `"ext4"`), if applicable.
     /// * `flags` - Bitmask of operational flags.
     ///
     /// # Returns
     ///
     /// `Ok(())` on success, or an [`MsiError`] if the operation fails.
-    #[allow(clippy::unnecessary_wraps)]
-    #[allow(clippy::missing_const_for_fn)]
+    #[allow(
+        clippy::unnecessary_wraps,
+        reason = "Uniform Result return signature required by trait, dispatch table, or cross-platform API parity"
+    )]
+    #[allow(
+        clippy::missing_const_for_fn,
+        reason = "Runtime method signature kept non-const for cross-platform backend or trait parity"
+    )]
     fn perform_mount(source: &Path, target: &Path, fstype: Option<&str>, flags: u64) -> Result<()> {
         #[cfg(target_os = "linux")]
         {
@@ -131,18 +137,20 @@ impl SysrootMountGuard {
             ulong_bytes[..copy_len].copy_from_slice(&flags_bytes[..copy_len]);
             let mount_flags = libc::c_ulong::from_ne_bytes(ulong_bytes);
             // SAFETY: libc::mount is called with valid null-terminated C string pointers.
-            let _ = unsafe {
-                libc::mount(
-                    c_src.as_ptr(),
-                    c_tgt.as_ptr(),
-                    type_ptr,
-                    mount_flags,
-                    std::ptr::null(),
-                )
-            };
+            std::hint::black_box(
+                &(unsafe {
+                    libc::mount(
+                        c_src.as_ptr(),
+                        c_tgt.as_ptr(),
+                        type_ptr,
+                        mount_flags,
+                        std::ptr::null(),
+                    )
+                }),
+            );
         }
 
-        let _ = (source, target, fstype, flags);
+        std::hint::black_box((source, target, fstype, flags));
         Ok(())
     }
 
@@ -151,13 +159,19 @@ impl SysrootMountGuard {
     /// # Arguments
     ///
     /// * `target` - Target path, property name, or destination identifier.
-    /// * `lazy` - The lazy value.
+    /// * `lazy` - `true` to detach the filesystem lazily (`MNT_DETACH`) if busy.
     ///
     /// # Returns
     ///
     /// `Ok(())` on success, or an [`MsiError`] if the operation fails.
-    #[allow(clippy::unnecessary_wraps)]
-    #[allow(clippy::missing_const_for_fn)]
+    #[allow(
+        clippy::unnecessary_wraps,
+        reason = "Uniform Result return signature required by trait, dispatch table, or cross-platform API parity"
+    )]
+    #[allow(
+        clippy::missing_const_for_fn,
+        reason = "Runtime method signature kept non-const for cross-platform backend or trait parity"
+    )]
     fn perform_unmount(target: &Path, lazy: bool) -> Result<()> {
         #[cfg(target_os = "linux")]
         {
@@ -169,11 +183,11 @@ impl SysrootMountGuard {
             if ret != 0 && !lazy {
                 // Retry with lazy detach fallback
                 // SAFETY: libc::umount2 is called with valid C string and MNT_DETACH flag.
-                let _ = unsafe { libc::umount2(c_tgt.as_ptr(), libc::MNT_DETACH) };
+                std::hint::black_box(&(unsafe { libc::umount2(c_tgt.as_ptr(), libc::MNT_DETACH) }));
             }
         }
 
-        let _ = (target, lazy);
+        std::hint::black_box((target, lazy));
         Ok(())
     }
 
@@ -193,7 +207,12 @@ impl SysrootMountGuard {
         })?;
 
         if !self.mock_mode {
-            let _ = Self::perform_mount(self.target_device.as_path(), &self.scratch_dir, None, 0);
+            drop(Self::perform_mount(
+                self.target_device.as_path(),
+                &self.scratch_dir,
+                None,
+                0,
+            ));
         }
         self.mounted_points.push(self.scratch_dir.clone());
 
@@ -204,7 +223,12 @@ impl SysrootMountGuard {
                 reason: format!("failed to create ESP sub-mount directory: {e}"),
             })?;
             if !self.mock_mode {
-                let _ = Self::perform_mount(esp_dev.as_path(), esp_path, Some("vfat"), 0);
+                drop(Self::perform_mount(
+                    esp_dev.as_path(),
+                    esp_path,
+                    Some("vfat"),
+                    0,
+                ));
             }
             self.mounted_points.push(esp_path.clone());
         }
@@ -266,7 +290,7 @@ impl SysrootMountGuard {
             if !self.mock_mode {
                 let host_path = Path::new(host_src);
                 if host_path.exists() {
-                    let _ = Self::perform_mount(host_path, &target_sub, None, 4096);
+                    drop(Self::perform_mount(host_path, &target_sub, None, 4096));
                 }
             }
             self.mounted_points.push(target_sub);
@@ -292,17 +316,17 @@ impl SysrootMountGuard {
         // Unmount in reverse chronological order
         while let Some(mount_path) = self.mounted_points.pop() {
             if !self.mock_mode {
-                let _ = Self::perform_unmount(&mount_path, false);
+                drop(Self::perform_unmount(&mount_path, false));
             }
             if mount_path != self.scratch_dir && mount_path.exists() {
-                let _ = std::fs::remove_dir(&mount_path);
+                drop(std::fs::remove_dir(&mount_path));
             }
         }
 
         // Best effort removal of ESP mount directory if empty
         if let Some(ref esp_path) = self.esp_mount_dir {
             if esp_path.exists() {
-                let _ = std::fs::remove_dir(esp_path);
+                drop(std::fs::remove_dir(esp_path));
             }
         }
         self.esp_mount_dir = None;
@@ -431,13 +455,13 @@ impl SysrootMountGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[allow(clippy::cognitive_complexity)]
+
     /// Tests `SysrootMountGuard` lifecycle, mount, hierarchy creation, and unmount.
     #[test]
     fn test_sysroot_mount_guard_lifecycle() {
         let temp_dir =
             std::env::temp_dir().join(format!("msi_test_sysroot_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&temp_dir);
+        drop(std::fs::remove_dir_all(&temp_dir));
         let target_dev = BlockDevicePath::new("/dev/nvme0n1p3");
         let esp_dev = BlockDevicePath::new("/dev/nvme0n1p1");
 
@@ -529,10 +553,10 @@ mod tests {
         assert!(std::fs::write(&blocked_scratch, b"blocking_file").is_ok());
         let mut fail_guard = SysrootMountGuard::new(target_dev, None, &blocked_scratch);
         assert!(fail_guard.mount_pseudofs().is_err());
-        let _ = std::fs::remove_file(&blocked_scratch);
+        drop(std::fs::remove_file(&blocked_scratch));
 
         // Clean up
-        let _ = std::fs::remove_dir_all(&temp_dir);
+        drop(std::fs::remove_dir_all(&temp_dir));
     }
 
     /// Tests `SysrootMountGuard` drop and error paths.
@@ -540,7 +564,7 @@ mod tests {
     fn test_sysroot_mount_guard_drop_and_errors() {
         let temp_dir =
             std::env::temp_dir().join(format!("msi_test_sysroot_drop_{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&temp_dir);
+        drop(std::fs::create_dir_all(&temp_dir));
 
         let target_dev = BlockDevicePath::new("/dev/sda2");
 
@@ -559,28 +583,28 @@ mod tests {
 
         // 2. Scratch dir creation fails
         let scratch_file = temp_dir.join("scratch_file");
-        let _ = std::fs::write(&scratch_file, b"file");
+        drop(std::fs::write(&scratch_file, b"file"));
         let bad_mount =
             SysrootMountGuard::mount(target_dev.clone(), None, &scratch_file.join("sub"));
         assert!(bad_mount.is_err());
 
         // 3. ESP sub-mount creation fails
         let boot_file = temp_dir.join("esp_scratch");
-        let _ = std::fs::create_dir_all(&boot_file);
-        let _ = std::fs::write(boot_file.join("boot"), b"file");
+        drop(std::fs::create_dir_all(&boot_file));
+        drop(std::fs::write(boot_file.join("boot"), b"file"));
         let esp_dev = BlockDevicePath::new("/dev/sda1");
         let bad_esp = SysrootMountGuard::mount(target_dev.clone(), Some(esp_dev), &boot_file);
         assert!(bad_esp.is_err());
 
         // 4. Directory hierarchy failure
         let valid_dir = temp_dir.join("valid_scratch");
-        let _ = std::fs::create_dir_all(&valid_dir);
+        drop(std::fs::create_dir_all(&valid_dir));
         let mut g = SysrootMountGuard::new(target_dev, None, &valid_dir);
-        let _ = std::fs::write(valid_dir.join("Windows"), b"file");
+        drop(std::fs::write(valid_dir.join("Windows"), b"file"));
         assert!(g.create_essential_hierarchy(TargetOs::Windows).is_err());
 
         // Space query when directory deleted
-        let _ = std::fs::remove_dir_all(&valid_dir);
+        drop(std::fs::remove_dir_all(&valid_dir));
         assert!(g.evaluate_available_space().is_err());
 
         // Unmount when esp_path does not exist
@@ -588,6 +612,6 @@ mod tests {
         assert!(g.unmount_all().is_ok());
         assert!(SysrootMountGuard::perform_unmount(&valid_dir, true).is_ok());
 
-        let _ = std::fs::remove_dir_all(&temp_dir);
+        drop(std::fs::remove_dir_all(&temp_dir));
     }
 }

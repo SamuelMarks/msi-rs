@@ -84,7 +84,7 @@ pub const fn slot_extra_bits(slot: usize) -> u8 {
     if slot < 4 {
         0
     } else {
-        let extra = (slot / 2) - 1;
+        let extra = (slot / 2).saturating_sub(1);
         if extra > 255 {
             255
         } else {
@@ -108,7 +108,7 @@ pub const fn slot_base_offset(slot: usize) -> u32 {
         let b = slot.to_le_bytes();
         u32::from_le_bytes([b[0], b[1], b[2], b[3]])
     } else {
-        let half = (slot / 2) - 1;
+        let half = (slot / 2).saturating_sub(1);
         let base_val = 2 | (slot & 1);
         let b = base_val.to_le_bytes();
         let base = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
@@ -130,51 +130,71 @@ pub fn e8_translate(data: &mut [u8], current_file_offset: usize, decode: bool) {
         return;
     }
 
-    let limit = data.len() - 10;
+    let limit = data.len().saturating_sub(10);
     let mut i = 0;
     while i <= limit {
-        if data[i] == 0xE8 {
-            let offset = i + 1;
-            let current_pointer = i32::try_from(current_file_offset + i).unwrap_or(0);
+        if data.get(i).copied().unwrap_or_default() == 0xE8 {
+            let offset = i.saturating_add(1);
+            let current_pointer = i32::try_from(current_file_offset.saturating_add(i)).unwrap_or(0);
 
             if decode {
                 let value = i32::from_le_bytes([
-                    data[offset],
-                    data[offset + 1],
-                    data[offset + 2],
-                    data[offset + 3],
+                    data.get(offset).copied().unwrap_or_default(),
+                    data.get(offset.saturating_add(1))
+                        .copied()
+                        .unwrap_or_default(),
+                    data.get(offset.saturating_add(2))
+                        .copied()
+                        .unwrap_or_default(),
+                    data.get(offset.saturating_add(3))
+                        .copied()
+                        .unwrap_or_default(),
                 ]);
 
-                if value >= -current_pointer && value < E8_DEFAULT_FILE_SIZE {
+                if value >= current_pointer.saturating_neg() && value < E8_DEFAULT_FILE_SIZE {
                     let displacement = if value >= 0 {
-                        value - current_pointer
+                        value.saturating_sub(current_pointer)
                     } else {
-                        value + E8_DEFAULT_FILE_SIZE
+                        value.saturating_add(E8_DEFAULT_FILE_SIZE)
                     };
-                    data[offset..offset + 4].copy_from_slice(&displacement.to_le_bytes());
-                    i += 4;
+                    crate::error::slice_copy(
+                        data,
+                        offset..offset.saturating_add(4),
+                        &displacement.to_le_bytes(),
+                    );
+                    i = i.saturating_add(4);
                 }
             } else {
                 let displacement = i32::from_le_bytes([
-                    data[offset],
-                    data[offset + 1],
-                    data[offset + 2],
-                    data[offset + 3],
+                    data.get(offset).copied().unwrap_or_default(),
+                    data.get(offset.saturating_add(1))
+                        .copied()
+                        .unwrap_or_default(),
+                    data.get(offset.saturating_add(2))
+                        .copied()
+                        .unwrap_or_default(),
+                    data.get(offset.saturating_add(3))
+                        .copied()
+                        .unwrap_or_default(),
                 ]);
 
                 let target = current_pointer.wrapping_add(displacement);
-                if target >= 0 && target < E8_DEFAULT_FILE_SIZE + current_pointer {
+                if target >= 0 && target < E8_DEFAULT_FILE_SIZE.saturating_add(current_pointer) {
                     let val = if target >= E8_DEFAULT_FILE_SIZE {
-                        displacement - E8_DEFAULT_FILE_SIZE
+                        displacement.saturating_sub(E8_DEFAULT_FILE_SIZE)
                     } else {
                         target
                     };
-                    data[offset..offset + 4].copy_from_slice(&val.to_le_bytes());
-                    i += 4;
+                    crate::error::slice_copy(
+                        data,
+                        offset..offset.saturating_add(4),
+                        &val.to_le_bytes(),
+                    );
+                    i = i.saturating_add(4);
                 }
             }
         }
-        i += 1;
+        i = i.saturating_add(1);
     }
 }
 
@@ -228,7 +248,9 @@ impl LzxState {
         }
 
         let window_size = 1usize << window_bits;
-        let main_tree_size = 256 + 8 * num_position_slots(window_bits);
+        let main_tree_size = num_position_slots(window_bits)
+            .saturating_mul(8)
+            .saturating_add(256);
 
         Ok(Self {
             window_bits,
@@ -268,7 +290,7 @@ impl LzxState {
     ///
     /// # Errors
     ///
-    /// Returns [`MsiError::LzxCompressionFailed`] if input exceeds 32,768 bytes.
+    /// Returns [`MsiError::CabinetCodec`] if input exceeds 32,768 bytes.
     pub fn compress_uncompressed_block(&mut self, input: &[u8]) -> Result<Vec<u8>> {
         encoder::compress_uncompressed_block_inner(self, input)
     }
@@ -287,7 +309,7 @@ impl LzxState {
     ///
     /// # Errors
     ///
-    /// Returns [`MsiError::LzxCompressionFailed`] if input exceeds 32,768 bytes.
+    /// Returns [`MsiError::CabinetCodec`] if input exceeds 32,768 bytes.
     pub fn compress_verbatim_block(&mut self, input: &[u8]) -> Result<Vec<u8>> {
         encoder::compress_verbatim_block_inner(self, input)
     }
@@ -304,7 +326,7 @@ impl LzxState {
     ///
     /// # Errors
     ///
-    /// Returns [`MsiError::LzxCompressionFailed`] if input exceeds 32,768 bytes.
+    /// Returns [`MsiError::CabinetCodec`] if input exceeds 32,768 bytes.
     pub fn compress_block(&mut self, input: &[u8]) -> Result<Vec<u8>> {
         encoder::compress_block_inner(self, input)
     }
@@ -324,7 +346,7 @@ impl LzxState {
     ///
     /// # Errors
     ///
-    /// Returns [`MsiError::LzxDecompressionFailed`] if bitstream or block format is invalid.
+    /// Returns [`MsiError::CabinetCodec`] if bitstream or block format is invalid.
     pub fn decompress_block(
         &mut self,
         input: &[u8],
@@ -423,10 +445,10 @@ mod tests {
     fn test_huffman_tree_roundtrip() -> Result<()> {
         let lengths = [2, 1, 3, 3]; // Alphabet of 4 symbols
         let tree = HuffmanTree::from_lengths(&lengths)?;
-        assert_eq!(tree.code_lengths(), &lengths);
+        crate::check_eq!(tree.code_lengths(), &lengths);
 
         let codes = tree.canonical_codes();
-        assert_eq!(codes.len(), 4);
+        crate::check_eq!(codes.len(), 4);
 
         let mut writer = LzxBitWriter::new();
         for &(c, l) in codes.iter().take(4) {
@@ -437,14 +459,14 @@ mod tests {
         let mut reader = LzxBitReader::new(&bytes);
         for expected in 0..4u16 {
             let dec = tree.decode_symbol(&mut reader)?;
-            assert_eq!(dec, expected);
+            crate::check_eq!(dec, expected);
         }
 
         let oversubscribed = [1, 1, 1];
-        assert!(HuffmanTree::from_lengths(&oversubscribed).is_err());
+        crate::check!(HuffmanTree::from_lengths(&oversubscribed).is_err());
 
         let bad_length = [17];
-        assert!(HuffmanTree::from_lengths(&bad_length).is_err());
+        crate::check!(HuffmanTree::from_lengths(&bad_length).is_err());
 
         Ok(())
     }
@@ -460,11 +482,11 @@ mod tests {
         let data = b"The quick brown fox jumps over the lazy dog. The quick brown fox jumps!";
 
         let comp = state.compress_verbatim_block(data)?;
-        assert_ne!(comp, Vec::<u8>::new());
+        crate::check_ne!(comp, Vec::<u8>::new());
 
         let mut decomp_state = LzxState::new(16)?;
         let decomp = decomp_state.decompress_block(&comp, data.len())?;
-        assert_eq!(decomp, data.to_vec());
+        crate::check_eq!(decomp, data.to_vec());
 
         Ok(())
     }
@@ -486,7 +508,7 @@ mod tests {
         let comp = state.compress_verbatim_block(&data)?;
         let mut decomp_state = LzxState::new(16)?;
         let decomp = decomp_state.decompress_block(&comp, data.len())?;
-        assert_eq!(decomp, data);
+        crate::check_eq!(decomp, data);
 
         let mut writer = LzxBitWriter::new();
         writer.write_bits(0b010, 3); // Type 2: Aligned
@@ -511,7 +533,7 @@ mod tests {
         let bytes = writer.into_bytes();
 
         let mut t2_state = LzxState::new(16)?;
-        assert!(t2_state.decompress_block(&bytes, 10).is_err());
+        crate::check!(t2_state.decompress_block(&bytes, 10).is_err());
 
         Ok(())
     }
@@ -527,11 +549,11 @@ mod tests {
         let data = b"Hello, Microsoft LZX uncompressed world!";
 
         let comp = state.compress_uncompressed_block(data)?;
-        assert_ne!(comp, Vec::<u8>::new());
+        crate::check_ne!(comp, Vec::<u8>::new());
 
         let mut decomp_state = LzxState::new(16)?;
         let decomp = decomp_state.decompress_block(&comp, data.len())?;
-        assert_eq!(decomp, data.to_vec());
+        crate::check_eq!(decomp, data.to_vec());
 
         Ok(())
     }
@@ -547,16 +569,16 @@ mod tests {
         let repetitive = b"AAAAABBBBBCCCCCDDDDDEEEEEAAAAABBBBBCCCCCDDDDDEEEEE123456789";
 
         let comp = state.compress_block(repetitive)?;
-        assert_ne!(comp, Vec::<u8>::new());
+        crate::check_ne!(comp, Vec::<u8>::new());
 
         let mut decomp_state = LzxState::new(15)?;
         let decomp = decomp_state.decompress_block(&comp, repetitive.len())?;
-        assert_eq!(decomp, repetitive.to_vec());
+        crate::check_eq!(decomp, repetitive.to_vec());
 
         let large_rep = vec![b'A'; 2000];
         let comp_large = state.compress_block(&large_rep)?;
         let decomp_large = decomp_state.decompress_block(&comp_large, large_rep.len())?;
-        assert_eq!(decomp_large, large_rep);
+        crate::check_eq!(decomp_large, large_rep);
 
         Ok(())
     }
@@ -570,9 +592,9 @@ mod tests {
     fn test_lzx_errors() -> Result<()> {
         let mut state = LzxState::new(15)?;
 
-        assert!(state.compress_block(&vec![0u8; 33_000]).is_err());
-        assert!(state.compress_verbatim_block(&vec![0u8; 33_000]).is_err());
-        assert!(state
+        crate::check!(state.compress_block(&vec![0u8; 33_000]).is_err());
+        crate::check!(state.compress_verbatim_block(&vec![0u8; 33_000]).is_err());
+        crate::check!(state
             .compress_uncompressed_block(&vec![0u8; 33_000])
             .is_err());
 
@@ -580,17 +602,17 @@ mod tests {
         bad_type_writer.write_bits(0b000, 3);
         bad_type_writer.align_to_16();
         let bad_bytes = bad_type_writer.into_bytes();
-        assert!(state.decompress_block(&bad_bytes, 10).is_err());
+        crate::check!(state.decompress_block(&bad_bytes, 10).is_err());
 
-        assert!(state.decompress_block(&[0x03], 10).is_err());
-        assert!(state.decompress_block(&[], 10).is_err());
+        crate::check!(state.decompress_block(&[0x03], 10).is_err());
+        crate::check!(state.decompress_block(&[], 10).is_err());
 
         let comp = state.compress_uncompressed_block(b"data")?;
-        assert!(state.decompress_block(&comp, 999).is_err());
+        crate::check!(state.decompress_block(&comp, 999).is_err());
 
         let mut truncated_lit_block = comp;
         truncated_lit_block.truncate(15);
-        assert!(state.decompress_block(&truncated_lit_block, 4).is_err());
+        crate::check!(state.decompress_block(&truncated_lit_block, 4).is_err());
 
         let mut t1_writer = LzxBitWriter::new();
         t1_writer.write_bits(0b001, 3);
@@ -603,7 +625,7 @@ mod tests {
         }
         t1_writer.align_to_16();
         let trunc_main = t1_writer.into_bytes();
-        assert!(state.decompress_block(&trunc_main, 10).is_err());
+        crate::check!(state.decompress_block(&trunc_main, 10).is_err());
 
         let mut t1_sec_writer = LzxBitWriter::new();
         t1_sec_writer.write_bits(0b001, 3);
@@ -618,7 +640,7 @@ mod tests {
         }
         t1_sec_writer.align_to_16();
         let trunc_sec = t1_sec_writer.into_bytes();
-        assert!(state.decompress_block(&trunc_sec, 10).is_err());
+        crate::check!(state.decompress_block(&trunc_sec, 10).is_err());
 
         let mut t1_bad_main = LzxBitWriter::new();
         t1_bad_main.write_bits(0b001, 3);
@@ -638,7 +660,7 @@ mod tests {
         }
         t1_bad_main.align_to_16();
         let bad_main_bytes = t1_bad_main.into_bytes();
-        assert!(state.decompress_block(&bad_main_bytes, 10).is_err());
+        crate::check!(state.decompress_block(&bad_main_bytes, 10).is_err());
 
         let mut t1_bad_sec = LzxBitWriter::new();
         t1_bad_sec.write_bits(0b001, 3);
@@ -660,7 +682,7 @@ mod tests {
         }
         t1_bad_sec.align_to_16();
         let bad_sec_bytes = t1_bad_sec.into_bytes();
-        assert!(state.decompress_block(&bad_sec_bytes, 10).is_err());
+        crate::check!(state.decompress_block(&bad_sec_bytes, 10).is_err());
 
         Ok(())
     }
@@ -669,48 +691,66 @@ mod tests {
     #[test]
     fn test_e8_translation_edge_cases() {
         let mut buf_dec = vec![0u8; 20];
-        buf_dec[5] = 0xE8;
+        crate::error::slice_set(buf_dec.as_mut(), 5, 0xE8);
         let neg_val: i32 = -3;
-        buf_dec[6..10].copy_from_slice(&neg_val.to_le_bytes());
+        crate::error::slice_copy(buf_dec.as_mut(), 6..10, &neg_val.to_le_bytes());
         e8_translate(&mut buf_dec, 0, true);
         let expected_disp = neg_val + E8_DEFAULT_FILE_SIZE;
-        assert_eq!(&buf_dec[6..10], &expected_disp.to_le_bytes());
+        assert_eq!(
+            buf_dec.get(6..10).unwrap_or_default(),
+            &expected_disp.to_le_bytes()
+        );
 
         let mut buf_dec_out = vec![0u8; 20];
-        buf_dec_out[5] = 0xE8;
+        crate::error::slice_set(buf_dec_out.as_mut(), 5, 0xE8);
         let out_val: i32 = -100;
-        buf_dec_out[6..10].copy_from_slice(&out_val.to_le_bytes());
+        crate::error::slice_copy(buf_dec_out.as_mut(), 6..10, &out_val.to_le_bytes());
         e8_translate(&mut buf_dec_out, 0, true);
-        assert_eq!(&buf_dec_out[6..10], &out_val.to_le_bytes());
+        assert_eq!(
+            buf_dec_out.get(6..10).unwrap_or_default(),
+            &out_val.to_le_bytes()
+        );
 
         let mut buf_dec_large = vec![0u8; 20];
-        buf_dec_large[5] = 0xE8;
+        crate::error::slice_set(buf_dec_large.as_mut(), 5, 0xE8);
         let large_val: i32 = E8_DEFAULT_FILE_SIZE + 10;
-        buf_dec_large[6..10].copy_from_slice(&large_val.to_le_bytes());
+        crate::error::slice_copy(buf_dec_large.as_mut(), 6..10, &large_val.to_le_bytes());
         e8_translate(&mut buf_dec_large, 0, true);
-        assert_eq!(&buf_dec_large[6..10], &large_val.to_le_bytes());
+        assert_eq!(
+            buf_dec_large.get(6..10).unwrap_or_default(),
+            &large_val.to_le_bytes()
+        );
 
         let mut buf_enc = vec![0u8; 20];
-        buf_enc[5] = 0xE8;
+        crate::error::slice_set(buf_enc.as_mut(), 5, 0xE8);
         let disp: i32 = E8_DEFAULT_FILE_SIZE - 2;
-        buf_enc[6..10].copy_from_slice(&disp.to_le_bytes());
+        crate::error::slice_copy(buf_enc.as_mut(), 6..10, &disp.to_le_bytes());
         e8_translate(&mut buf_enc, 0, false);
         let expected_val = disp - E8_DEFAULT_FILE_SIZE;
-        assert_eq!(&buf_enc[6..10], &expected_val.to_le_bytes());
+        assert_eq!(
+            buf_enc.get(6..10).unwrap_or_default(),
+            &expected_val.to_le_bytes()
+        );
 
         let mut buf_enc_out = vec![0u8; 20];
-        buf_enc_out[5] = 0xE8;
+        crate::error::slice_set(buf_enc_out.as_mut(), 5, 0xE8);
         let out_disp: i32 = -100;
-        buf_enc_out[6..10].copy_from_slice(&out_disp.to_le_bytes());
+        crate::error::slice_copy(buf_enc_out.as_mut(), 6..10, &out_disp.to_le_bytes());
         e8_translate(&mut buf_enc_out, 0, false);
-        assert_eq!(&buf_enc_out[6..10], &out_disp.to_le_bytes());
+        assert_eq!(
+            buf_enc_out.get(6..10).unwrap_or_default(),
+            &out_disp.to_le_bytes()
+        );
 
         let mut buf_enc_large = vec![0u8; 20];
-        buf_enc_large[5] = 0xE8;
+        crate::error::slice_set(buf_enc_large.as_mut(), 5, 0xE8);
         let large_disp: i32 = E8_DEFAULT_FILE_SIZE + 10;
-        buf_enc_large[6..10].copy_from_slice(&large_disp.to_le_bytes());
+        crate::error::slice_copy(buf_enc_large.as_mut(), 6..10, &large_disp.to_le_bytes());
         e8_translate(&mut buf_enc_large, 0, false);
-        assert_eq!(&buf_enc_large[6..10], &large_disp.to_le_bytes());
+        assert_eq!(
+            buf_enc_large.get(6..10).unwrap_or_default(),
+            &large_disp.to_le_bytes()
+        );
     }
 
     /// Tests Huffman tree error handling on empty or corrupted trees.
@@ -777,13 +817,16 @@ mod tests {
         let mut lengths = vec![0u8; 50];
         let initial_lengths = vec![0u8; 10];
         decode_tree_lengths(&mut reader, &pre_tree, &mut lengths, &initial_lengths)?;
-        assert_eq!(lengths.len(), 50);
+        crate::check_eq!(lengths.len(), 50);
 
         let mut empty_reader = LzxBitReader::new(&[]);
-        assert!(
-            decode_tree_lengths(&mut empty_reader, &pre_tree, &mut lengths, &initial_lengths)
-                .is_err()
-        );
+        crate::check!(decode_tree_lengths(
+            &mut empty_reader,
+            &pre_tree,
+            &mut lengths,
+            &initial_lengths
+        )
+        .is_err());
 
         Ok(())
     }
@@ -820,13 +863,13 @@ mod tests {
         let comp1 = state.compress_verbatim_block(&data)?;
         let mut decomp_state = LzxState::new(15)?;
         let decomp1 = decomp_state.decompress_block(&comp1, data.len())?;
-        assert_eq!(decomp1, data);
+        crate::check_eq!(decomp1, data);
 
         let comp2 = state.compress_verbatim_block(&data)?;
         let decomp2 = decomp_state.decompress_block(&comp2, data.len())?;
-        assert_eq!(decomp2, data);
+        crate::check_eq!(decomp2, data);
 
-        assert!(decomp_state
+        crate::check!(decomp_state
             .decompress_block(&comp1, data.len() + 1)
             .is_err());
 
@@ -835,7 +878,7 @@ mod tests {
             .collect::<Vec<_>>();
         let comp_fallback = state.compress_block(&uncomp)?;
         let decomp_fallback = decomp_state.decompress_block(&comp_fallback, uncomp.len())?;
-        assert_eq!(decomp_fallback, uncomp);
+        crate::check_eq!(decomp_fallback, uncomp);
 
         Ok(())
     }
@@ -860,7 +903,7 @@ mod tests {
         decomp_state.r1 = 200;
         decomp_state.r2 = 300;
         let decomp = decomp_state.decompress_block(&comp, data.len())?;
-        assert_eq!(decomp, data);
+        crate::check_eq!(decomp, data);
         Ok(())
     }
 
@@ -921,20 +964,22 @@ mod tests {
 
         let mut state = LzxState::new(15)?;
         let decomp = state.decompress_block(&bytes, 7)?;
-        assert_eq!(decomp.len(), 7);
+        crate::check_eq!(decomp.len(), 7);
 
         let mut bad_off_state = LzxState::new(15)?;
         bad_off_state.r0 = 0;
-        assert!(bad_off_state.decompress_block(&bytes, 7).is_err());
+        crate::check!(bad_off_state.decompress_block(&bytes, 7).is_err());
 
         let mut bad_off_state2 = LzxState::new(15)?;
         bad_off_state2.r0 =
             u32::try_from(bad_off_state2.window_size.saturating_add(1)).unwrap_or(u32::MAX);
-        assert!(bad_off_state2.decompress_block(&bytes, 7).is_err());
+        crate::check!(bad_off_state2.decompress_block(&bytes, 7).is_err());
 
         let mut trunc_state = LzxState::new(15)?;
-        let truncated = &bytes[..bytes.len().saturating_sub(2)];
-        assert!(trunc_state.decompress_block(truncated, 7).is_err());
+        let truncated = bytes
+            .get(..bytes.len().saturating_sub(2))
+            .unwrap_or_default();
+        crate::check!(trunc_state.decompress_block(truncated, 7).is_err());
 
         Ok(())
     }
@@ -965,14 +1010,14 @@ mod tests {
     #[test]
     fn test_decompress_uncompressed_block_truncated_headers() -> Result<()> {
         let mut state = LzxState::new(15)?;
-        assert!(state.decompress_block(&[0x03], 100).is_err());
-        assert!(state.decompress_block(&[0x03, 0x00, 0x00], 100).is_err());
+        crate::check!(state.decompress_block(&[0x03], 100).is_err());
+        crate::check!(state.decompress_block(&[0x03, 0x00, 0x00], 100).is_err());
 
         let mut writer = LzxBitWriter::new();
         writer.write_bits(0b011, 3);
         writer.write_bits(50, 16);
         writer.write_bits(0, 8);
-        assert!(state.decompress_block(&writer.into_bytes(), 100).is_err());
+        crate::check!(state.decompress_block(&writer.into_bytes(), 100).is_err());
 
         for take_len in 4..16 {
             let mut w = LzxBitWriter::new();
@@ -983,7 +1028,9 @@ mod tests {
             w.write_bits(0, 16);
             let bytes = w.into_bytes();
             if take_len <= bytes.len() {
-                assert!(state.decompress_block(&bytes[..take_len], 10).is_err());
+                crate::check!(state
+                    .decompress_block(bytes.get(..take_len).unwrap_or_default(), 10)
+                    .is_err());
             }
         }
         Ok(())
@@ -1004,75 +1051,108 @@ mod tests {
         let mut w17 = LzxBitWriter::new();
         w17.write_bits(0, 1);
         let b17 = w17.into_bytes();
-        let mut r17 = LzxBitReader::new(&b17[..1]);
-        assert!(decode_tree_lengths(&mut r17, &pre_tree, &mut lengths, &[]).is_err());
+        let mut r17 = LzxBitReader::new(b17.get(..1).unwrap_or_default());
+        crate::check!(decode_tree_lengths(&mut r17, &pre_tree, &mut lengths, &[]).is_err());
 
         Ok(())
     }
 
     /// Tests remaining LZX branches: window bits bounds, block size limits, E8 translation edges, and repeat offset swaps.
     ///
-    /// # Returns
+    /// Verifies `LzxState::new`, block size limits, `HuffmanTree` code-length bounds, and short `e8_translate` slices.
     ///
-    /// `Ok(())` when all boundary conditions and truncation sweeps complete.
+    /// # Errors
+    ///
+    /// Returns [`MsiError`] if valid `LzxState::new(15)` initialization fails.
     #[test]
-    fn test_lzx_remaining_uncovered_branches() -> Result<()> {
-        assert!(LzxState::new(14).is_err());
-        assert!(LzxState::new(22).is_err());
+    fn test_lzx_state_and_tree_parameter_bounds() -> Result<()> {
+        crate::check!(LzxState::new(14).is_err());
+        crate::check!(LzxState::new(22).is_err());
 
         let mut state = LzxState::new(15)?;
         let oversize = vec![0u8; 32_769];
-        assert!(state.compress_uncompressed_block(&oversize).is_err());
-        assert!(state.compress_verbatim_block(&oversize).is_err());
+        crate::check!(state.compress_uncompressed_block(&oversize).is_err());
+        crate::check!(state.compress_verbatim_block(&oversize).is_err());
 
         let mut short_e8 = vec![0xE8; 5];
         e8_translate(&mut short_e8, 0, false);
-        assert_eq!(short_e8, vec![0xE8; 5]);
+        crate::check_eq!(short_e8, vec![0xE8; 5]);
 
-        let mut long_rep = Vec::new();
-        long_rep.extend_from_slice(b"HEADER_PREFIX_PATTERN_");
-        long_rep.extend(vec![b'Z'; 200]);
-        long_rep.extend(vec![b'Z'; 200]);
-        let comp_long = state.compress_verbatim_block(&long_rep)?;
-        let mut decomp_state = LzxState::new(15)?;
-        let decomp_long = decomp_state.decompress_block(&comp_long, long_rep.len())?;
-        assert_eq!(decomp_long, long_rep);
-
-        let mut rep_seq = Vec::new();
-        rep_seq.extend_from_slice(b"AAAAABBBBBCCCCCDDDDDAAAAABBBBBCCCCCDDDDD");
-        let comp_rep = state.compress_verbatim_block(&rep_seq)?;
-        let decomp_rep = decomp_state.decompress_block(&comp_rep, rep_seq.len())?;
-        assert_eq!(decomp_rep, rep_seq);
-
-        assert!(HuffmanTree::from_lengths(&[17]).is_err());
-
-        assert_eq!(slot_extra_bits(0), 0);
-        assert_eq!(slot_base_offset(0), 0);
-
-        for len in 0..comp_long.len() {
-            let mut s = LzxState::new(15)?;
-            let _ = s.decompress_block(&comp_long[..len], long_rep.len());
-        }
-
-        for len in 0..comp_rep.len() {
-            let mut s = LzxState::new(15)?;
-            let _ = s.decompress_block(&comp_rep[..len], rep_seq.len());
-        }
-
-        let uncomp_sample = b"UNCOMPRESSED_PAYLOAD_FOR_TRUNCATION_TEST_12345";
-        let comp_uncomp = state.compress_uncompressed_block(uncomp_sample)?;
-        for len in 0..comp_uncomp.len() {
-            let mut s = LzxState::new(15)?;
-            let _ = s.decompress_block(&comp_uncomp[..len], uncomp_sample.len());
-        }
+        crate::check!(HuffmanTree::from_lengths(&[17]).is_err());
+        crate::check_eq!(slot_extra_bits(0), 0);
+        crate::check_eq!(slot_base_offset(0), 0);
 
         let mut pre_lengths = [0u8; LZX_PRE_TREE_NUM_SYMBOLS];
         pre_lengths[18] = 1;
         let pre_tree18 = HuffmanTree::from_lengths(&pre_lengths)?;
         let mut r18 = LzxBitReader::new(&[0x00]);
         let mut target_lengths = [0u8; 30];
-        assert!(decode_tree_lengths(&mut r18, &pre_tree18, &mut target_lengths, &[]).is_err());
+        crate::check!(
+            decode_tree_lengths(&mut r18, &pre_tree18, &mut target_lengths, &[]).is_err()
+        );
+        Ok(())
+    }
 
+    /// Verifies verbatim LZX round-trips and ensures every truncated prefix of compressed verbatim blocks returns `Err`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MsiError`] if valid verbatim compression or full-block decompression fails.
+    #[test]
+    fn test_lzx_verbatim_repeat_roundtrip_and_truncation_errors() -> Result<()> {
+        let mut state = LzxState::new(15)?;
+        let mut long_rep = Vec::new();
+        long_rep.extend_from_slice(b"HEADER_PREFIX_PATTERN_");
+        long_rep.extend(vec![b'Z'; 200]);
+        long_rep.extend(vec![b'Z'; 200]);
+        let comp_long = state.compress_verbatim_block(&long_rep)?;
+        let mut decomp_state = LzxState::new(15)?;
+        crate::check_eq!(
+            decomp_state.decompress_block(&comp_long, long_rep.len())?,
+            long_rep
+        );
+
+        let rep_seq = b"AAAAABBBBBCCCCCDDDDDAAAAABBBBBCCCCCDDDDD";
+        let comp_rep = state.compress_verbatim_block(rep_seq)?;
+        crate::check_eq!(
+            decomp_state.decompress_block(&comp_rep, rep_seq.len())?,
+            rep_seq
+        );
+
+        for len in 0..comp_long.len().saturating_sub(2) {
+            let mut s = LzxState::new(15)?;
+            crate::check!(s
+                .decompress_block(comp_long.get(..len).unwrap_or_default(), long_rep.len())
+                .is_err());
+        }
+        for len in 0..comp_rep.len().saturating_sub(2) {
+            let mut s = LzxState::new(15)?;
+            crate::check!(s
+                .decompress_block(comp_rep.get(..len).unwrap_or_default(), rep_seq.len())
+                .is_err());
+        }
+        Ok(())
+    }
+
+    /// Verifies every truncated prefix of an uncompressed LZX block is rejected with an error.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MsiError`] if uncompressed block encoding fails.
+    #[test]
+    fn test_lzx_uncompressed_block_truncation_errors() -> Result<()> {
+        let mut state = LzxState::new(15)?;
+        let uncomp_sample = b"UNCOMPRESSED_PAYLOAD_FOR_TRUNCATION_TEST_12345";
+        let comp_uncomp = state.compress_uncompressed_block(uncomp_sample)?;
+        for len in 0..comp_uncomp.len() {
+            let mut s = LzxState::new(15)?;
+            crate::check!(s
+                .decompress_block(
+                    comp_uncomp.get(..len).unwrap_or_default(),
+                    uncomp_sample.len()
+                )
+                .is_err());
+        }
         Ok(())
     }
 }

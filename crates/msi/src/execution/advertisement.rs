@@ -52,32 +52,42 @@ impl AasParser {
     ///
     /// Parsed [`AasParser`] containing the decoded opcodes.
     pub fn parse(data: &[u8]) -> Result<Self, MsiError> {
-        if data.len() < 4 || &data[0..4] != b"AAS\0" {
-            return Err(MsiError::AdvertisementError(
-                "Invalid .aas script signature".to_string(),
-            ));
+        if data.len() < 4 || data.get(0..4).unwrap_or_default() != b"AAS\0" {
+            return Err(MsiError::Advertisement {
+                context: "header",
+                reason: "Invalid .aas script signature".to_string(),
+            });
         }
 
         let mut opcodes = Vec::new();
         let mut offset = 4;
 
         while offset < data.len() {
-            if offset + 2 > data.len() {
-                return Err(MsiError::AdvertisementError(
-                    "Truncated .aas script".to_string(),
-                ));
+            if offset.saturating_add(2) > data.len() {
+                return Err(MsiError::Advertisement {
+                    context: "tlv_header",
+                    reason: "Truncated .aas script".to_string(),
+                });
             }
-            let op_type = data[offset];
-            let len = data[offset + 1] as usize;
-            offset += 2;
+            let op_type = data.get(offset).copied().unwrap_or_default();
+            let len = data
+                .get(offset.saturating_add(1))
+                .copied()
+                .unwrap_or_default() as usize;
+            offset = offset.saturating_add(2);
 
-            if offset + len > data.len() {
-                return Err(MsiError::AdvertisementError(
-                    "Truncated .aas script data payload".to_string(),
-                ));
+            if offset.saturating_add(len) > data.len() {
+                return Err(MsiError::Advertisement {
+                    context: "tlv_payload",
+                    reason: "Truncated .aas script data payload".to_string(),
+                });
             }
-            let payload = String::from_utf8_lossy(&data[offset..offset + len]).to_string();
-            offset += len;
+            let payload = String::from_utf8_lossy(
+                data.get(offset..offset.saturating_add(len))
+                    .unwrap_or_default(),
+            )
+            .to_string();
+            offset = offset.saturating_add(len);
 
             match op_type {
                 1 => opcodes.push(AasOpcode::Class(payload)),
@@ -128,11 +138,12 @@ pub fn advertise_product(
         let db = pkg.database();
         for (opcode_byte, table_name) in [(1u8, "Class"), (2u8, "Extension"), (3u8, "Shortcut")] {
             for rec in db.get_records(table_name) {
-                let s = rec.fields()[0].to_string();
+                let s = crate::error::slice_get(rec.fields(), 0)?.to_string();
                 let len = u8::try_from(s.len()).unwrap_or(u8::MAX);
                 script_bytes.push(opcode_byte);
                 script_bytes.push(len);
-                script_bytes.extend_from_slice(&s.as_bytes()[..usize::from(len)]);
+                script_bytes
+                    .extend_from_slice(s.as_bytes().get(..usize::from(len)).unwrap_or_default());
             }
         }
     }
@@ -204,13 +215,13 @@ fn execute_aas_opcode(
             if let Some(folder) = icon_folder.filter(|f| !f.is_empty()) {
                 let sc_path = std::path::Path::new(folder).join(format!("{shortcut_name}.lnk"));
                 if remove_items {
-                    let _ = fs::remove_file(&sc_path);
+                    drop(fs::remove_file(&sc_path));
                 } else {
                     let mut builder = crate::platform::shell::lnk::ShellLinkBuilder::new();
                     builder
                         .set_target(shortcut_name)
                         .set_darwin_descriptor(shortcut_name);
-                    let _ = builder.save(&sc_path);
+                    drop(builder.save(&sc_path));
                 }
             }
         }
@@ -265,8 +276,7 @@ pub fn advertise_script_with_store(
             reason: "empty".to_string(),
         });
     }
-    let data = fs::read(script_file)
-        .map_err(|e| MsiError::Io(crate::error::IoContext::from_string(e.to_string())))?;
+    let data = fs::read(script_file)?;
     let parser = AasParser::parse(&data)?;
 
     for op in &parser.opcodes {
@@ -339,8 +349,7 @@ pub fn process_advertise_script_with_store(
             reason: "empty".to_string(),
         });
     }
-    let data = fs::read(script_file)
-        .map_err(|e| MsiError::Io(crate::error::IoContext::from_string(e.to_string())))?;
+    let data = fs::read(script_file)?;
     let parser = AasParser::parse(&data)?;
 
     for op in &parser.opcodes {
@@ -358,12 +367,12 @@ mod tests {
     #[test]
     fn test_advertise_script_functions_parse_error() {
         let path_buf = std::env::temp_dir().join("msi_test_adv_bad.aas");
-        let _ = fs::write(&path_buf, b"BAD\0");
+        drop(fs::write(&path_buf, b"BAD\0"));
         let path = path_buf.to_string_lossy();
 
         assert!(advertise_script(&path, 0, true).is_err());
         assert!(process_advertise_script(&path, None, true, false).is_err());
-        let _ = fs::remove_file(&path_buf);
+        drop(fs::remove_file(&path_buf));
     }
 
     #[test]
@@ -390,8 +399,14 @@ mod tests {
             opcodes: Vec::new(),
         });
         assert_eq!(parser.opcodes.len(), 2);
-        assert_eq!(parser.opcodes[0], AasOpcode::Class("test".to_string()));
-        assert_eq!(parser.opcodes[1], AasOpcode::Shortcut("lnk".to_string()));
+        assert_eq!(
+            parser.opcodes.first(),
+            Some(&(AasOpcode::Class("test".to_string())))
+        );
+        assert_eq!(
+            parser.opcodes.get(1),
+            Some(&(AasOpcode::Shortcut("lnk".to_string())))
+        );
     }
 
     #[test]
@@ -422,7 +437,7 @@ mod tests {
         assert!(advertise_product("foo.msi", None, None, AdvertiseOptions::default()).is_ok());
 
         let base_dir = std::env::temp_dir().join("msi_test_adv_product_dir");
-        let _ = fs::create_dir_all(&base_dir);
+        drop(fs::create_dir_all(&base_dir));
         let msi_path = base_dir.join("adv_test.msi");
         let aas_path = base_dir.join("adv_test.aas");
 
@@ -497,7 +512,7 @@ mod tests {
             opcodes: Vec::new(),
         });
         assert_eq!(parsed.opcodes.len(), 3);
-        let _ = fs::remove_dir_all(&base_dir);
+        drop(fs::remove_dir_all(&base_dir));
     }
 
     #[test]
@@ -541,7 +556,7 @@ mod tests {
         ));
 
         assert!(advertise_script("nonexistent.aas", 0, false).is_err());
-        let _ = fs::remove_file(&file_path);
+        drop(fs::remove_file(&file_path));
     }
 
     #[test]
@@ -549,7 +564,7 @@ mod tests {
         assert!(process_advertise_script("", None, false, false).is_err());
 
         let temp_dir = std::env::temp_dir().join("msi_test_proc_adv_dir");
-        let _ = fs::create_dir_all(&temp_dir);
+        drop(fs::create_dir_all(&temp_dir));
         let file_path = temp_dir.join("proc.aas");
         assert!(fs::write(&file_path, b"AAS\0\x02\x03ext\x03\x03sc2").is_ok());
         let path_str = file_path.to_string_lossy();
@@ -568,7 +583,7 @@ mod tests {
         assert!(!temp_dir.join("sc2.lnk").exists());
 
         assert!(process_advertise_script("nonexistent.aas", None, false, false).is_err());
-        let _ = fs::remove_dir_all(&temp_dir);
+        drop(fs::remove_dir_all(&temp_dir));
     }
 
     #[test]

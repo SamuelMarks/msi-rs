@@ -56,7 +56,7 @@ impl JsonValue {
                 element: "JsonValue".to_string(),
                 reason: format!(
                     "unexpected trailing character '{}' at offset {idx}",
-                    chars[idx]
+                    chars.get(idx).copied().unwrap_or_default()
                 ),
             });
         }
@@ -134,8 +134,8 @@ impl JsonValue {
 /// * `chars` - Character slice.
 /// * `idx` - Current parsing index.
 fn skip_ws(chars: &[char], idx: &mut usize) {
-    while *idx < chars.len() && chars[*idx].is_whitespace() {
-        *idx += 1;
+    while *idx < chars.len() && chars.get(*idx).copied().unwrap_or_default().is_whitespace() {
+        *idx = (*idx).saturating_add(1);
     }
 }
 
@@ -162,7 +162,7 @@ fn parse_value(chars: &[char], idx: &mut usize) -> Result<JsonValue> {
         });
     }
 
-    match chars[*idx] {
+    match chars.get(*idx).copied().unwrap_or_default() {
         '{' => parse_object(chars, idx),
         '[' => parse_array(chars, idx),
         '"' => parse_string(chars, idx).map(JsonValue::String),
@@ -191,18 +191,18 @@ fn parse_value(chars: &[char], idx: &mut usize) -> Result<JsonValue> {
 ///
 /// Returns [`MsiError::Validation`] on invalid object syntax.
 fn parse_object(chars: &[char], idx: &mut usize) -> Result<JsonValue> {
-    *idx += 1; // skip '{'
+    *idx = (*idx).saturating_add(1); // skip '{'
     skip_ws(chars, idx);
     let mut pairs = Vec::new();
 
-    if *idx < chars.len() && chars[*idx] == '}' {
-        *idx += 1;
+    if *idx < chars.len() && chars.get(*idx).copied().unwrap_or_default() == '}' {
+        *idx = (*idx).saturating_add(1);
         return Ok(JsonValue::Object(pairs));
     }
 
     loop {
         skip_ws(chars, idx);
-        if *idx >= chars.len() || chars[*idx] != '"' {
+        if *idx >= chars.len() || chars.get(*idx).copied().unwrap_or_default() != '"' {
             return Err(MsiError::Validation {
                 element: "JsonValue::Object".to_string(),
                 reason: format!("expected string key at index {idx}"),
@@ -210,13 +210,13 @@ fn parse_object(chars: &[char], idx: &mut usize) -> Result<JsonValue> {
         }
         let key = parse_string(chars, idx)?;
         skip_ws(chars, idx);
-        if *idx >= chars.len() || chars[*idx] != ':' {
+        if *idx >= chars.len() || chars.get(*idx).copied().unwrap_or_default() != ':' {
             return Err(MsiError::Validation {
                 element: "JsonValue::Object".to_string(),
                 reason: format!("expected ':' after key '{key}' at index {idx}"),
             });
         }
-        *idx += 1; // skip ':'
+        *idx = (*idx).saturating_add(1); // skip ':'
         let val = parse_value(chars, idx)?;
         pairs.push((key, val));
         skip_ws(chars, idx);
@@ -228,11 +228,11 @@ fn parse_object(chars: &[char], idx: &mut usize) -> Result<JsonValue> {
             });
         }
 
-        if chars[*idx] == '}' {
-            *idx += 1;
+        if chars.get(*idx).copied().unwrap_or_default() == '}' {
+            *idx = (*idx).saturating_add(1);
             break;
-        } else if chars[*idx] == ',' {
-            *idx += 1;
+        } else if chars.get(*idx).copied().unwrap_or_default() == ',' {
+            *idx = (*idx).saturating_add(1);
         } else {
             return Err(MsiError::Validation {
                 element: "JsonValue::Object".to_string(),
@@ -259,12 +259,12 @@ fn parse_object(chars: &[char], idx: &mut usize) -> Result<JsonValue> {
 ///
 /// Returns [`MsiError::Validation`] on invalid array syntax.
 fn parse_array(chars: &[char], idx: &mut usize) -> Result<JsonValue> {
-    *idx += 1; // skip '['
+    *idx = (*idx).saturating_add(1); // skip '['
     skip_ws(chars, idx);
     let mut items = Vec::new();
 
-    if *idx < chars.len() && chars[*idx] == ']' {
-        *idx += 1;
+    if *idx < chars.len() && chars.get(*idx).copied().unwrap_or_default() == ']' {
+        *idx = (*idx).saturating_add(1);
         return Ok(JsonValue::Array(items));
     }
 
@@ -280,11 +280,11 @@ fn parse_array(chars: &[char], idx: &mut usize) -> Result<JsonValue> {
             });
         }
 
-        if chars[*idx] == ']' {
-            *idx += 1;
+        if chars.get(*idx).copied().unwrap_or_default() == ']' {
+            *idx = (*idx).saturating_add(1);
             break;
-        } else if chars[*idx] == ',' {
-            *idx += 1;
+        } else if chars.get(*idx).copied().unwrap_or_default() == ',' {
+            *idx = (*idx).saturating_add(1);
         } else {
             return Err(MsiError::Validation {
                 element: "JsonValue::Array".to_string(),
@@ -311,11 +311,11 @@ fn parse_array(chars: &[char], idx: &mut usize) -> Result<JsonValue> {
 ///
 /// Returns [`MsiError::Validation`] on invalid string or escape syntax.
 fn parse_string(chars: &[char], idx: &mut usize) -> Result<String> {
-    *idx += 1; // skip '"'
+    *idx = (*idx).saturating_add(1); // skip '"'
     let mut s = String::new();
     while *idx < chars.len() {
-        let ch = chars[*idx];
-        *idx += 1;
+        let ch = chars.get(*idx).copied().unwrap_or_default();
+        *idx = (*idx).saturating_add(1);
         if ch == '"' {
             return Ok(s);
         }
@@ -326,8 +326,8 @@ fn parse_string(chars: &[char], idx: &mut usize) -> Result<String> {
                     reason: "unclosed escape sequence".to_string(),
                 });
             }
-            let esc = chars[*idx];
-            *idx += 1;
+            let esc = chars.get(*idx).copied().unwrap_or_default();
+            *idx = (*idx).saturating_add(1);
             match esc {
                 '"' => s.push('"'),
                 '\\' => s.push('\\'),
@@ -338,14 +338,18 @@ fn parse_string(chars: &[char], idx: &mut usize) -> Result<String> {
                 'r' => s.push('\r'),
                 't' => s.push('\t'),
                 'u' => {
-                    if *idx + 4 > chars.len() {
+                    if (*idx).saturating_add(4) > chars.len() {
                         return Err(MsiError::Validation {
                             element: "JsonValue::String".to_string(),
                             reason: "invalid unicode escape".to_string(),
                         });
                     }
-                    let hex_str: String = chars[*idx..*idx + 4].iter().collect();
-                    *idx += 4;
+                    let hex_str: String = chars
+                        .get(*idx..(*idx).saturating_add(4))
+                        .unwrap_or_default()
+                        .iter()
+                        .collect();
+                    *idx = (*idx).saturating_add(4);
                     let cp =
                         u32::from_str_radix(&hex_str, 16).map_err(|e| MsiError::Validation {
                             element: "JsonValue::String".to_string(),
@@ -384,11 +388,19 @@ fn parse_string(chars: &[char], idx: &mut usize) -> Result<String> {
 ///
 /// Returns [`MsiError::Validation`] if token is neither `true` nor `false`.
 fn parse_bool(chars: &[char], idx: &mut usize) -> Result<JsonValue> {
-    if chars[*idx..].starts_with(&['t', 'r', 'u', 'e']) {
-        *idx += 4;
+    if chars
+        .get(*idx..)
+        .unwrap_or_default()
+        .starts_with(&['t', 'r', 'u', 'e'])
+    {
+        *idx = (*idx).saturating_add(4);
         Ok(JsonValue::Bool(true))
-    } else if chars[*idx..].starts_with(&['f', 'a', 'l', 's', 'e']) {
-        *idx += 5;
+    } else if chars
+        .get(*idx..)
+        .unwrap_or_default()
+        .starts_with(&['f', 'a', 'l', 's', 'e'])
+    {
+        *idx = (*idx).saturating_add(5);
         Ok(JsonValue::Bool(false))
     } else {
         Err(MsiError::Validation {
@@ -413,8 +425,12 @@ fn parse_bool(chars: &[char], idx: &mut usize) -> Result<JsonValue> {
 ///
 /// Returns [`MsiError::Validation`] if token is not `null`.
 fn parse_null(chars: &[char], idx: &mut usize) -> Result<JsonValue> {
-    if chars[*idx..].starts_with(&['n', 'u', 'l', 'l']) {
-        *idx += 4;
+    if chars
+        .get(*idx..)
+        .unwrap_or_default()
+        .starts_with(&['n', 'u', 'l', 'l'])
+    {
+        *idx = (*idx).saturating_add(4);
         Ok(JsonValue::Null)
     } else {
         Err(MsiError::Validation {
@@ -440,28 +456,34 @@ fn parse_null(chars: &[char], idx: &mut usize) -> Result<JsonValue> {
 /// Returns [`MsiError::Validation`] on invalid numeric format.
 fn parse_number(chars: &[char], idx: &mut usize) -> Result<JsonValue> {
     let start = *idx;
-    if *idx < chars.len() && chars[*idx] == '-' {
-        *idx += 1;
+    if *idx < chars.len() && chars.get(*idx).copied().unwrap_or_default() == '-' {
+        *idx = (*idx).saturating_add(1);
     }
-    while *idx < chars.len() && chars[*idx].is_ascii_digit() {
-        *idx += 1;
+    while *idx < chars.len() && crate::error::slice_get(chars, *idx)?.is_ascii_digit() {
+        *idx = (*idx).saturating_add(1);
     }
-    if *idx < chars.len() && chars[*idx] == '.' {
-        *idx += 1;
-        while *idx < chars.len() && chars[*idx].is_ascii_digit() {
-            *idx += 1;
+    if *idx < chars.len() && chars.get(*idx).copied().unwrap_or_default() == '.' {
+        *idx = (*idx).saturating_add(1);
+        while *idx < chars.len() && crate::error::slice_get(chars, *idx)?.is_ascii_digit() {
+            *idx = (*idx).saturating_add(1);
         }
     }
-    if *idx < chars.len() && (chars[*idx] == 'e' || chars[*idx] == 'E') {
-        *idx += 1;
-        if *idx < chars.len() && (chars[*idx] == '+' || chars[*idx] == '-') {
-            *idx += 1;
+    if *idx < chars.len()
+        && (chars.get(*idx).copied().unwrap_or_default() == 'e'
+            || chars.get(*idx).copied().unwrap_or_default() == 'E')
+    {
+        *idx = (*idx).saturating_add(1);
+        if *idx < chars.len()
+            && (chars.get(*idx).copied().unwrap_or_default() == '+'
+                || chars.get(*idx).copied().unwrap_or_default() == '-')
+        {
+            *idx = (*idx).saturating_add(1);
         }
-        while *idx < chars.len() && chars[*idx].is_ascii_digit() {
-            *idx += 1;
+        while *idx < chars.len() && crate::error::slice_get(chars, *idx)?.is_ascii_digit() {
+            *idx = (*idx).saturating_add(1);
         }
     }
-    let num_str: String = chars[start..*idx].iter().collect();
+    let num_str: String = chars.get(start..*idx).unwrap_or_default().iter().collect();
     let num = num_str.parse::<f64>().map_err(|e| MsiError::Validation {
         element: "JsonValue::Number".to_string(),
         reason: format!("invalid number format '{num_str}': {e}"),
@@ -644,7 +666,10 @@ pub fn parse_vars_schema(component_name: &str, json_text: &str) -> Result<Vec<Sc
             Some(JsonValue::String(s)) => s.clone(),
             Some(JsonValue::Number(n)) => {
                 if n.fract() == 0.0 {
-                    #[allow(clippy::cast_possible_truncation)]
+                    #[allow(
+                        clippy::cast_possible_truncation,
+                        reason = "Bounded binary format or domain value fits within target integer width"
+                    )]
                     let int_val = *n as i64;
                     format!("{int_val}")
                 } else {
@@ -702,11 +727,94 @@ pub fn synthesize_wix_xml(
     synthesize_wix_xml_with_arch(manifest, properties, payload_fragment_path, "x64")
 }
 
-/// Synthesizes a complete `WiX` XML product source string with a specified target architecture.
+/// Appends the synthesized `<UI>`, `<InstallUISequence>`, and optional `<CustomAction>` sections to `xml`.
 ///
 /// # Arguments
 ///
-/// * `manifest` - Manifest metadata from `packaging.json`.
+/// * `manifest` - Packaging manifest metadata.
+/// * `properties` - Schema properties rendered as configuration dialog controls.
+/// * `xml` - Destination `WiX` XML buffer.
+fn append_manifest_ui_and_command(
+    manifest: &PackagingManifest,
+    properties: &[SchemaProperty],
+    xml: &mut String,
+) {
+    let dlg_id = format!("Dlg_{0}", manifest.name);
+    xml.push_str("    <UI>\n");
+    std::hint::black_box(
+        writeln!(
+        xml,
+        "      <Dialog Id=\"{dlg_id}\" Width=\"370\" Height=\"270\" Title=\"{0} Configuration\">",
+        manifest.title
+    )
+        .is_ok(),
+    );
+
+    let mut current_y: i32 = 30;
+    for (i, prop) in properties.iter().enumerate() {
+        let label_id = format!("Lbl_{0}_{i}", prop.name);
+        let edit_id = format!("Edt_{0}_{i}", prop.name);
+        std::hint::black_box(writeln!(
+            xml,
+            "        <Control Id=\"{label_id}\" Type=\"Text\" X=\"20\" Y=\"{current_y}\" Width=\"120\" Height=\"15\" Text=\"{0}:\" />",
+            prop.title
+        ).is_ok());
+        let password_attr = if prop.is_sensitive {
+            " Password=\"yes\""
+        } else {
+            ""
+        };
+        std::hint::black_box(writeln!(
+            xml,
+            "        <Control Id=\"{edit_id}\" Type=\"Edit\" X=\"145\" Y=\"{current_y}\" Width=\"190\" Height=\"18\" Property=\"{0}\"{password_attr} />",
+            prop.property_id
+        ).is_ok());
+        current_y = current_y.saturating_add(28);
+    }
+
+    let next_y = 240;
+    std::hint::black_box(writeln!(
+        xml,
+        "        <Control Id=\"Next\" Type=\"PushButton\" X=\"236\" Y=\"{next_y}\" Width=\"56\" Height=\"17\" Default=\"yes\" Text=\"Next\">"
+    ).is_ok());
+    xml.push_str("          <Publish Event=\"EndDialog\" Value=\"Return\">1</Publish>\n");
+    xml.push_str("        </Control>\n");
+    xml.push_str("      </Dialog>\n");
+    xml.push_str("    </UI>\n\n");
+
+    xml.push_str("    <InstallUISequence>\n");
+    std::hint::black_box(
+        writeln!(
+            xml,
+            "      <Show Dialog=\"{dlg_id}\" After=\"CostFinalize\">NOT Installed</Show>"
+        )
+        .is_ok(),
+    );
+    xml.push_str("    </InstallUISequence>\n");
+
+    if let Some(ref cmd) = manifest.command {
+        xml.push_str("\n    <CustomAction Id=\"RunManifestCommand\" Directory=\"INSTALLFOLDER\" ExeCommand=\"");
+        for ch in cmd.chars() {
+            match ch {
+                '&' => xml.push_str("&amp;"),
+                '<' => xml.push_str("&lt;"),
+                '>' => xml.push_str("&gt;"),
+                '\"' => xml.push_str("&quot;"),
+                c => xml.push(c),
+            }
+        }
+        xml.push_str("\" Execute=\"deferred\" Return=\"ignore\" Impersonate=\"no\" />\n");
+        xml.push_str("    <InstallExecuteSequence>\n");
+        xml.push_str("      <Custom Action=\"RunManifestCommand\" Before=\"InstallFinalize\">NOT Installed</Custom>\n");
+        xml.push_str("    </InstallExecuteSequence>\n");
+    }
+}
+
+/// Synthesizes a complete `WiX` XML document for a [`PackagingManifest`] targeting `arch`.
+///
+/// # Arguments
+///
+/// * `manifest` - Packaging manifest metadata (`packaging.json`).
 /// * `properties` - Schema properties parsed from `vars.schema.json`.
 /// * `payload_fragment_path` - Path to harvested payload fragment or payload files.
 /// * `arch` - Target architecture string (e.g. `x64`, `x86`, `arm64`).
@@ -715,7 +823,6 @@ pub fn synthesize_wix_xml(
 ///
 /// Well-formed `WiX` XML string ready for compilation.
 #[must_use]
-#[allow(clippy::too_many_lines)]
 pub fn synthesize_wix_xml_with_arch(
     manifest: &PackagingManifest,
     properties: &[SchemaProperty],
@@ -733,41 +840,47 @@ pub fn synthesize_wix_xml_with_arch(
         format!("{{{clean_upg}}}")
     };
 
-    let _ = writeln!(xml, "  <Product Id=\"*\" Name=\"{0}\" Language=\"1033\" Version=\"{1}\" Manufacturer=\"{2}\" UpgradeCode=\"{3}\">",
+    std::hint::black_box(writeln!(
+        xml,
+        "  <Product Id=\"*\" Name=\"{0}\" Language=\"1033\" Version=\"{1}\" Manufacturer=\"{2}\" UpgradeCode=\"{3}\">",
         manifest.title, manifest.version, manifest.manufacturer, upg_guid
-    );
-    let _ = writeln!(xml, "    <Package Description=\"{0} Setup\" Manufacturer=\"{1}\" Compressed=\"yes\" InstallScope=\"perMachine\" Platform=\"{2}\" />",
+    ).is_ok());
+    std::hint::black_box(writeln!(
+        xml,
+        "    <Package Description=\"{0} Setup\" Manufacturer=\"{1}\" Compressed=\"yes\" InstallScope=\"perMachine\" Platform=\"{2}\" />",
         manifest.title, manifest.manufacturer, arch
-    );
+    ).is_ok());
     xml.push_str("    <Media Id=\"1\" Cabinet=\"#app.cab\" EmbedCab=\"yes\" />\n");
     xml.push_str("    <MajorUpgrade DowngradeErrorMessage=\"A newer version is already installed.\" Schedule=\"afterInstallInitialize\" />\n\n");
 
-    // Collect sensitive properties for MsiHiddenProperties
     let sensitive_props: Vec<String> = properties
         .iter()
         .filter(|p| p.is_sensitive)
         .map(|p| p.property_id.clone())
         .collect();
-
     if !sensitive_props.is_empty() {
         let hidden_val = sensitive_props.join(";");
-        let _ = writeln!(
-            xml,
-            "    <Property Id=\"MsiHiddenProperties\" Value=\"{hidden_val}\" Secure=\"yes\" />"
+        std::hint::black_box(
+            writeln!(
+                xml,
+                "    <Property Id=\"MsiHiddenProperties\" Value=\"{hidden_val}\" Secure=\"yes\" />"
+            )
+            .is_ok(),
         );
     }
 
-    // Register all schema properties
     for prop in properties {
-        let _ = writeln!(
-            xml,
-            "    <Property Id=\"{0}\" Value=\"{1}\" Secure=\"yes\" />",
-            prop.property_id, prop.default_value
+        std::hint::black_box(
+            writeln!(
+                xml,
+                "    <Property Id=\"{0}\" Value=\"{1}\" Secure=\"yes\" />",
+                prop.property_id, prop.default_value
+            )
+            .is_ok(),
         );
     }
     xml.push('\n');
 
-    // Directory Structure
     let resolved_arch = Architecture::parse(arch).unwrap_or(Architecture::X64);
     let prog_files_id = resolved_arch.default_program_files_folder_id();
     let win64_attr = if resolved_arch.is_64bit() {
@@ -776,31 +889,34 @@ pub fn synthesize_wix_xml_with_arch(
         ""
     };
     xml.push_str("    <Directory Id=\"TARGETDIR\" Name=\"SourceDir\">\n");
-    let _ = writeln!(xml, "      <Directory Id=\"{prog_files_id}\">");
-    let _ = writeln!(
-        xml,
-        "        <Directory Id=\"INSTALLFOLDER\" Name=\"{0}\">",
-        manifest.target_folder
+    std::hint::black_box(writeln!(xml, "      <Directory Id=\"{prog_files_id}\">").is_ok());
+    std::hint::black_box(
+        writeln!(
+            xml,
+            "        <Directory Id=\"INSTALLFOLDER\" Name=\"{0}\">",
+            manifest.target_folder
+        )
+        .is_ok(),
     );
-
     if payload_fragment_path.is_none() {
-        let _ = writeln!(
+        std::hint::black_box(writeln!(
             xml,
             "          <Component Id=\"DefaultComponent\" Guid=\"{{11111111-2222-3333-4444-555555555555}}\"{win64_attr}>"
-        );
+        ).is_ok());
         xml.push_str("            <CreateFolder />\n");
         xml.push_str("          </Component>\n");
     }
-
     xml.push_str("        </Directory>\n");
     xml.push_str("      </Directory>\n");
     xml.push_str("    </Directory>\n\n");
 
-    // Features
-    let _ = writeln!(
-        xml,
-        "    <Feature Id=\"MainFeature\" Title=\"{0}\" Level=\"1\">",
-        manifest.title
+    std::hint::black_box(
+        writeln!(
+            xml,
+            "    <Feature Id=\"MainFeature\" Title=\"{0}\" Level=\"1\">",
+            manifest.title
+        )
+        .is_ok(),
     );
     if payload_fragment_path.is_none() {
         xml.push_str("      <ComponentRef Id=\"DefaultComponent\" />\n");
@@ -809,73 +925,10 @@ pub fn synthesize_wix_xml_with_arch(
     }
     xml.push_str("    </Feature>\n\n");
 
-    // Dynamic UI Dialog Generation
-    let dlg_id = format!("Dlg_{0}", manifest.name);
-    xml.push_str("    <UI>\n");
-    let _ = writeln!(
-        xml,
-        "      <Dialog Id=\"{dlg_id}\" Width=\"370\" Height=\"270\" Title=\"{0} Configuration\">",
-        manifest.title
-    );
-
-    let mut current_y = 30;
-    for (i, prop) in properties.iter().enumerate() {
-        let label_id = format!("Lbl_{0}_{i}", prop.name);
-        let edit_id = format!("Edt_{0}_{i}", prop.name);
-
-        let _ = writeln!(xml, "        <Control Id=\"{label_id}\" Type=\"Text\" X=\"20\" Y=\"{current_y}\" Width=\"120\" Height=\"15\" Text=\"{0}:\" />",
-            prop.title
-        );
-
-        let password_attr = if prop.is_sensitive {
-            " Password=\"yes\""
-        } else {
-            ""
-        };
-        let _ = writeln!(xml, "        <Control Id=\"{edit_id}\" Type=\"Edit\" X=\"145\" Y=\"{current_y}\" Width=\"190\" Height=\"18\" Property=\"{0}\"{password_attr} />",
-            prop.property_id
-        );
-
-        current_y += 28;
-    }
-
-    // Dialog navigation buttons
-    let next_y = 240;
-    let _ = writeln!(xml, "        <Control Id=\"Next\" Type=\"PushButton\" X=\"236\" Y=\"{next_y}\" Width=\"56\" Height=\"17\" Default=\"yes\" Text=\"Next\">"
-    );
-    xml.push_str("          <Publish Event=\"EndDialog\" Value=\"Return\">1</Publish>\n");
-    xml.push_str("        </Control>\n");
-    xml.push_str("      </Dialog>\n");
-    xml.push_str("    </UI>\n\n");
-
-    xml.push_str("    <InstallUISequence>\n");
-    let _ = writeln!(
-        xml,
-        "      <Show Dialog=\"{dlg_id}\" After=\"CostFinalize\">NOT Installed</Show>"
-    );
-    xml.push_str("    </InstallUISequence>\n");
-
-    // Optional Custom Action if manifest contains command
-    if let Some(ref cmd) = manifest.command {
-        xml.push_str("\n    <CustomAction Id=\"RunManifestCommand\" Directory=\"INSTALLFOLDER\" ExeCommand=\"");
-        for ch in cmd.chars() {
-            match ch {
-                '&' => xml.push_str("&amp;"),
-                '<' => xml.push_str("&lt;"),
-                '>' => xml.push_str("&gt;"),
-                '\"' => xml.push_str("&quot;"),
-                c => xml.push(c),
-            }
-        }
-        xml.push_str("\" Execute=\"deferred\" Return=\"ignore\" Impersonate=\"no\" />\n");
-        xml.push_str("    <InstallExecuteSequence>\n");
-        xml.push_str("      <Custom Action=\"RunManifestCommand\" Before=\"InstallFinalize\">NOT Installed</Custom>\n");
-        xml.push_str("    </InstallExecuteSequence>\n");
-    }
+    append_manifest_ui_and_command(manifest, properties, &mut xml);
 
     xml.push_str("  </Product>\n");
     xml.push_str("</Wix>\n");
-
     xml
 }
 
@@ -1052,7 +1105,7 @@ impl ManifestMsiSynthesizer {
         temp_dir: &Path,
         xml_str: &str,
     ) -> Result<PathBuf> {
-        let _ = std::fs::create_dir_all(temp_dir);
+        drop(std::fs::create_dir_all(temp_dir));
 
         let main_wxs = temp_dir.join("SynthesizedProduct.wxs");
         std::fs::write(&main_wxs, xml_str.as_bytes())?;
@@ -1071,7 +1124,7 @@ impl ManifestMsiSynthesizer {
         };
 
         let res = build_opts.execute();
-        let _ = std::fs::remove_dir_all(temp_dir);
+        drop(std::fs::remove_dir_all(temp_dir));
         res
     }
 }
@@ -1208,7 +1261,7 @@ mod tests {
             Ok(Some(&JsonValue::Bool(true)))
         );
     }
-    #[allow(clippy::cognitive_complexity)]
+
     /// Tests JSON parser error cases across all syntax elements.
     #[test]
     fn test_json_parser_error_cases() {
@@ -1473,7 +1526,7 @@ mod tests {
     fn test_manifest_msi_synthesizer_builder_and_payload_wxs() {
         let temp_dir =
             std::env::temp_dir().join(format!("msi_syn_payload_test_{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&temp_dir);
+        drop(std::fs::create_dir_all(&temp_dir));
 
         let pkg_json = r#"{
             "name": "payloadapp",
@@ -1524,15 +1577,14 @@ mod tests {
             Ok("Payload App")
         );
 
-        let _ = std::fs::remove_dir_all(&temp_dir);
+        drop(std::fs::remove_dir_all(&temp_dir));
     }
 
     /// Tests full end-to-end synthesis and MSI compilation from packaging and schema JSON.
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn test_manifest_msi_synthesizer_e2e() {
         let temp_dir = std::env::temp_dir().join(format!("msi_syn_test_{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&temp_dir);
+        assert!(std::fs::create_dir_all(&temp_dir).is_ok());
 
         let pkg_json = r#"{
             "name": "redis",
@@ -1543,24 +1595,11 @@ mod tests {
             "target_folder": "RedisStack",
             "command": "cmd.exe /c start redis-server.exe"
         }"#;
-
         let schema_json = r#"{
             "properties": {
-                "port": {
-                    "title": "Listening Port",
-                    "type": "integer",
-                    "default": 6379
-                },
-                "auth_password": {
-                    "title": "Authentication Password",
-                    "type": "string",
-                    "default": "SecretRedisPass123"
-                },
-                "protected_mode": {
-                    "title": "Enable Protected Mode",
-                    "type": "boolean",
-                    "default": true
-                }
+                "port": { "title": "Listening Port", "type": "integer", "default": 6379 },
+                "auth_password": { "title": "Authentication Password", "type": "string", "default": "SecretRedisPass123" },
+                "protected_mode": { "title": "Enable Protected Mode", "type": "boolean", "default": true }
             }
         }"#;
 
@@ -1571,44 +1610,17 @@ mod tests {
         assert_eq!(synth.architecture(), Architecture::X64);
 
         let xml_res = synth.generate_wix_xml();
-        assert_eq!(
-            xml_res.as_ref().map(|xml| xml.contains("Dlg_redis")),
-            Ok(true)
-        );
-        assert_eq!(
-            xml_res.as_ref().map(|xml| xml.contains("PROP_REDIS_PORT")),
-            Ok(true)
-        );
-        assert_eq!(
-            xml_res
-                .as_ref()
-                .map(|xml| xml.contains("PROP_REDIS_AUTH_PASSWORD")),
-            Ok(true)
-        );
-        assert_eq!(
-            xml_res
-                .as_ref()
-                .map(|xml| xml.contains("PROP_REDIS_PROTECTED_MODE")),
-            Ok(true)
-        );
-        assert_eq!(
-            xml_res
-                .as_ref()
-                .map(|xml| xml.contains(r#"Password="yes""#)),
-            Ok(true)
-        );
-        assert_eq!(
-            xml_res
-                .as_ref()
-                .map(|xml| xml.contains(r#"Platform="x64""#)),
-            Ok(true)
-        );
-        assert_eq!(
-            xml_res
-                .as_ref()
-                .map(|xml| xml.contains("MsiHiddenProperties")),
-            Ok(true)
-        );
+        for needle in [
+            "Dlg_redis",
+            "PROP_REDIS_PORT",
+            "PROP_REDIS_AUTH_PASSWORD",
+            "PROP_REDIS_PROTECTED_MODE",
+            r#"Password="yes""#,
+            r#"Platform="x64""#,
+            "MsiHiddenProperties",
+        ] {
+            assert_eq!(xml_res.as_ref().map(|xml| xml.contains(needle)), Ok(true));
+        }
 
         let msi_out = temp_dir.join("redis.msi");
         assert_eq!(synth.build_msi(&msi_out).as_ref(), Ok(&msi_out));
@@ -1628,32 +1640,25 @@ mod tests {
 
         let pkg_verified = pkg_res.as_ref().map(|pkg| {
             let db = pkg.database();
-            let prop_records = db.get_records("Property");
-            let port_found = prop_records.iter().any(|r| {
-                r.get(0) == Some(&FieldValue::String("PROP_REDIS_PORT".to_string()))
-                    && r.get(1) == Some(&FieldValue::String("6379".to_string()))
-            });
-            let hidden_prop = prop_records
-                .iter()
-                .find(|r| r.get(0) == Some(&FieldValue::String("MsiHiddenProperties".to_string())));
-            let hidden_val = hidden_prop.and_then(|r| r.get(1))
-                == Some(&FieldValue::String("PROP_REDIS_AUTH_PASSWORD".to_string()));
-            let dlg_records = db.get_records("Dialog");
-            let dlg_found = dlg_records
+            let port_found = db.get_property_value("PROP_REDIS_PORT") == Some("6379");
+            let hidden_val =
+                db.get_property_value("MsiHiddenProperties") == Some("PROP_REDIS_AUTH_PASSWORD");
+            let dlg_found = db
+                .get_records("Dialog")
                 .iter()
                 .any(|r| r.get(0) == Some(&FieldValue::String("Dlg_redis".to_string())));
             (port_found, hidden_val, dlg_found)
         });
         assert_eq!(pkg_verified, Ok((true, true, true)));
-
-        let _ = std::fs::remove_dir_all(&temp_dir);
+        assert!(std::fs::remove_dir_all(&temp_dir).is_ok());
     }
 
     /// Tests error propagation in `ManifestMsiSynthesizer` when manifest or schema fails.
     #[test]
     fn test_manifest_synthesizer_error_paths() {
-        // Invalid manifest JSON in generate_wix_xml (Line 936)
-        let synth_bad_manifest = ManifestMsiSynthesizer::new("not json");
+        // Invalid manifest JSON in generate_wix_xml (Line 936) and invalid arch fallback
+        let synth_bad_manifest = ManifestMsiSynthesizer::new("not json").with_arch("invalid_arch");
+        assert_eq!(synth_bad_manifest.architecture(), Architecture::X64);
         assert!(synth_bad_manifest.generate_wix_xml().is_err());
 
         // Invalid schema JSON in generate_wix_xml (Line 938)
@@ -1678,10 +1683,10 @@ mod tests {
         }"#;
         let synth = ManifestMsiSynthesizer::new(pkg_json);
         let temp_blocker = std::env::temp_dir().join(format!("syn_blocker_{}", std::process::id()));
-        let _ = std::fs::write(&temp_blocker, b"blocker");
+        drop(std::fs::write(&temp_blocker, b"blocker"));
         let invalid_dir = temp_blocker.join("invalid_msi_dir");
         let res = synth.build_msi_in_dir(Path::new("out.msi"), &invalid_dir, "<xml/>");
         assert!(res.is_err());
-        let _ = std::fs::remove_file(&temp_blocker);
+        drop(std::fs::remove_file(&temp_blocker));
     }
 }

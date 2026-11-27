@@ -57,7 +57,7 @@ pub use format::{
     Ext4Formatter, Fat32FormatOptions, Fat32Formatter, FileSystemKind, FileSystemVerifier,
     FormatCommandBuilder, NtfsFormatter,
 };
-pub use hive::{OfflineHiveStore, OfflineRegistryData, OfflineRegistryHive, RegistryValueType};
+pub use hive::{OfflineHiveStore, OfflineRegistryData, OfflineRegistryHive};
 pub use iis::{
     CertificateHash, NginxGenerator, VirtualDirectoryPath, WebAppPoolName,
     WebServerConfigGenerator, WebSitePort, WindowsIisExecutor,
@@ -75,14 +75,16 @@ pub use permissions::{
     LiveSecurityApplier, PosixMode, MODE_DIRECTORY, MODE_EXECUTABLE, MODE_PRIVATE_FILE,
     MODE_STANDARD_FILE, S_ISGID, S_ISUID, S_ISVTX,
 };
-pub use registry_store::{
-    NativeConfigBridge, RegistryRoot, RegistryStore, RegistryValue, SqliteRegistryDriver,
-    SqliteTransactionLogEntry, HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE,
-    HKEY_USERS, SQLITE_REGISTRY_INIT_SQL,
+pub use registry::{
+    parse_registry_root, NativeWin32, NativeWin32Registry, OfflineRegfHive, RegistryBackend,
+    RegistryRoot, RegistryStore, RegistryValue, RegistryValueType, TransactionalPosixBackend,
+    TransactionalPosixStore, WinePrefixFileRegistry, WineSystemReg, HKEY_CLASSES_ROOT,
+    HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, HKEY_USERS,
 };
+pub use registry_store::{NativeConfigBridge, PosixRegistryJournalEntry, POSIX_REGISTRY_MAGIC};
 pub use squid::{
     decode_squid, encode_squid, get_component_user_data_key, get_product_user_data_key,
-    get_uninstall_key, get_upgrade_code_key, get_user_product_key,
+    get_uninstall_key, get_upgrade_code_key, get_user_product_key, Guid, Squid,
 };
 pub use sysroot::SysrootMountGuard;
 pub use unattend::{LinuxCloudInitConfig, WindowsUnattendConfig};

@@ -370,7 +370,6 @@ mod tests {
 
     /// Tests handling of non-string action and condition fields in sequence rows.
     #[test]
-    #[allow(clippy::unnecessary_wraps)]
     fn test_dispatcher_bad_records() -> Result<()> {
         let mut db = LinkedDatabase::new()?;
         let rows = vec![
@@ -395,13 +394,12 @@ mod tests {
         let mut dispatcher = ActionDispatcher::new(&mut tx);
         let status =
             dispatcher.execute_sequence(&SequenceName("InstallExecuteSequence".to_string()))?;
-        assert_eq!(status, ActionStatus::Success);
+        crate::check_eq!(status, ActionStatus::Success);
         Ok(())
     }
 
     /// Tests standard action and Type 51 custom action dispatch.
     #[test]
-    #[allow(clippy::unnecessary_wraps)]
     fn test_dispatcher_standard_and_type51_actions() -> Result<()> {
         let mut db = LinkedDatabase::default();
         db.add_record(
@@ -457,17 +455,17 @@ mod tests {
         );
 
         let mut dispatcher = ActionDispatcher::new(&mut transaction);
-        assert_eq!(
+        crate::check_eq!(
             dispatcher.dispatch_action("AppSearch")?,
             ActionStatus::Success
         );
-        assert_eq!(
+        crate::check_eq!(
             dispatcher.dispatch_action("SetInstallDir")?,
             ActionStatus::Success
         );
-        assert_eq!(dispatcher.dispatch_action("NoOpCA")?, ActionStatus::Success);
-        assert!(dispatcher.dispatch_action("NullTargetErrCA").is_err());
-        assert_eq!(
+        crate::check_eq!(dispatcher.dispatch_action("NoOpCA")?, ActionStatus::Success);
+        crate::check!(dispatcher.dispatch_action("NullTargetErrCA").is_err());
+        crate::check_eq!(
             transaction.context().get_property("INSTALLFOLDER"),
             Some("/opt/myapp")
         );
@@ -492,7 +490,6 @@ mod tests {
 
     /// Tests successful execution of `InstallExecuteSequence` with condition filtering.
     #[test]
-    #[allow(clippy::unnecessary_wraps)]
     fn test_execute_sequence_success() -> Result<()> {
         let mut db = LinkedDatabase::default();
 
@@ -546,7 +543,7 @@ mod tests {
 
         let mut dispatcher = ActionDispatcher::new(&mut transaction);
         let result = dispatcher.execute_sequence(&SequenceName::from("InstallExecuteSequence"))?;
-        assert_eq!(result, ActionStatus::Success);
+        crate::check_eq!(result, ActionStatus::Success);
         Ok(())
     }
 
@@ -589,7 +586,6 @@ mod tests {
 
     /// Tests `LaunchConditions` returning `ActionStatus::Failure` when a condition evaluates to false.
     #[test]
-    #[allow(clippy::unnecessary_wraps)]
     fn test_execute_sequence_launch_condition_failure() -> Result<()> {
         let mut db = LinkedDatabase::default();
 
@@ -618,55 +614,132 @@ mod tests {
 
         let mut dispatcher = ActionDispatcher::new(&mut transaction);
         let result = dispatcher.execute_sequence(&SequenceName::from("InstallExecuteSequence"))?;
-        assert_eq!(result, ActionStatus::Failure);
+        crate::check_eq!(result, ActionStatus::Failure);
+        Ok(())
+    }
+
+    /// Exercises empty-table, UI-sequence early-abort, and `CCPSearch` `IniLocator` branches in `ActionDispatcher`.
+    fn assert_dispatcher_empty_and_failure_sequences() -> Result<()> {
+        let mut empty_tx = Transaction::new(
+            LinkedDatabase::default(),
+            EvaluationContext::new(),
+            crate::execution::DiskCostEngine::new(),
+        );
+        let mut empty_disp = ActionDispatcher::new(&mut empty_tx);
+        for action in [
+            "INSTALL",
+            "ADMIN",
+            "ADVERTISE",
+            "ExecuteAction",
+            "ValidateProductID",
+            "ResolveSource",
+            "ResolveSource",
+            "CCPSearch",
+        ] {
+            crate::check_eq!(empty_disp.dispatch_action(action)?, ActionStatus::Success);
+        }
+
+        let mut fail_db = LinkedDatabase::default();
+        fail_db.add_record(
+            "LaunchCondition",
+            Record::with_fields(vec![FieldValue::Null, FieldValue::Null]),
+        );
+        fail_db.add_record(
+            "LaunchCondition",
+            Record::with_fields(vec![
+                FieldValue::String("0".to_string()),
+                FieldValue::String("Fail".to_string()),
+            ]),
+        );
+        for seq_tbl in ["InstallUISequence", "AdminUISequence"] {
+            fail_db.add_record(
+                seq_tbl,
+                Record::with_fields(vec![
+                    FieldValue::String("LaunchConditions".to_string()),
+                    FieldValue::Null,
+                    FieldValue::Short(10),
+                ]),
+            );
+        }
+        let mut fail_tx = Transaction::new(
+            fail_db,
+            EvaluationContext::new(),
+            crate::execution::DiskCostEngine::new(),
+        );
+        let mut fail_disp = ActionDispatcher::new(&mut fail_tx);
+        crate::check_eq!(fail_disp.dispatch_action("INSTALL")?, ActionStatus::Failure);
+        crate::check_eq!(fail_disp.dispatch_action("ADMIN")?, ActionStatus::Failure);
+
+        let ccp_ini_tmp = tempfile::NamedTempFile::new()?;
+        std::fs::write(ccp_ini_tmp.path(), "[S]\nK=V\n")?;
+        let mut ccp_db = LinkedDatabase::new()?;
+        ccp_db.add_record(
+            "CCPSearch",
+            Record::with_fields(vec![FieldValue::String("CcpIniSig".to_string())]),
+        );
+        ccp_db.add_record(
+            "IniLocator",
+            Record::with_fields(vec![
+                FieldValue::String("CcpIniSig".to_string()),
+                FieldValue::String(ccp_ini_tmp.path().to_string_lossy().to_string()),
+                FieldValue::String("S".to_string()),
+                FieldValue::String("K".to_string()),
+                FieldValue::Short(0),
+                FieldValue::Short(2),
+            ]),
+        );
+        ccp_db.add_record(
+            "CustomAction",
+            Record::with_fields(vec![
+                FieldValue::String("SetEmptySrc".to_string()),
+                FieldValue::Short(51),
+                FieldValue::String(String::new()),
+                FieldValue::String("Val".to_string()),
+                FieldValue::Null,
+            ]),
+        );
+        let mut ccp_tx = Transaction::new(
+            ccp_db,
+            EvaluationContext::new(),
+            crate::execution::DiskCostEngine::new(),
+        );
+        let mut ccp_disp = ActionDispatcher::new(&mut ccp_tx);
+        crate::check_eq!(
+            ccp_disp.dispatch_action("CCPSearch")?,
+            ActionStatus::Success
+        );
+        crate::check_eq!(
+            ccp_disp.dispatch_action("SetEmptySrc")?,
+            ActionStatus::Success
+        );
+        crate::check_eq!(ccp_tx.context().get_property("CCP_SUCCESS"), Some("1"));
         Ok(())
     }
 
     /// Tests top-level sequence actions (`INSTALL`, `ADMIN`, `ADVERTISE`, `ExecuteAction`) and immediate standard actions.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::error::MsiError`] if temporary INI setup or action dispatch fails.
     #[test]
-    #[allow(clippy::unnecessary_wraps, clippy::too_many_lines)]
     fn test_dispatcher_top_level_and_immediate_actions() -> Result<()> {
         let mut db = LinkedDatabase::default();
-        db.add_record(
-            "InstallUISequence",
-            Record::with_fields(vec![
-                FieldValue::String("ValidateProductID".to_string()),
-                FieldValue::Null,
-                FieldValue::Short(10),
-            ]),
-        );
-        db.add_record(
-            "InstallExecuteSequence",
-            Record::with_fields(vec![
-                FieldValue::String("ResolveSource".to_string()),
-                FieldValue::Null,
-                FieldValue::Short(20),
-            ]),
-        );
-        db.add_record(
-            "AdminUISequence",
-            Record::with_fields(vec![
-                FieldValue::String("DisableRollback".to_string()),
-                FieldValue::Null,
-                FieldValue::Short(10),
-            ]),
-        );
-        db.add_record(
-            "AdminExecuteSequence",
-            Record::with_fields(vec![
-                FieldValue::String("ScheduleReboot".to_string()),
-                FieldValue::Null,
-                FieldValue::Short(20),
-            ]),
-        );
-        db.add_record(
-            "AdvtExecuteSequence",
-            Record::with_fields(vec![
-                FieldValue::String("ForceReboot".to_string()),
-                FieldValue::Null,
-                FieldValue::Short(10),
-            ]),
-        );
+        for (tbl, act, seq) in [
+            ("InstallUISequence", "ValidateProductID", 10),
+            ("InstallExecuteSequence", "ResolveSource", 20),
+            ("AdminUISequence", "DisableRollback", 10),
+            ("AdminExecuteSequence", "ScheduleReboot", 20),
+            ("AdvtExecuteSequence", "ForceReboot", 10),
+        ] {
+            db.add_record(
+                tbl,
+                Record::with_fields(vec![
+                    FieldValue::String(act.to_string()),
+                    FieldValue::Null,
+                    FieldValue::Short(seq),
+                ]),
+            );
+        }
         let ini_tmp = tempfile::NamedTempFile::new()?;
         std::fs::write(ini_tmp.path(), "[Sec]\nKey=FoundVal\n")?;
         db.add_record(
@@ -700,121 +773,37 @@ mod tests {
 
         let mut transaction = Transaction::new(db, ctx, crate::execution::DiskCostEngine::new());
         let mut dispatcher = ActionDispatcher::new(&mut transaction);
+        for action in [
+            "INSTALL",
+            "ADMIN",
+            "ADVERTISE",
+            "ExecuteAction",
+            "AppSearch",
+            "CCPSearch",
+            "RMCCPSearch",
+        ] {
+            crate::check_eq!(dispatcher.dispatch_action(action)?, ActionStatus::Success);
+        }
 
-        assert_eq!(
-            dispatcher.dispatch_action("INSTALL")?,
-            ActionStatus::Success
-        );
-        assert_eq!(dispatcher.dispatch_action("ADMIN")?, ActionStatus::Success);
-        assert_eq!(
-            dispatcher.dispatch_action("ADVERTISE")?,
-            ActionStatus::Success
-        );
-        assert_eq!(
-            dispatcher.dispatch_action("ExecuteAction")?,
-            ActionStatus::Success
-        );
-        assert_eq!(
-            dispatcher.dispatch_action("AppSearch")?,
-            ActionStatus::Success
-        );
-        assert_eq!(
-            dispatcher.dispatch_action("CCPSearch")?,
-            ActionStatus::Success
-        );
-        assert_eq!(
-            dispatcher.dispatch_action("RMCCPSearch")?,
-            ActionStatus::Success
-        );
-
-        assert_eq!(
+        crate::check_eq!(
             transaction.context().get_property("FOUND_PROP"),
             Some("FoundVal")
         );
-
-        assert_eq!(
+        crate::check_eq!(
             transaction.context().get_property("ProductID"),
             Some("KEY-999")
         );
-        assert_eq!(transaction.context().get_property("CCP_SUCCESS"), Some("1"));
-        assert_eq!(
+        crate::check_eq!(transaction.context().get_property("CCP_SUCCESS"), Some("1"));
+        crate::check_eq!(
             transaction.context().get_property("RollbackDisabled"),
             Some("1")
         );
-        assert_eq!(
+        crate::check_eq!(
             transaction.context().get_property("ForceRebootTriggered"),
             Some("1")
         );
-        assert!(transaction.context().get_property("SourceDir").is_some());
+        crate::check!(transaction.context().get_property("SourceDir").is_some());
 
-        // Test top-level sequences when tables are absent
-        let mut empty_tx = Transaction::new(
-            LinkedDatabase::default(),
-            EvaluationContext::new(),
-            crate::execution::DiskCostEngine::new(),
-        );
-        let mut empty_disp = ActionDispatcher::new(&mut empty_tx);
-        assert_eq!(
-            empty_disp.dispatch_action("INSTALL")?,
-            ActionStatus::Success
-        );
-        assert_eq!(empty_disp.dispatch_action("ADMIN")?, ActionStatus::Success);
-        assert_eq!(
-            empty_disp.dispatch_action("ADVERTISE")?,
-            ActionStatus::Success
-        );
-        assert_eq!(
-            empty_disp.dispatch_action("ExecuteAction")?,
-            ActionStatus::Success
-        );
-        assert_eq!(
-            empty_disp.dispatch_action("ValidateProductID")?,
-            ActionStatus::Success
-        );
-        assert_eq!(
-            empty_disp.dispatch_action("ResolveSource")?,
-            ActionStatus::Success
-        );
-        // Second call when SourceDir is already set
-        assert_eq!(
-            empty_disp.dispatch_action("ResolveSource")?,
-            ActionStatus::Success
-        );
-
-        // Test UI sequence non-success early return in INSTALL and ADMIN
-        let mut fail_db = LinkedDatabase::default();
-        fail_db.add_record(
-            "LaunchCondition",
-            Record::with_fields(vec![
-                FieldValue::String("0".to_string()),
-                FieldValue::String("Fail".to_string()),
-            ]),
-        );
-        fail_db.add_record(
-            "InstallUISequence",
-            Record::with_fields(vec![
-                FieldValue::String("LaunchConditions".to_string()),
-                FieldValue::Null,
-                FieldValue::Short(10),
-            ]),
-        );
-        fail_db.add_record(
-            "AdminUISequence",
-            Record::with_fields(vec![
-                FieldValue::String("LaunchConditions".to_string()),
-                FieldValue::Null,
-                FieldValue::Short(10),
-            ]),
-        );
-        let mut fail_tx = Transaction::new(
-            fail_db,
-            EvaluationContext::new(),
-            crate::execution::DiskCostEngine::new(),
-        );
-        let mut fail_disp = ActionDispatcher::new(&mut fail_tx);
-        assert_eq!(fail_disp.dispatch_action("INSTALL")?, ActionStatus::Failure);
-        assert_eq!(fail_disp.dispatch_action("ADMIN")?, ActionStatus::Failure);
-
-        Ok(())
+        assert_dispatcher_empty_and_failure_sequences()
     }
 }

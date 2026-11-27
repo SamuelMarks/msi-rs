@@ -6,7 +6,7 @@ use crate::database::column::{ColumnDef, DataType};
 use crate::database::physical::PhysicalTableLayout;
 use crate::database::string_pool::StringPool;
 use crate::database::tables::types::StringPoolId;
-use crate::error::{MsiError, Result};
+use crate::error::{IntegrityContext, MsiError, Result};
 use std::fmt;
 
 /// Sentinels representing `NULL` integers in Windows Installer SDK (`MsiRecordGetInteger`).
@@ -33,7 +33,7 @@ pub const MSI_LONG_INT_MASK: u32 = 0x8000_0000;
 pub const MSI_LONG_NULL_RAW: u32 = 0x0000_0000;
 
 /// Strongly-typed field value in an MSI database table record.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Default)]
 pub enum FieldValue {
     /// 16-bit integer (i2 / I2).
     Short(i16),
@@ -44,6 +44,7 @@ pub enum FieldValue {
     /// Stream identifier (v / V).
     Stream(StringPoolId),
     /// Null field value.
+    #[default]
     Null,
 }
 
@@ -119,9 +120,12 @@ impl Record {
     /// * `data` - Binary stream payload bytes.
     pub fn set_stream_bytes(&mut self, idx: usize, data: Vec<u8>) {
         if idx < self.fields.len() {
-            #[allow(clippy::cast_possible_truncation)]
-            let id = StringPoolId::new(idx as u32 + 1);
-            self.fields[idx] = FieldValue::Stream(id);
+            #[allow(
+                clippy::cast_possible_truncation,
+                reason = "Bounded binary format or domain value fits within target integer width"
+            )]
+            let id = StringPoolId::new((idx as u32).saturating_add(1));
+            crate::error::slice_set(self.fields.as_mut(), idx, FieldValue::Stream(id));
             self.streams.insert(idx, (data, 0));
         }
     }
@@ -158,6 +162,20 @@ impl Record {
         self.streams.get(&idx).map(|(bytes, _)| bytes.len())
     }
 
+    /// Returns a slice of the binary stream bytes stored at the given 0-based field index.
+    ///
+    /// # Arguments
+    ///
+    /// * `idx` - 0-based field index.
+    ///
+    /// # Returns
+    ///
+    /// Optional byte slice of the stored stream payload.
+    #[must_use]
+    pub fn get_stream_bytes(&self, idx: usize) -> Option<&[u8]> {
+        self.streams.get(&idx).map(|(bytes, _)| bytes.as_slice())
+    }
+
     /// Returns the remaining unread byte count of the binary stream at the given 0-based field index.
     ///
     /// # Arguments
@@ -188,8 +206,14 @@ impl Record {
         let (bytes, cursor) = self.streams.get_mut(&idx)?;
         let available = bytes.len().saturating_sub(*cursor);
         let to_read = available.min(out.len());
-        out[..to_read].copy_from_slice(&bytes[*cursor..*cursor + to_read]);
-        *cursor += to_read;
+        crate::error::slice_copy(
+            &mut *out,
+            ..to_read,
+            bytes
+                .get(*cursor..(*cursor).saturating_add(to_read))
+                .unwrap_or_default(),
+        );
+        *cursor = (*cursor).saturating_add(to_read);
         Some(to_read)
     }
 
@@ -236,19 +260,57 @@ impl Record {
     pub fn push_field(&mut self, field: FieldValue) {
         self.fields.push(field);
     }
-    #[allow(clippy::missing_errors_doc)]
+
+    /// Reads a 2-byte or 3-byte little-endian string-pool index from `bytes` at `*cursor`.
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - Serialized record row bytes.
+    /// * `cursor` - Mutable byte offset incremented by `string_index_size`.
+    /// * `string_index_size` - Pool reference byte width (`2` or `3`).
+    ///
+    /// # Returns
+    ///
+    /// Decoded 1-based string pool identifier (`0` for `NULL`).
+    fn read_pool_id_at(bytes: &[u8], cursor: &mut usize, string_index_size: usize) -> u32 {
+        if string_index_size == 3 {
+            let id = u32::from_le_bytes([
+                bytes.get(*cursor).copied().unwrap_or_default(),
+                bytes
+                    .get(cursor.saturating_add(1))
+                    .copied()
+                    .unwrap_or_default(),
+                bytes
+                    .get(cursor.saturating_add(2))
+                    .copied()
+                    .unwrap_or_default(),
+                0,
+            ]);
+            *cursor = cursor.saturating_add(3);
+            id
+        } else {
+            let id = u32::from(crate::error::read_u16_le(bytes, *cursor));
+            *cursor = cursor.saturating_add(2);
+            id
+        }
+    }
+
     /// Deserializes a single field from binary format.
     ///
     /// # Arguments
     ///
-    /// * `bytes` - Appropriate argument value.
-    /// * `col` - Appropriate argument value.
-    /// * `pool` - Appropriate argument value.
-    /// * `string_index_size` - Appropriate argument value.
+    /// * `bytes` - Raw little-endian column bytes from the table stream.
+    /// * `col` - Schema [`ColumnDef`] describing the field's data type.
+    /// * `pool` - Database [`StringPool`] used to resolve string pool indices.
+    /// * `string_index_size` - Byte width (`2` or `3`) of string pool references.
     ///
     /// # Returns
     ///
-    /// An instance of this struct, or an appropriate return type.
+    /// Decoded [`FieldValue`] corresponding to `col`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MsiError::DataIntegrity`] if `col` is a string column whose non-zero string pool index cannot be resolved in `pool`.
     pub fn deserialize_field(
         bytes: &[u8],
         col: &ColumnDef,
@@ -257,25 +319,31 @@ impl Record {
     ) -> Result<FieldValue> {
         match col.data_type {
             DataType::Short => {
-                let raw = u16::from_le_bytes([bytes[0], bytes[1]]);
+                let raw = crate::error::read_u16_le(bytes, 0);
                 if raw == 0x0000 {
                     Ok(FieldValue::Null)
                 } else {
-                    #[allow(clippy::cast_possible_wrap)]
+                    #[allow(
+                        clippy::cast_possible_wrap,
+                        reason = "Unsigned protocol or binary format width intentionally reinterpreted as signed integer"
+                    )]
                     Ok(FieldValue::Short((raw ^ MSI_SHORT_INT_MASK) as i16))
                 }
             }
             DataType::Long => {
-                let raw = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                let raw = crate::error::read_u32_le(bytes, 0);
                 if raw == MSI_LONG_NULL_RAW {
                     Ok(FieldValue::Null)
                 } else {
-                    #[allow(clippy::cast_possible_wrap)]
+                    #[allow(
+                        clippy::cast_possible_wrap,
+                        reason = "Unsigned protocol or binary format width intentionally reinterpreted as signed integer"
+                    )]
                     Ok(FieldValue::Long((raw ^ MSI_LONG_INT_MASK) as i32))
                 }
             }
             DataType::Stream => {
-                let raw = u16::from_le_bytes([bytes[0], bytes[1]]);
+                let raw = crate::error::read_u16_le(bytes, 0);
                 if raw == 0 {
                     Ok(FieldValue::Null)
                 } else {
@@ -284,18 +352,22 @@ impl Record {
             }
             DataType::String { .. } => {
                 let raw = if string_index_size == 2 {
-                    u32::from(u16::from_le_bytes([bytes[0], bytes[1]]))
+                    u32::from(crate::error::read_u16_le(bytes, 0))
                 } else {
-                    u32::from_le_bytes([bytes[0], bytes[1], bytes[2], 0])
+                    u32::from_le_bytes([
+                        bytes.first().copied().unwrap_or_default(),
+                        bytes.get(1).copied().unwrap_or_default(),
+                        bytes.get(2).copied().unwrap_or_default(),
+                        0,
+                    ])
                 };
                 if raw == 0 {
                     Ok(FieldValue::Null)
                 } else {
-                    let s = pool
-                        .get_string(raw)
-                        .map_err(|_| MsiError::DataIntegrityError {
-                            reason: format!("invalid string pool reference: {raw}"),
-                        })?;
+                    let s = pool.get_string(raw).map_err(|_| MsiError::DataIntegrity {
+                        context: IntegrityContext::RecordDeserialization,
+                        reason: format!("invalid string pool reference: {raw}"),
+                    })?;
                     Ok(FieldValue::String(s.to_string()))
                 }
             }
@@ -327,7 +399,7 @@ impl Record {
             if !matches!(val, FieldValue::Stream(_)) {
                 self.streams.remove(&idx);
             }
-            self.fields[idx] = val;
+            crate::error::slice_set(self.fields.as_mut(), idx, val);
         }
     }
 
@@ -370,7 +442,7 @@ impl Record {
     ///
     /// # Returns
     ///
-    /// An instance of this struct, or an appropriate return type.
+    /// `Ok(())` if all fields conform to `columns`.
     pub fn validate(&self, table_name: &str, columns: &[ColumnDef]) -> Result<()> {
         if self.fields.len() != columns.len() {
             return Err(MsiError::RecordLengthMismatch {
@@ -435,8 +507,14 @@ impl Record {
     /// # Errors
     ///
     /// Returns [`MsiError::RecordLengthMismatch`] if field count does not match column count.
-    #[allow(clippy::cast_possible_truncation)]
-    #[allow(clippy::cast_sign_loss)]
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "Bounded binary format or domain value fits within target integer width"
+    )]
+    #[allow(
+        clippy::cast_sign_loss,
+        reason = "Bitwise representation or verified non-negative value intentionally reinterpreted as unsigned"
+    )]
     pub fn serialize(
         &self,
         layout: &PhysicalTableLayout<'_>,
@@ -455,7 +533,7 @@ impl Record {
 
         // 1.1 Sequential Column Stream Ordering
         for (i, col) in columns.iter().enumerate() {
-            let field = &self.fields[i];
+            let field = crate::error::slice_get(&self.fields, i)?;
 
             match col.data_type {
                 DataType::Short => {
@@ -464,14 +542,16 @@ impl Record {
                         FieldValue::Null => 0x0000,
                         FieldValue::Long(l) => {
                             if *l > i32::from(i16::MAX) || *l < i32::from(i16::MIN) {
-                                return Err(MsiError::DataIntegrityError {
+                                return Err(MsiError::DataIntegrity {
+                                    context: IntegrityContext::RecordSerialization,
                                     reason: "integer exceeds bounds for short".into(),
                                 });
                             }
                             (*l as u16) ^ MSI_SHORT_INT_MASK
                         }
                         _ => {
-                            return Err(MsiError::DataIntegrityError {
+                            return Err(MsiError::DataIntegrity {
+                                context: IntegrityContext::RecordSerialization,
                                 reason: format!("expected short integer, got {field:?}"),
                             });
                         }
@@ -484,7 +564,8 @@ impl Record {
                         FieldValue::Null => MSI_LONG_NULL_RAW,
                         FieldValue::Short(s) => (i32::from(*s) as u32) ^ MSI_LONG_INT_MASK,
                         _ => {
-                            return Err(MsiError::DataIntegrityError {
+                            return Err(MsiError::DataIntegrity {
+                                context: IntegrityContext::RecordSerialization,
                                 reason: format!("expected long integer, got {field:?}"),
                             });
                         }
@@ -527,7 +608,10 @@ impl Record {
     /// # Errors
     ///
     /// Returns [`MsiError::RecordLengthMismatch`] or string pool retrieval errors.
-    #[allow(clippy::cast_possible_wrap)]
+    #[allow(
+        clippy::cast_possible_wrap,
+        reason = "Unsigned protocol or binary format width intentionally reinterpreted as signed integer"
+    )]
     pub fn deserialize(
         bytes: &[u8],
         layout: &PhysicalTableLayout<'_>,
@@ -554,8 +638,8 @@ impl Record {
         for (i, col) in columns.iter().enumerate() {
             let field_val = match col.data_type {
                 DataType::Short => {
-                    let raw = u16::from_le_bytes([bytes[cursor], bytes[cursor + 1]]);
-                    cursor += 2;
+                    let raw = crate::error::read_u16_le(bytes, cursor);
+                    cursor = cursor.saturating_add(2);
                     if raw == 0x0000 {
                         FieldValue::Null
                     } else {
@@ -563,13 +647,8 @@ impl Record {
                     }
                 }
                 DataType::Long => {
-                    let raw = u32::from_le_bytes([
-                        bytes[cursor],
-                        bytes[cursor + 1],
-                        bytes[cursor + 2],
-                        bytes[cursor + 3],
-                    ]);
-                    cursor += 4;
+                    let raw = crate::error::read_u32_le(bytes, cursor);
+                    cursor = cursor.saturating_add(4);
                     if raw == MSI_LONG_NULL_RAW {
                         FieldValue::Null
                     } else {
@@ -577,21 +656,7 @@ impl Record {
                     }
                 }
                 DataType::String { .. } => {
-                    let str_id = if string_index_size == 3 {
-                        let id = u32::from_le_bytes([
-                            bytes[cursor],
-                            bytes[cursor + 1],
-                            bytes[cursor + 2],
-                            0,
-                        ]);
-                        cursor += 3;
-                        id
-                    } else {
-                        let id = u16::from_le_bytes([bytes[cursor], bytes[cursor + 1]]);
-                        cursor += 2;
-                        u32::from(id)
-                    };
-
+                    let str_id = Self::read_pool_id_at(bytes, &mut cursor, string_index_size);
                     if str_id == 0 {
                         if col.nullable {
                             FieldValue::Null
@@ -599,26 +664,11 @@ impl Record {
                             FieldValue::String(String::new())
                         }
                     } else {
-                        let s = pool.get_string(str_id)?;
-                        FieldValue::String(s.to_string())
+                        FieldValue::String(pool.get_string(str_id)?.to_string())
                     }
                 }
                 DataType::Stream => {
-                    let str_id = if string_index_size == 3 {
-                        let id = u32::from_le_bytes([
-                            bytes[cursor],
-                            bytes[cursor + 1],
-                            bytes[cursor + 2],
-                            0,
-                        ]);
-                        cursor += 3;
-                        id
-                    } else {
-                        let id = u16::from_le_bytes([bytes[cursor], bytes[cursor + 1]]);
-                        cursor += 2;
-                        u32::from(id)
-                    };
-
+                    let str_id = Self::read_pool_id_at(bytes, &mut cursor, string_index_size);
                     if str_id == 0 {
                         FieldValue::Null
                     } else {
@@ -627,7 +677,7 @@ impl Record {
                 }
             };
 
-            logical_fields[i] = field_val;
+            crate::error::slice_set(logical_fields.as_mut(), i, field_val);
         }
 
         Ok(Self::with_fields(logical_fields))
@@ -638,26 +688,58 @@ impl Record {
 mod tests {
     /// Tests deserializing null stream and 3-byte string pool index fields.
     #[test]
-    fn test_field_value_deserialize_null_stream_and_string_3_byte_index(
-    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    fn test_field_value_deserialize_null_stream_and_string_3_byte_index() -> Result<()> {
         let mut pool = StringPool::new(1252);
 
         let col_stream = ColumnDef::new("Col1", DataType::Stream);
         let stream_null_bytes = [0x00, 0x00, 0x00, 0x00];
         let val_stream = Record::deserialize_field(&stream_null_bytes, &col_stream, &pool, 2)?;
-        assert_eq!(val_stream, FieldValue::Null);
+        crate::check_eq!(val_stream, FieldValue::Null);
 
         let col_string = ColumnDef::new("Col2", DataType::String { max_len: 255 });
         let string_null_bytes = [0x00, 0x00, 0x00, 0x00];
         let val_string = Record::deserialize_field(&string_null_bytes, &col_string, &pool, 3)?;
-        assert_eq!(val_string, FieldValue::Null);
+        crate::check_eq!(val_string, FieldValue::Null);
 
         pool.add_string("TestString");
         // We know "TestString" will be ID 1 (or at least non-zero).
         // We can just construct a 3 byte stream with value 1: 0x01, 0x00, 0x00, 0x00
         let string_valid_bytes = [0x01, 0x00, 0x00, 0x00];
         let val_string2 = Record::deserialize_field(&string_valid_bytes, &col_string, &pool, 3)?;
-        assert_eq!(val_string2, FieldValue::String("TestString".to_string()));
+        crate::check_eq!(val_string2, FieldValue::String("TestString".to_string()));
+
+        // Exercise Short (null & non-null), Long (null & non-null), non-null Stream, invalid String pool ID, push_field, and fields_mut
+        let col_short = ColumnDef::new("S", DataType::Short);
+        crate::check_eq!(
+            Record::deserialize_field(&[0x00, 0x00], &col_short, &pool, 2)?,
+            FieldValue::Null
+        );
+        crate::check_eq!(
+            Record::deserialize_field(&[0x05, 0x80], &col_short, &pool, 2)?,
+            FieldValue::Short(5)
+        );
+        let col_long = ColumnDef::new("L", DataType::Long);
+        crate::check_eq!(
+            Record::deserialize_field(&[0x00, 0x00, 0x00, 0x00], &col_long, &pool, 2)?,
+            FieldValue::Null
+        );
+        crate::check_eq!(
+            Record::deserialize_field(&[0x07, 0x00, 0x00, 0x80], &col_long, &pool, 2)?,
+            FieldValue::Long(7)
+        );
+        crate::check_eq!(
+            Record::deserialize_field(&[0x03, 0x00], &col_stream, &pool, 2)?,
+            FieldValue::Stream(StringPoolId::new(3))
+        );
+        crate::check!(matches!(
+            Record::deserialize_field(&[0x99, 0x00], &col_string, &pool, 2),
+            Err(MsiError::DataIntegrity { .. })
+        ));
+
+        let mut mut_rec = Record::new();
+        mut_rec.push_field(FieldValue::Short(1));
+        crate::error::slice_set(mut_rec.fields_mut(), 0, FieldValue::Short(2));
+        crate::check_eq!(mut_rec.get(0), Some(&FieldValue::Short(2)));
         Ok(())
     }
     use super::*;
@@ -675,8 +757,14 @@ mod tests {
     /// # Returns
     ///
     /// Vector of bytes on success, or empty vector on serialization failure.
-    #[allow(clippy::option_if_let_else)]
-    #[allow(clippy::manual_unwrap_or_default)]
+    #[allow(
+        clippy::option_if_let_else,
+        reason = "Explicit match/if-let control flow is clearer than nested map_or_else closures"
+    )]
+    #[allow(
+        clippy::manual_unwrap_or_default,
+        reason = "Explicit match arm documents fallback value semantics clearly"
+    )]
     fn try_serialize(
         rec: &Record,
         cols: &[ColumnDef],
@@ -704,7 +792,10 @@ mod tests {
     /// # Returns
     ///
     /// Vector containing [`Record`] on success, or empty vector on failure.
-    #[allow(clippy::option_if_let_else)]
+    #[allow(
+        clippy::option_if_let_else,
+        reason = "Explicit match/if-let control flow is clearer than nested map_or_else closures"
+    )]
     fn try_deserialize(
         bytes: &[u8],
         cols: &[ColumnDef],
@@ -756,14 +847,17 @@ mod tests {
         assert_eq!(des_rec.len(), 1);
 
         assert_eq!(
-            des_rec[0].fields()[0],
-            FieldValue::String("MyValue".to_string())
+            des_rec.first().and_then(|r| r.get(0)),
+            Some(&FieldValue::String("MyValue".to_string()))
         );
         assert_eq!(
-            des_rec[0].fields()[1],
-            FieldValue::String("MyName".to_string())
+            des_rec.first().and_then(|r| r.get(1)),
+            Some(&FieldValue::String("MyName".to_string()))
         );
-        assert_eq!(des_rec[0].fields()[2], FieldValue::Short(123));
+        assert_eq!(
+            des_rec.first().and_then(|r| r.get(2)),
+            Some(&FieldValue::Short(123))
+        );
     }
 
     /// Tests basic record mutations and schema validation.
@@ -832,8 +926,8 @@ mod tests {
             ColumnDef::new("ColStream", DataType::Stream),
         ];
 
-        assert!(try_serialize(&Record::new(), &cols, &mut pool, 2).is_empty());
-        assert!(try_deserialize(&[], &cols, &pool, 2).is_empty());
+        assert_eq!(try_serialize(&Record::new(), &cols, &mut pool, 2).len(), 0);
+        assert_eq!(try_deserialize(&[], &cols, &pool, 2).len(), 0);
 
         let stream_id = pool.add_string("DataStreamName");
 
@@ -850,7 +944,7 @@ mod tests {
         ]);
 
         let bytes = try_serialize(&r, &cols, &mut pool, 2);
-        assert!(!bytes.is_empty());
+        assert_ne!(bytes.len(), 0);
         let des_res = try_deserialize(&bytes, &cols, &pool, 2);
         assert_eq!(des_res, vec![r]);
     }
@@ -871,7 +965,7 @@ mod tests {
         ]);
 
         let bytes = try_serialize(&r, &cols, &mut pool, 3);
-        assert!(!bytes.is_empty());
+        assert_ne!(bytes.len(), 0);
         let des_res = try_deserialize(&bytes, &cols, &pool, 3);
         assert_eq!(des_res, vec![r]);
     }
@@ -882,7 +976,10 @@ mod tests {
         let mut r = Record::new();
         r.push_field(FieldValue::Short(5));
         assert_eq!(r.fields.len(), 1);
-        assert_eq!(r.fields[0], FieldValue::Short(5));
+        assert_eq!(
+            r.fields.first().cloned().unwrap_or_default(),
+            FieldValue::Short(5)
+        );
     }
 
     /// Tests [`FieldValue`] display formatting and helper methods.
@@ -902,15 +999,14 @@ mod tests {
 
     /// Tests record error cases and boundary conditions.
     #[test]
-    #[allow(clippy::unnecessary_wraps)]
-    fn test_record_errors() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    fn test_record_errors() -> Result<()> {
         let mut pool = StringPool::new(CODEPAGE_UTF8);
         let cols = vec![ColumnDef::new("Col1", DataType::Short)];
         let layout = PhysicalTableLayout::new(&cols, false)?;
         let r = Record::new(); // 0 fields, but 1 column expected
-        assert_eq!(r.fields().len(), 0);
-        assert!(r.serialize(&layout, &mut pool, 2).is_err());
-        assert!(Record::deserialize(&[], &layout, &pool, 2).is_err());
+        crate::check_eq!(r.fields().len(), 0);
+        crate::check!(r.serialize(&layout, &mut pool, 2).is_err());
+        crate::check!(Record::deserialize(&[], &layout, &pool, 2).is_err());
 
         // Test non-nullable string with str_id 0 and stream with str_id 0
         let zero_cols = vec![
@@ -929,8 +1025,8 @@ mod tests {
 
         let des_zero = try_deserialize(&raw_bytes, &zero_cols, &pool, 2);
         for rec in des_zero {
-            assert_eq!(rec.get(0), Some(&FieldValue::String(String::new())));
-            assert_eq!(rec.get(1), Some(&FieldValue::Null));
+            crate::check_eq!(rec.get(0), Some(&FieldValue::String(String::new())));
+            crate::check_eq!(rec.get(1), Some(&FieldValue::Null));
         }
 
         // Test fallback serialization when mismatched field types provided
@@ -941,15 +1037,19 @@ mod tests {
             FieldValue::String("NaN".to_string()), // Mismatched field for Long
         ]);
         let ser_fallback = try_serialize(&fallback_rec, &zero_cols, &mut pool, 2);
-        assert_eq!(ser_fallback.len(), 0); // Serialization now fails correctly
+        crate::check_eq!(ser_fallback.len(), 0); // Serialization now fails correctly
 
         // Test Record::set and Record::fields_mut
         let mut test_rec = Record::with_fields(vec![FieldValue::Short(10), FieldValue::Short(20)]);
         test_rec.set(0, FieldValue::Long(100));
         test_rec.set(5, FieldValue::Null); // out of bounds check
-        assert_eq!(test_rec.get(0), Some(&FieldValue::Long(100)));
-        test_rec.fields_mut()[1] = FieldValue::String("mutated".to_string());
-        assert_eq!(
+        crate::check_eq!(test_rec.get(0), Some(&FieldValue::Long(100)));
+        crate::error::slice_set(
+            test_rec.fields_mut(),
+            1,
+            FieldValue::String("mutated".to_string()),
+        );
+        crate::check_eq!(
             test_rec.get(1),
             Some(&FieldValue::String("mutated".to_string()))
         );
@@ -958,8 +1058,7 @@ mod tests {
 
     /// Tests short integer serialization boundaries and hex output.
     #[test]
-    fn test_short_integer_serialization_exhaustive(
-    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    fn test_short_integer_serialization_exhaustive() {
         let mut pool = StringPool::new(CODEPAGE_UTF8);
         let cols = vec![ColumnDef::new("Col1", DataType::Short)];
 
@@ -979,7 +1078,6 @@ mod tests {
 
             let des_res = try_deserialize(&bytes, &cols, &pool, 2);
             assert_eq!(des_res.len(), 1);
-            let des_field = des_res[0].get(0).ok_or("none")?;
 
             // i16::MIN and Null both deserialize back to Null
             let expected_des = if field_val == FieldValue::Short(i16::MIN) {
@@ -987,15 +1085,16 @@ mod tests {
             } else {
                 field_val
             };
-            assert_eq!(des_field, &expected_des);
+            assert_eq!(
+                des_res.first().cloned().unwrap_or_default().get(0),
+                Some(&expected_des)
+            );
         }
-        Ok(())
     }
 
     /// Tests long integer serialization boundaries and hex output.
     #[test]
-    fn test_long_integer_serialization_exhaustive(
-    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    fn test_long_integer_serialization_exhaustive() {
         let mut pool = StringPool::new(CODEPAGE_UTF8);
         let cols = vec![ColumnDef::new("Col1", DataType::Long)];
 
@@ -1017,7 +1116,6 @@ mod tests {
 
             let des_res = try_deserialize(&bytes, &cols, &pool, 2);
             assert_eq!(des_res.len(), 1);
-            let des_field = des_res[0].get(0).ok_or("none")?;
 
             // i32::MIN and Null both deserialize back to Null
             let expected_des = if field_val == FieldValue::Long(i32::MIN) {
@@ -1025,15 +1123,16 @@ mod tests {
             } else {
                 field_val
             };
-            assert_eq!(des_field, &expected_des);
+            assert_eq!(
+                des_res.first().cloned().unwrap_or_default().get(0),
+                Some(&expected_des)
+            );
         }
-        Ok(())
     }
 
     /// Tests integer data integrity errors during serialization.
     #[test]
-    #[allow(clippy::unnecessary_wraps)]
-    fn test_integer_data_integrity() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    fn test_integer_data_integrity() -> Result<()> {
         let mut pool = StringPool::new(CODEPAGE_UTF8);
 
         let cols_short = vec![ColumnDef::new("Col1", DataType::Short)];
@@ -1041,44 +1140,43 @@ mod tests {
 
         let r_out_of_bounds = Record::with_fields(vec![FieldValue::Long(32768)]);
         let res = r_out_of_bounds.serialize(&layout_short, &mut pool, 2);
-        assert!(res.is_err());
+        crate::check!(res.is_err());
 
         let r_out_of_bounds2 = Record::with_fields(vec![FieldValue::Long(-32769)]);
         let res2 = r_out_of_bounds2.serialize(&layout_short, &mut pool, 2);
-        assert!(res2.is_err());
+        crate::check!(res2.is_err());
 
         let r_wrong_type = Record::with_fields(vec![FieldValue::String("NaN".to_string())]);
         let res3 = r_wrong_type.serialize(&layout_short, &mut pool, 2);
-        assert!(res3.is_err());
+        crate::check!(res3.is_err());
 
         let cols_long = vec![ColumnDef::new("Col1", DataType::Long)];
         let layout_long = PhysicalTableLayout::new(&cols_long, false)?;
 
         let r_wrong_type_long = Record::with_fields(vec![FieldValue::String("NaN".to_string())]);
         let res4 = r_wrong_type_long.serialize(&layout_long, &mut pool, 2);
-        assert!(res4.is_err());
+        crate::check!(res4.is_err());
         Ok(())
     }
 
     /// Tests stream buffers, cursor operations, and additional serialization branches on [`Record`].
     #[test]
-    #[allow(clippy::unnecessary_wraps)]
-    fn test_record_extra_coverage() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    fn test_record_extra_coverage() -> Result<()> {
         let mut pool = StringPool::new(CODEPAGE_UTF8);
         let cols = vec![ColumnDef::new("Col1", DataType::Short)];
         let layout = PhysicalTableLayout::new(&cols, false)?;
 
         // Line 374-375
-        assert!(Record::deserialize(&[0; 0], &layout, &pool, 2).is_err());
+        crate::check!(Record::deserialize(&[0; 0], &layout, &pool, 2).is_err());
 
         // Line 487: Stream str_id == 0 -> Null
         let cols_stream = vec![ColumnDef::new("Col1", DataType::Stream)];
         let layout_stream = PhysicalTableLayout::new(&cols_stream, false)?;
         let des = Record::deserialize(&[0, 0], &layout_stream, &pool, 2)?;
-        assert_eq!(des.fields()[0], FieldValue::Null);
+        crate::check_eq!(crate::error::slice_get(des.fields(), 0)?, &FieldValue::Null);
 
         // try_serialize fail
-        assert_eq!(
+        crate::check_eq!(
             try_serialize(
                 &Record::with_fields(vec![FieldValue::Long(32768)]),
                 &cols,
@@ -1092,22 +1190,22 @@ mod tests {
         // Lines 285-286: Long to Short valid
         let r_long_to_short = Record::with_fields(vec![FieldValue::Long(123)]);
         let serialized_short = r_long_to_short.serialize(&layout, &mut pool, 2)?;
-        assert_eq!(serialized_short, vec![0x7B, 0x80]);
+        crate::check_eq!(serialized_short, vec![0x7B, 0x80]);
 
         // Line 300: Short to Long valid
         let cols_long = vec![ColumnDef::new("Col1", DataType::Long)];
         let layout_long = PhysicalTableLayout::new(&cols_long, false)?;
         let r_short_to_long = Record::with_fields(vec![FieldValue::Short(123)]);
         let serialized_long = r_short_to_long.serialize(&layout_long, &mut pool, 2)?;
-        assert_eq!(serialized_long, vec![123, 0, 0, 128]);
+        crate::check_eq!(serialized_long, vec![123, 0, 0, 128]);
 
         // Lines 483 and 511: try_serialize and try_deserialize with invalid cols
         let bad_cols = vec![ColumnDef::new("BadCol", DataType::Stream).primary_key()];
-        assert_eq!(
+        crate::check_eq!(
             try_serialize(&Record::new(), &bad_cols, &mut pool, 2),
             Vec::<u8>::new()
         );
-        assert_eq!(
+        crate::check_eq!(
             try_deserialize(&[], &bad_cols, &pool, 2),
             Vec::<Record>::new()
         );
@@ -1115,31 +1213,33 @@ mod tests {
         // Stream buffer operations and clear_data coverage
         let mut stream_rec = Record::with_fields(vec![FieldValue::Null, FieldValue::Null]);
         stream_rec.set_stream_bytes(5, vec![1, 2, 3]); // out of bounds no-op
-        assert_eq!(stream_rec.stream_len(1), None);
-        assert_eq!(stream_rec.stream_remaining(1), None);
-        assert!(!stream_rec.reset_stream_cursor(1));
+        crate::check_eq!(stream_rec.stream_len(1), None);
+        crate::check_eq!(stream_rec.stream_remaining(1), None);
+        crate::check!(!stream_rec.reset_stream_cursor(1));
         let mut out_buf = [0u8; 2];
-        assert_eq!(stream_rec.read_stream_bytes(1, &mut out_buf), None);
+        crate::check_eq!(stream_rec.read_stream_bytes(1, &mut out_buf), None);
 
         stream_rec.set_stream_bytes(1, vec![10, 20, 30, 40]);
-        assert_eq!(stream_rec.stream_len(1), Some(4));
-        assert_eq!(stream_rec.stream_remaining(1), Some(4));
-        assert_eq!(stream_rec.read_stream_bytes(1, &mut out_buf), Some(2));
-        assert_eq!(out_buf, [10, 20]);
-        assert_eq!(stream_rec.stream_remaining(1), Some(2));
-        assert!(stream_rec.reset_stream_cursor(1));
-        assert_eq!(stream_rec.stream_remaining(1), Some(4));
+        crate::check_eq!(stream_rec.stream_len(1), Some(4));
+        crate::check_eq!(stream_rec.get_stream_bytes(1), Some(&[10, 20, 30, 40][..]));
+        crate::check_eq!(stream_rec.get_stream_bytes(0), None);
+        crate::check_eq!(stream_rec.stream_remaining(1), Some(4));
+        crate::check_eq!(stream_rec.read_stream_bytes(1, &mut out_buf), Some(2));
+        crate::check_eq!(out_buf, [10, 20]);
+        crate::check_eq!(stream_rec.stream_remaining(1), Some(2));
+        crate::check!(stream_rec.reset_stream_cursor(1));
+        crate::check_eq!(stream_rec.stream_remaining(1), Some(4));
 
         // Overwriting a stream field with a non-stream removes the stream buffer
         stream_rec.set(1, FieldValue::Stream(StringPoolId::new(2)));
-        assert_eq!(stream_rec.stream_len(1), Some(4));
+        crate::check_eq!(stream_rec.stream_len(1), Some(4));
         stream_rec.set(1, FieldValue::Long(99));
-        assert_eq!(stream_rec.stream_len(1), None);
+        crate::check_eq!(stream_rec.stream_len(1), None);
 
         stream_rec.set_stream_bytes(0, vec![1, 2]);
         stream_rec.clear_data();
-        assert_eq!(stream_rec.get(0), Some(&FieldValue::Null));
-        assert_eq!(stream_rec.stream_len(0), None);
+        crate::check_eq!(stream_rec.get(0), Some(&FieldValue::Null));
+        crate::check_eq!(stream_rec.stream_len(0), None);
         Ok(())
     }
 }

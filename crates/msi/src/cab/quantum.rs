@@ -54,11 +54,11 @@ impl AdaptiveModel {
     #[must_use]
     pub fn new(num_symbols: usize) -> Self {
         let frequencies = vec![1u16; num_symbols];
-        let mut cumulative = Vec::with_capacity(num_symbols + 1);
+        let mut cumulative = Vec::with_capacity(num_symbols.saturating_add(1));
         cumulative.push(0);
         let mut sum = 0u16;
         for &f in &frequencies {
-            sum += f;
+            sum = sum.saturating_add(f);
             cumulative.push(sum);
         }
 
@@ -80,24 +80,33 @@ impl AdaptiveModel {
             return;
         }
 
-        self.frequencies[symbol] += 1;
-        self.total += 1;
+        {
+            let idx_v = symbol;
+            let val_v = self
+                .frequencies
+                .get(symbol)
+                .copied()
+                .unwrap_or_default()
+                .saturating_add(1);
+            crate::error::slice_set(self.frequencies.as_mut(), idx_v, val_v);
+        }
+        self.total = self.total.saturating_add(1);
 
         if self.total >= MODEL_RESCALE_LIMIT {
             // Rescale all counts by half, ensuring no symbol drops to 0
             self.total = 0;
             for f in &mut self.frequencies {
                 *f = (*f >> 1).max(1);
-                self.total += *f;
+                self.total = self.total.saturating_add(*f);
             }
         }
 
         // Recompute cumulative table
         let mut sum = 0u16;
-        self.cumulative[0] = 0;
+        crate::error::slice_set(self.cumulative.as_mut(), 0, 0);
         for (i, &f) in self.frequencies.iter().enumerate() {
-            sum += f;
-            self.cumulative[i + 1] = sum;
+            sum = sum.saturating_add(f);
+            crate::error::slice_set(self.cumulative.as_mut(), i.saturating_add(1), sum);
         }
     }
 
@@ -112,11 +121,18 @@ impl AdaptiveModel {
     /// Tuple of `(symbol_id, low_cumulative, high_cumulative)`.
     #[must_use]
     pub fn find_symbol(&self, target: u16) -> (usize, u16, u16) {
-        let sym = self.cumulative[1..]
+        let sym = self
+            .cumulative
+            .get(1..)
+            .unwrap_or_default()
             .partition_point(|&c| target >= c)
             .min(self.num_symbols.saturating_sub(1));
-        let low = self.cumulative[sym];
-        let high = self.cumulative[sym + 1];
+        let low = self.cumulative.get(sym).copied().unwrap_or_default();
+        let high = self
+            .cumulative
+            .get(sym.saturating_add(1))
+            .copied()
+            .unwrap_or_default();
         (sym, low, high)
     }
 }
@@ -160,10 +176,10 @@ impl<'a> ArithmeticReader<'a> {
     /// * `needed` - Minimum number of valid bits required in `bit_buf`.
     fn ensure_bits(&mut self, needed: u8) {
         while self.bits_in_buf < needed && self.offset < self.bytes.len() {
-            let next_byte = self.bytes[self.offset];
-            self.offset += 1;
+            let next_byte = self.bytes.get(self.offset).copied().unwrap_or_default();
+            self.offset = self.offset.saturating_add(1);
             self.bit_buf |= (u32::from(next_byte)) << self.bits_in_buf;
-            self.bits_in_buf += 8;
+            self.bits_in_buf = self.bits_in_buf.saturating_add(8);
         }
     }
 
@@ -186,10 +202,10 @@ impl<'a> ArithmeticReader<'a> {
                 reason: "Unexpected EOF reading Quantum bitstream".to_string(),
             });
         }
-        let mask = (1u32 << count) - 1;
+        let mask = (1u32 << count).saturating_sub(1);
         let val = self.bit_buf & mask;
         self.bit_buf >>= count;
-        self.bits_in_buf -= count;
+        self.bits_in_buf = self.bits_in_buf.saturating_sub(count);
         Ok(val)
     }
 }
@@ -222,14 +238,17 @@ impl ArithmeticWriter {
     /// * `val` - Bit pattern to append.
     /// * `count` - Number of low-order bits from `val` to write.
     fn write_bits(&mut self, val: u32, count: u8) {
-        let mask = (1u32 << count) - 1;
+        let mask = (1u32 << count).saturating_sub(1);
         self.bit_buf |= (val & mask) << self.bits_in_buf;
-        self.bits_in_buf += count;
+        self.bits_in_buf = self.bits_in_buf.saturating_add(count);
         while self.bits_in_buf >= 8 {
-            #[allow(clippy::cast_possible_truncation)]
+            #[allow(
+                clippy::cast_possible_truncation,
+                reason = "Bounded binary format or domain value fits within target integer width"
+            )]
             self.out.push(self.bit_buf as u8);
             self.bit_buf >>= 8;
-            self.bits_in_buf -= 8;
+            self.bits_in_buf = self.bits_in_buf.saturating_sub(8);
         }
     }
 
@@ -240,7 +259,10 @@ impl ArithmeticWriter {
     /// Packed output byte vector.
     fn finish(mut self) -> Vec<u8> {
         if self.bits_in_buf > 0 {
-            #[allow(clippy::cast_possible_truncation)]
+            #[allow(
+                clippy::cast_possible_truncation,
+                reason = "Bounded binary format or domain value fits within target integer width"
+            )]
             self.out.push(self.bit_buf as u8);
         }
         self.out
@@ -306,15 +328,35 @@ impl<'a> RangeDecoder<'a> {
     /// # Errors
     ///
     /// Returns [`MsiError::InvalidCabData`] if bitstream reading fails.
-    #[allow(clippy::cast_possible_truncation)]
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "Bounded binary format or domain value fits within target integer width"
+    )]
     pub fn decode_symbol(&mut self, model: &mut AdaptiveModel) -> Result<usize> {
-        let range = u64::from(self.high - self.low + 1);
+        let range = u64::from(self.high.saturating_sub(self.low).saturating_add(1));
         let total = u64::from(model.total);
-        let count = ((u64::from(self.code - self.low + 1) * total - 1) / range) as u16;
+        let count = u64::from(self.code.saturating_sub(self.low).saturating_add(1))
+            .saturating_mul(total)
+            .saturating_sub(1)
+            .checked_div(range)
+            .unwrap_or(0) as u16;
         let (sym, cum_low, cum_high) = model.find_symbol(count);
 
-        self.high = self.low + ((range * u64::from(cum_high)) / total) as u32 - 1;
-        self.low += ((range * u64::from(cum_low)) / total) as u32;
+        self.high = self
+            .low
+            .saturating_add(
+                range
+                    .saturating_mul(u64::from(cum_high))
+                    .checked_div(total)
+                    .unwrap_or(0) as u32,
+            )
+            .saturating_sub(1);
+        self.low = self.low.saturating_add(
+            range
+                .saturating_mul(u64::from(cum_low))
+                .checked_div(total)
+                .unwrap_or(0) as u32,
+        );
 
         loop {
             if self.high < 0x8000 {
@@ -324,14 +366,14 @@ impl<'a> RangeDecoder<'a> {
                 self.code = (self.code << 1) | next_bit;
             } else if self.low >= 0x8000 {
                 let next_bit = self.reader.read_bits(1).unwrap_or(0);
-                self.low = (self.low - 0x8000) << 1;
-                self.high = ((self.high - 0x8000) << 1) | 1;
-                self.code = ((self.code - 0x8000) << 1) | next_bit;
+                self.low = self.low.saturating_sub(0x8000) << 1;
+                self.high = (self.high.saturating_sub(0x8000) << 1) | 1;
+                self.code = (self.code.saturating_sub(0x8000) << 1) | next_bit;
             } else if self.low >= 0x4000 && self.high < 0xC000 {
                 let next_bit = self.reader.read_bits(1).unwrap_or(0);
-                self.low = (self.low - 0x4000) << 1;
-                self.high = ((self.high - 0x4000) << 1) | 1;
-                self.code = ((self.code - 0x4000) << 1) | next_bit;
+                self.low = self.low.saturating_sub(0x4000) << 1;
+                self.high = (self.high.saturating_sub(0x4000) << 1) | 1;
+                self.code = (self.code.saturating_sub(0x4000) << 1) | next_bit;
             } else {
                 break;
             }
@@ -360,7 +402,7 @@ impl RangeEncoder {
     ///
     /// # Returns
     ///
-    /// Initialized instance or encoded output value.
+    /// Fresh [`RangeEncoder`] initialized to `[0x0000, 0xFFFF]`.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -377,22 +419,44 @@ impl RangeEncoder {
     ///
     /// * `symbol` - Symbol index to encode.
     /// * `model` - Adaptive frequency model.
-    #[allow(clippy::cast_possible_truncation)]
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "Bounded binary format or domain value fits within target integer width"
+    )]
     pub fn encode_symbol(&mut self, symbol: usize, model: &mut AdaptiveModel) {
-        let range = u64::from(self.high - self.low + 1);
-        let cum_low = u64::from(model.cumulative[symbol]);
-        let cum_high = u64::from(model.cumulative[symbol + 1]);
+        let range = u64::from(self.high.saturating_sub(self.low).saturating_add(1));
+        let cum_low = u64::from(model.cumulative.get(symbol).copied().unwrap_or_default());
+        let cum_high = u64::from(
+            model
+                .cumulative
+                .get(symbol.saturating_add(1))
+                .copied()
+                .unwrap_or_default(),
+        );
         let total = u64::from(model.total);
 
-        self.high = self.low + ((range * cum_high) / total) as u32 - 1;
-        self.low += ((range * cum_low) / total) as u32;
+        self.high = self
+            .low
+            .saturating_add(
+                range
+                    .saturating_mul(cum_high)
+                    .checked_div(total)
+                    .unwrap_or(0) as u32,
+            )
+            .saturating_sub(1);
+        self.low = self.low.saturating_add(
+            range
+                .saturating_mul(cum_low)
+                .checked_div(total)
+                .unwrap_or(0) as u32,
+        );
 
         loop {
             if self.high < 0x8000 {
                 self.writer.write_bits(0, 1);
                 while self.underflow_bits > 0 {
                     self.writer.write_bits(1, 1);
-                    self.underflow_bits -= 1;
+                    self.underflow_bits = self.underflow_bits.saturating_sub(1);
                 }
                 self.low <<= 1;
                 self.high = (self.high << 1) | 1;
@@ -400,14 +464,14 @@ impl RangeEncoder {
                 self.writer.write_bits(1, 1);
                 while self.underflow_bits > 0 {
                     self.writer.write_bits(0, 1);
-                    self.underflow_bits -= 1;
+                    self.underflow_bits = self.underflow_bits.saturating_sub(1);
                 }
-                self.low = (self.low - 0x8000) << 1;
-                self.high = ((self.high - 0x8000) << 1) | 1;
+                self.low = self.low.saturating_sub(0x8000) << 1;
+                self.high = (self.high.saturating_sub(0x8000) << 1) | 1;
             } else if self.low >= 0x4000 && self.high < 0xC000 {
-                self.underflow_bits += 1;
-                self.low = (self.low - 0x4000) << 1;
-                self.high = ((self.high - 0x4000) << 1) | 1;
+                self.underflow_bits = self.underflow_bits.saturating_add(1);
+                self.low = self.low.saturating_sub(0x4000) << 1;
+                self.high = (self.high.saturating_sub(0x4000) << 1) | 1;
             } else {
                 break;
             }
@@ -420,21 +484,21 @@ impl RangeEncoder {
     ///
     /// # Returns
     ///
-    /// Initialized instance or encoded output value.
+    /// Finalized arithmetic-coded Quantum bitstream bytes.
     #[must_use]
     pub fn finish(mut self) -> Vec<u8> {
-        self.underflow_bits += 1;
+        self.underflow_bits = self.underflow_bits.saturating_add(1);
         if self.low < 0x4000 {
             self.writer.write_bits(0, 1);
             while self.underflow_bits > 0 {
                 self.writer.write_bits(1, 1);
-                self.underflow_bits -= 1;
+                self.underflow_bits = self.underflow_bits.saturating_sub(1);
             }
         } else {
             self.writer.write_bits(1, 1);
             while self.underflow_bits > 0 {
                 self.writer.write_bits(0, 1);
-                self.underflow_bits -= 1;
+                self.underflow_bits = self.underflow_bits.saturating_sub(1);
             }
         }
         self.writer.finish()
@@ -467,7 +531,7 @@ impl Default for QuantumDecompressor {
     ///
     /// # Returns
     ///
-    /// Initialized instance or encoded output value.
+    /// Default 32 KiB-window [`QuantumDecompressor`].
     fn default() -> Self {
         Self {
             window_bits: QUANTUM_DEFAULT_WINDOW_BITS,
@@ -495,7 +559,7 @@ impl QuantumDecompressor {
     ///
     /// # Returns
     ///
-    /// Initialized instance or encoded output value.
+    /// Initialized [`QuantumDecompressor`] with a `1 << window_bits` history buffer.
     pub fn new(window_bits: u8) -> Result<Self> {
         if !(QUANTUM_MIN_WINDOW_BITS..=QUANTUM_MAX_WINDOW_BITS).contains(&window_bits) {
             return Err(MsiError::InvalidCabData {
@@ -522,7 +586,7 @@ impl QuantumDecompressor {
     ///
     /// # Returns
     ///
-    /// Initialized instance or encoded output value.
+    /// Configured base-2 logarithm of the Quantum history window (`10..=21`).
     #[must_use]
     pub const fn window_bits(&self) -> u8 {
         self.window_bits
@@ -570,14 +634,25 @@ impl QuantumDecompressor {
 
             if ctrl_sym == 0 {
                 // Literal byte
-                #[allow(clippy::cast_possible_truncation)]
+                #[allow(
+                    clippy::cast_possible_truncation,
+                    reason = "Bounded binary format or domain value fits within target integer width"
+                )]
                 let lit_byte = reader.read_bits(8)? as u8;
                 self.literal_model.update(lit_byte as usize);
 
                 output.push(lit_byte);
-                self.window[self.window_pos] = lit_byte;
-                self.window_pos = (self.window_pos + 1) % window_size;
-                self.total_written += 1;
+                {
+                    let idx_v = self.window_pos;
+                    let val_v = lit_byte;
+                    crate::error::slice_set(self.window.as_mut(), idx_v, val_v);
+                }
+                self.window_pos = self
+                    .window_pos
+                    .saturating_add(1)
+                    .checked_rem(window_size)
+                    .unwrap_or(0);
+                self.total_written = self.total_written.saturating_add(1);
             } else {
                 // Match: length base determined by ctrl_sym
                 let match_len = match ctrl_sym {
@@ -599,7 +674,7 @@ impl QuantumDecompressor {
                 // Decode extra bits for position offset
                 let (extra_bits_count, base_offset) = position_slot_info(pos_slot);
                 let extra_val = reader.read_bits(extra_bits_count)? as usize;
-                let match_offset = base_offset + extra_val;
+                let match_offset = base_offset.saturating_add(extra_val);
 
                 if match_offset > self.total_written.min(window_size) {
                     return Err(MsiError::InvalidCabData {
@@ -615,12 +690,25 @@ impl QuantumDecompressor {
                     if output.len() >= uncompressed_len {
                         break;
                     }
-                    let read_pos = (self.window_pos + window_size - match_offset) % window_size;
-                    let b = self.window[read_pos];
+                    let read_pos = self
+                        .window_pos
+                        .saturating_add(window_size)
+                        .saturating_sub(match_offset)
+                        .checked_rem(window_size)
+                        .unwrap_or(0);
+                    let b = self.window.get(read_pos).copied().unwrap_or_default();
                     output.push(b);
-                    self.window[self.window_pos] = b;
-                    self.window_pos = (self.window_pos + 1) % window_size;
-                    self.total_written += 1;
+                    {
+                        let idx_v = self.window_pos;
+                        let val_v = b;
+                        crate::error::slice_set(self.window.as_mut(), idx_v, val_v);
+                    }
+                    self.window_pos = self
+                        .window_pos
+                        .saturating_add(1)
+                        .checked_rem(window_size)
+                        .unwrap_or(0);
+                    self.total_written = self.total_written.saturating_add(1);
                 }
             }
         }
@@ -638,16 +726,24 @@ impl QuantumDecompressor {
 /// # Returns
 ///
 /// Tuple of `(extra_bits, base_offset)`.
-#[allow(clippy::cast_possible_truncation)]
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "Bounded binary format or domain value fits within target integer width"
+)]
 const fn position_slot_info(slot: usize) -> (u8, usize) {
     if slot < 4 {
-        (0, slot + 1)
+        (0, slot.saturating_add(1))
     } else if slot < 30 {
-        let extra = ((slot - 2) / 2) as u8;
+        let extra = (slot.saturating_sub(2) / 2) as u8;
         let base = (2 | (slot & 1)) << extra;
-        (extra, base + 1)
+        (extra, base.saturating_add(1))
     } else {
-        (14, (slot - 14) * 1024 + 1)
+        (
+            14,
+            slot.saturating_sub(14)
+                .saturating_mul(1024)
+                .saturating_add(1),
+        )
     }
 }
 
@@ -663,9 +759,9 @@ const fn position_slot_info(slot: usize) -> (u8, usize) {
 fn find_position_slot(offset: usize) -> (usize, u8, usize) {
     for slot in 0..NUM_POSITION_SLOTS {
         let (extra_bits, base) = position_slot_info(slot);
-        let max_val = base + (1usize << extra_bits) - 1;
+        let max_val = base.saturating_add(1usize << extra_bits).saturating_sub(1);
         if offset <= max_val {
-            let extra_val = offset - base;
+            let extra_val = offset.saturating_sub(base);
             return (slot, extra_bits, extra_val);
         }
     }
@@ -685,7 +781,7 @@ impl Default for QuantumCompressor {
     ///
     /// # Returns
     ///
-    /// Initialized instance or encoded output value.
+    /// Default 32 KiB-window [`QuantumCompressor`].
     fn default() -> Self {
         Self {
             window_bits: QUANTUM_DEFAULT_WINDOW_BITS,
@@ -706,7 +802,7 @@ impl QuantumCompressor {
     ///
     /// # Returns
     ///
-    /// Initialized instance or encoded output value.
+    /// Validated [`QuantumCompressor`] configured for `window_bits`.
     pub fn new(window_bits: u8) -> Result<Self> {
         if !(QUANTUM_MIN_WINDOW_BITS..=QUANTUM_MAX_WINDOW_BITS).contains(&window_bits) {
             return Err(MsiError::InvalidCabData {
@@ -720,7 +816,7 @@ impl QuantumCompressor {
     ///
     /// # Returns
     ///
-    /// Initialized instance or encoded output value.
+    /// Configured base-2 logarithm of the Quantum window size (`10..=21`).
     #[must_use]
     pub const fn window_bits(&self) -> u8 {
         self.window_bits
@@ -749,15 +845,22 @@ impl QuantumCompressor {
             let search_start = pos.saturating_sub(window_size);
             for candidate in search_start..pos {
                 let mut match_len = 0;
-                while pos + match_len < input.len()
-                    && input[candidate + match_len] == input[pos + match_len]
+                while pos.saturating_add(match_len) < input.len()
+                    && input
+                        .get(candidate.saturating_add(match_len))
+                        .copied()
+                        .unwrap_or_default()
+                        == input
+                            .get(pos.saturating_add(match_len))
+                            .copied()
+                            .unwrap_or_default()
                     && match_len < 32
                 {
-                    match_len += 1;
+                    match_len = match_len.saturating_add(1);
                 }
                 if match_len >= 3 && match_len > best_len {
                     best_len = match_len;
-                    best_offset = pos - candidate;
+                    best_offset = pos.saturating_sub(candidate);
                 }
             }
 
@@ -771,22 +874,31 @@ impl QuantumCompressor {
                 };
                 writer.write_bits(ctrl, 3);
                 if ctrl == 4 {
-                    #[allow(clippy::cast_possible_truncation)]
-                    writer.write_bits((best_len - 6) as u32, 5);
+                    #[allow(
+                        clippy::cast_possible_truncation,
+                        reason = "Bounded binary format or domain value fits within target integer width"
+                    )]
+                    writer.write_bits(best_len.saturating_sub(6) as u32, 5);
                 }
 
                 let (slot, extra_bits, extra_val) = find_position_slot(best_offset);
-                #[allow(clippy::cast_possible_truncation)]
+                #[allow(
+                    clippy::cast_possible_truncation,
+                    reason = "Bounded binary format or domain value fits within target integer width"
+                )]
                 writer.write_bits(slot as u32, 5);
-                #[allow(clippy::cast_possible_truncation)]
+                #[allow(
+                    clippy::cast_possible_truncation,
+                    reason = "Bounded binary format or domain value fits within target integer width"
+                )]
                 writer.write_bits(extra_val as u32, extra_bits);
 
-                pos += best_len;
+                pos = pos.saturating_add(best_len);
             } else {
                 // Encode literal byte
                 writer.write_bits(0, 3);
-                writer.write_bits(u32::from(input[pos]), 8);
-                pos += 1;
+                writer.write_bits(u32::from(input.get(pos).copied().unwrap_or_default()), 8);
+                pos = pos.saturating_add(1);
             }
         }
 
@@ -814,7 +926,7 @@ mod tests {
         for _ in 0..100 {
             model.update(5);
         }
-        assert!(model.frequencies[5] > 10);
+        assert!(model.frequencies.get(5).copied().unwrap_or_default() > 10);
         assert!(model.total > 10);
 
         // Rescale limit trigger

@@ -1,4 +1,4 @@
-"""Tests for scripts/install_hooks.py to achieve 100% test, line, function, and branch coverage."""
+"""Tests for scripts/install_hooks.py achieving 100% line, function, and branch coverage without pragmas."""
 
 from __future__ import annotations
 
@@ -14,26 +14,26 @@ sys.path.insert(0, str(scripts_dir))
 
 
 def test_get_augmented_env(tmp_path: Path) -> None:
-    """Verifies that get_augmented_env adds candidate directories to PATH if existing."""
+    """Verifies that get_augmented_env prepends existing candidate directories to PATH.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+    """
     install_hooks = importlib.import_module("install_hooks")
 
-    fake_cargo = tmp_path / "cargo"
-    fake_cargo.mkdir()
     fake_home = tmp_path / "home"
-    fake_home.mkdir()
+    (fake_home / ".cargo" / "bin").mkdir(parents=True)
 
     with (
         patch("pathlib.Path.home", return_value=fake_home),
         patch.dict("os.environ", {"PATH": "/usr/bin"}),
     ):
-        # Create a candidate dir
-        (fake_home / ".cargo" / "bin").mkdir(parents=True)
         env = install_hooks.get_augmented_env()
-        assert str(fake_home / ".cargo" / "bin") in env["PATH"]
+        assert str(fake_home / ".cargo" / "bin") in env["PATH"].split(":")
 
 
 def test_find_pre_commit_cmd_which() -> None:
-    """Verifies find_pre_commit_cmd finds executable in PATH via which."""
+    """Verifies find_pre_commit_cmd finds pre-commit executable directly in PATH."""
     install_hooks = importlib.import_module("install_hooks")
 
     with patch("shutil.which", return_value="/usr/local/bin/pre-commit"):
@@ -44,140 +44,151 @@ def test_find_pre_commit_cmd_which() -> None:
 def test_find_pre_commit_cmd_python_module() -> None:
     """Verifies find_pre_commit_cmd detects python -m pre_commit in current interpreter."""
     install_hooks = importlib.import_module("install_hooks")
-
-    def mock_which(cmd: str, path: str | None = None) -> str | None:
-        """Helper test callback for mock_which."""
-        return None  # pragma: no cover
-
-    mock_run = MagicMock()
-    mock_run.returncode = 0
+    mock_run = MagicMock(returncode=0)
 
     with (
-        patch("shutil.which", side_effect=mock_which),
-        patch("subprocess.run", return_value=mock_run),
+        patch("shutil.which", return_value=None),
+        patch("subprocess.run", return_value=mock_run) as run_spy,
     ):
         cmd = install_hooks.find_pre_commit_cmd({"PATH": "/usr/bin"})
         assert cmd == [sys.executable, "-m", "pre_commit"]
+        run_spy.assert_called_once_with(
+            [sys.executable, "-m", "pre_commit", "--version"],
+            capture_output=True,
+            text=True,
+            env={"PATH": "/usr/bin"},
+        )
 
 
 def test_find_pre_commit_cmd_python_module_nonzero() -> None:
-    """Verifies find_pre_commit_cmd handles non-zero returncode from python -m pre_commit."""
+    """Verifies find_pre_commit_cmd returns empty list when python -m pre_commit exits non-zero."""
     install_hooks = importlib.import_module("install_hooks")
 
-    def mock_which(cmd: str, path: str | None = None) -> str | None:
-        """Helper test callback for mock_which."""
-        return None  # pragma: no cover
-
-    mock_run = MagicMock()
-    mock_run.returncode = 1
-
     with (
-        patch("shutil.which", side_effect=mock_which),
-        patch("subprocess.run", return_value=mock_run),
+        patch("shutil.which", return_value=None),
+        patch("subprocess.run", return_value=MagicMock(returncode=1)),
     ):
-        cmd = install_hooks.find_pre_commit_cmd({"PATH": "/usr/bin"})
-        assert cmd == []
+        assert install_hooks.find_pre_commit_cmd({"PATH": "/usr/bin"}) == []
 
 
 def test_find_pre_commit_cmd_python3_fallback() -> None:
-    """Verifies find_pre_commit_cmd falls back to external python3/python binary."""
+    """Verifies find_pre_commit_cmd falls back to external python3 binary when sys.executable raises OSError."""
     install_hooks = importlib.import_module("install_hooks")
+    lookup = {"python3": "/usr/bin/python3"}
 
     def mock_which(cmd: str, path: str | None = None) -> str | None:
-        """Helper test callback for mock_which."""
-        if cmd == "python3":
-            return "/usr/bin/python3"
-        return None  # pragma: no cover
+        """Resolves binary paths from deterministic lookup table.
 
-    def mock_run(args: list, **kwargs: object) -> MagicMock:
-        """Helper test callback for mock_run."""
+        Args:
+            cmd: Binary name to locate.
+            path: Optional PATH override.
+
+        Returns:
+            str | None: Resolved fake executable path or None.
+        """
+        _ = path
+        return lookup.get(cmd)
+
+    def mock_run(args: list[str], **kwargs: object) -> MagicMock:
+        """Raises OSError for sys.executable and succeeds for /usr/bin/python3.
+
+        Args:
+            args: Command argument list.
+            **kwargs: Subprocess keyword options.
+
+        Returns:
+            MagicMock: Completed process stub.
+
+        Raises:
+            OSError: When invoked for `sys.executable`.
+        """
+        _ = kwargs
         if args[0] == sys.executable:
-            raise RuntimeError("module not found")
-        if args[0] == "/usr/bin/python3":
-            res = MagicMock()
-            res.returncode = 0
-            return res
-        raise RuntimeError("not found")  # pragma: no cover
+            raise OSError("module not found")
+        return MagicMock(returncode=0)
 
     with (
         patch("shutil.which", side_effect=mock_which),
         patch("subprocess.run", side_effect=mock_run),
     ):
-        cmd = install_hooks.find_pre_commit_cmd({"PATH": "/usr/bin"})
-        assert cmd == ["/usr/bin/python3", "-m", "pre_commit"]
+        assert install_hooks.find_pre_commit_cmd({"PATH": "/usr/bin"}) == [
+            "/usr/bin/python3",
+            "-m",
+            "pre_commit",
+        ]
 
 
 def test_find_pre_commit_cmd_python3_nonzero_then_python() -> None:
-    """Verifies find_pre_commit_cmd checks python binary if python3 fails or returns nonzero."""
+    """Verifies find_pre_commit_cmd checks python binary when python3 is absent and sys.executable fails."""
     install_hooks = importlib.import_module("install_hooks")
+    lookup = {"python": "/usr/bin/python"}
 
     def mock_which(cmd: str, path: str | None = None) -> str | None:
-        """Helper test callback for mock_which."""
-        if cmd == "python":
-            return "/usr/bin/python"
-        return None  # pragma: no cover
+        """Resolves binary paths from deterministic lookup table.
 
-    def mock_run(args: list, **kwargs: object) -> MagicMock:
-        """Helper test callback for mock_run."""
-        if args[0] == sys.executable:
-            res = MagicMock()
-            res.returncode = 1
-            return res
-        if args[0] == "/usr/bin/python":
-            res = MagicMock()
-            res.returncode = 0
-            return res
-        raise RuntimeError("not found")  # pragma: no cover
+        Args:
+            cmd: Binary name to locate.
+            path: Optional PATH override.
+
+        Returns:
+            str | None: Resolved fake executable path or None.
+        """
+        _ = path
+        return lookup.get(cmd)
+
+    def mock_run(args: list[str], **kwargs: object) -> MagicMock:
+        """Returns non-zero for sys.executable and zero for /usr/bin/python.
+
+        Args:
+            args: Command argument list.
+            **kwargs: Subprocess keyword options.
+
+        Returns:
+            MagicMock: Completed process stub.
+        """
+        _ = kwargs
+        return MagicMock(returncode=1 if args[0] == sys.executable else 0)
 
     with (
         patch("shutil.which", side_effect=mock_which),
         patch("subprocess.run", side_effect=mock_run),
     ):
-        cmd = install_hooks.find_pre_commit_cmd({"PATH": "/usr/bin"})
-        assert cmd == ["/usr/bin/python", "-m", "pre_commit"]
+        assert install_hooks.find_pre_commit_cmd({"PATH": "/usr/bin"}) == [
+            "/usr/bin/python",
+            "-m",
+            "pre_commit",
+        ]
 
 
-def test_find_pre_commit_cmd_python_both_nonzero() -> None:
-    """Verifies find_pre_commit_cmd continues loop when python binary returns nonzero."""
+def test_find_pre_commit_cmd_python_both_nonzero_and_oserror() -> None:
+    """Verifies find_pre_commit_cmd handles both non-zero exit codes and OSErrors on external pythons."""
     install_hooks = importlib.import_module("install_hooks")
+    lookup = {"python3": "/usr/bin/python3", "python": "/usr/bin/python"}
 
     def mock_which(cmd: str, path: str | None = None) -> str | None:
-        """Helper test callback for mock_which."""
-        if cmd in ["python3", "python"]:
-            return f"/usr/bin/{cmd}"
-        return None  # pragma: no cover
+        """Resolves binary paths from deterministic lookup table.
 
-    mock_run = MagicMock()
-    mock_run.returncode = 1
+        Args:
+            cmd: Binary name to locate.
+            path: Optional PATH override.
+
+        Returns:
+            str | None: Resolved fake executable path or None.
+        """
+        _ = path
+        return lookup.get(cmd)
 
     with (
         patch("shutil.which", side_effect=mock_which),
-        patch("subprocess.run", return_value=mock_run),
+        patch("subprocess.run", return_value=MagicMock(returncode=1)),
     ):
-        cmd = install_hooks.find_pre_commit_cmd({"PATH": "/usr/bin"})
-        assert cmd == []
-
-
-def test_find_pre_commit_cmd_not_found() -> None:
-    """Verifies find_pre_commit_cmd returns empty list when pre-commit is unavailable."""
-    install_hooks = importlib.import_module("install_hooks")
-
-    def mock_which(cmd: str, path: str | None = None) -> str | None:
-        """Helper test callback for mock_which."""
-        if cmd in ["python3", "python"]:
-            return f"/usr/bin/{cmd}"
-        return None  # pragma: no cover
-
-    def mock_run(args: list, **kwargs: object) -> MagicMock:
-        """Helper test callback for mock_run."""
-        raise OSError("failed to spawn")
+        assert install_hooks.find_pre_commit_cmd({"PATH": "/usr/bin"}) == []
 
     with (
         patch("shutil.which", side_effect=mock_which),
-        patch("subprocess.run", side_effect=mock_run),
+        patch("subprocess.run", side_effect=OSError("spawn failed")),
     ):
-        cmd = install_hooks.find_pre_commit_cmd({"PATH": "/usr/bin"})
-        assert cmd == []
+        assert install_hooks.find_pre_commit_cmd({"PATH": "/usr/bin"}) == []
 
 
 def test_main_no_git() -> None:
@@ -192,55 +203,93 @@ def test_main_no_git() -> None:
 
 
 def test_main_success(tmp_path: Path) -> None:
-    """Verifies main executes git config, deletes legacy hook, and runs install."""
+    """Verifies main unsets core.hooksPath, deletes legacy hook, and runs pre-commit install -f.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+    """
     install_hooks = importlib.import_module("install_hooks")
 
     legacy_hook = tmp_path / ".git" / "hooks" / "pre-commit.legacy"
     legacy_hook.parent.mkdir(parents=True)
     legacy_hook.touch()
+    lookup = {"git": "/usr/bin/git", "pre-commit": "/usr/bin/pre-commit"}
 
     def mock_which(cmd: str, path: str | None = None) -> str | None:
-        """Helper test callback for mock_which."""
-        if cmd == "git":
-            return "/usr/bin/git"
-        if cmd == "pre-commit":
-            return "/usr/bin/pre-commit"
-        return None  # pragma: no cover
+        """Resolves git and pre-commit paths.
 
-    mock_run_res = MagicMock()
-    mock_run_res.returncode = 0
+        Args:
+            cmd: Binary name to locate.
+            path: Optional PATH override.
+
+        Returns:
+            str | None: Resolved fake executable path or None.
+        """
+        _ = path
+        return lookup.get(cmd)
 
     with (
         patch("install_hooks.get_augmented_env", return_value={"PATH": "/usr/bin"}),
         patch("shutil.which", side_effect=mock_which),
-        patch("subprocess.run", return_value=mock_run_res),
+        patch("subprocess.run", return_value=MagicMock(returncode=0)) as run_spy,
         patch.object(
             Path, "resolve", return_value=tmp_path / "scripts" / "install_hooks.py"
         ),
     ):
         assert install_hooks.main() == 0
         assert not legacy_hook.exists()
+        assert run_spy.call_args_list[0].args[0] == [
+            "/usr/bin/git",
+            "config",
+            "--unset-all",
+            "core.hooksPath",
+        ]
+        assert run_spy.call_args_list[1].args[0] == [
+            "/usr/bin/pre-commit",
+            "install",
+            "-f",
+        ]
 
 
 def test_main_git_config_exception(tmp_path: Path) -> None:
-    """Verifies main handles git config unset failure notice gracefully."""
+    """Verifies main handles git config unset failure notice gracefully.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+    """
     install_hooks = importlib.import_module("install_hooks")
+    lookup = {"git": "/usr/bin/git", "pre-commit": "/usr/bin/pre-commit"}
 
     def mock_which(cmd: str, path: str | None = None) -> str | None:
-        """Helper test callback for mock_which."""
-        if cmd == "git":
-            return "/usr/bin/git"
-        if cmd == "pre-commit":
-            return "/usr/bin/pre-commit"
-        return None  # pragma: no cover
+        """Resolves git and pre-commit paths.
 
-    def mock_run(cmd: list, **kwargs: object) -> MagicMock:
-        """Helper test callback for mock_run."""
+        Args:
+            cmd: Binary name to locate.
+            path: Optional PATH override.
+
+        Returns:
+            str | None: Resolved fake executable path or None.
+        """
+        _ = path
+        return lookup.get(cmd)
+
+    def mock_run(cmd: list[str], **kwargs: object) -> MagicMock:
+        """Raises OSError on git config and succeeds on pre-commit install.
+
+        Args:
+            cmd: Command argument list.
+            **kwargs: Subprocess keyword options.
+
+        Returns:
+            MagicMock: Completed process stub.
+
+        Raises:
+            OSError: When `config` appears in `cmd`.
+        """
+        _ = kwargs
         if "config" in cmd:
             raise OSError("git config error")
-        res = MagicMock()
-        res.returncode = 0
-        return res
+        return MagicMock(returncode=0)
 
     with (
         patch("install_hooks.get_augmented_env", return_value={"PATH": "/usr/bin"}),
@@ -254,26 +303,34 @@ def test_main_git_config_exception(tmp_path: Path) -> None:
 
 
 def test_main_pip_install_fallback(tmp_path: Path) -> None:
-    """Verifies main falls back to pip install when pre-commit is not found initially."""
-    install_hooks = importlib.import_module("install_hooks")
+    """Verifies main falls back to pip install when pre-commit is not found initially.
 
+    Args:
+        tmp_path: Temporary directory fixture.
+    """
+    install_hooks = importlib.import_module("install_hooks")
     first_call = [True]
 
-    def mock_find_cmd(env: dict) -> list:
-        """Helper test callback for mock_find_cmd."""
+    def mock_find_cmd(env: dict[str, str]) -> list[str]:
+        """Returns empty on first call and resolved binary on second call.
+
+        Args:
+            env: Process environment mapping.
+
+        Returns:
+            list[str]: Command prefix list.
+        """
+        _ = env
         if first_call[0]:
             first_call[0] = False
             return []
         return ["/usr/bin/pre-commit"]
 
-    mock_run = MagicMock()
-    mock_run.returncode = 0
-
     with (
         patch("install_hooks.get_augmented_env", return_value={"PATH": "/usr/bin"}),
         patch("shutil.which", return_value="/usr/bin/git"),
         patch("install_hooks.find_pre_commit_cmd", side_effect=mock_find_cmd),
-        patch("subprocess.run", return_value=mock_run),
+        patch("subprocess.run", return_value=MagicMock(returncode=0)),
         patch.object(
             Path, "resolve", return_value=tmp_path / "scripts" / "install_hooks.py"
         ),
@@ -282,27 +339,23 @@ def test_main_pip_install_fallback(tmp_path: Path) -> None:
 
 
 def test_main_install_failure(tmp_path: Path) -> None:
-    """Verifies main reports failure when pip install and finding cmd fails or pre-commit install fails."""
-    install_hooks = importlib.import_module("install_hooks")
+    """Verifies main reports failure when pip install or pre-commit install fails.
 
-    # 1. Total failure to find pre-commit
-    mock_run_pip_fail = MagicMock()
-    mock_run_pip_fail.returncode = 1
+    Args:
+        tmp_path: Temporary directory fixture.
+    """
+    install_hooks = importlib.import_module("install_hooks")
 
     with (
         patch("install_hooks.get_augmented_env", return_value={"PATH": "/usr/bin"}),
         patch("shutil.which", return_value="/usr/bin/git"),
         patch("install_hooks.find_pre_commit_cmd", return_value=[]),
-        patch("subprocess.run", return_value=mock_run_pip_fail),
+        patch("subprocess.run", return_value=MagicMock(returncode=1)),
         patch.object(
             Path, "resolve", return_value=tmp_path / "scripts" / "install_hooks.py"
         ),
     ):
         assert install_hooks.main() == 1
-
-    # 2. pre-commit install fails with error code
-    mock_run_install_fail = MagicMock()
-    mock_run_install_fail.returncode = 2
 
     with (
         patch("install_hooks.get_augmented_env", return_value={"PATH": "/usr/bin"}),
@@ -310,7 +363,7 @@ def test_main_install_failure(tmp_path: Path) -> None:
         patch(
             "install_hooks.find_pre_commit_cmd", return_value=["/usr/bin/pre-commit"]
         ),
-        patch("subprocess.run", return_value=mock_run_install_fail),
+        patch("subprocess.run", return_value=MagicMock(returncode=2)),
         patch.object(
             Path, "resolve", return_value=tmp_path / "scripts" / "install_hooks.py"
         ),
@@ -319,7 +372,11 @@ def test_main_install_failure(tmp_path: Path) -> None:
 
 
 def test_main_legacy_hook_unlink_oserror(tmp_path: Path) -> None:
-    """Verifies main handles legacy hook unlinking OSError gracefully."""
+    """Verifies main handles legacy hook unlinking OSError gracefully.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+    """
     install_hooks = importlib.import_module("install_hooks")
 
     legacy_hook = tmp_path / ".git" / "hooks" / "pre-commit.legacy"
@@ -341,13 +398,13 @@ def test_main_legacy_hook_unlink_oserror(tmp_path: Path) -> None:
         assert install_hooks.main() == 0
 
 
-def test_install_hooks_run_as_main(tmp_path: Path) -> None:
+def test_install_hooks_run_as_main() -> None:
     """Verifies execution when install_hooks.py is invoked as __main__."""
     script_path = scripts_dir / "install_hooks.py"
 
     with (
-        patch("install_hooks.main", return_value=0),
+        patch("shutil.which", return_value=None),
         patch.object(sys, "exit") as mock_exit,
     ):
         runpy.run_path(str(script_path), run_name="__main__")
-        mock_exit.assert_called_once_with(0)
+        mock_exit.assert_called_once_with(1)

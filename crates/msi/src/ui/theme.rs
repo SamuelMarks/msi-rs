@@ -99,7 +99,7 @@ impl WizardStyle {
     ///
     /// # Returns
     ///
-    /// Computed `&'static str` value.
+    /// Canonical `WixUI_*` dialog library identifier string.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -270,11 +270,11 @@ impl AccessibilityInfo {
     ///
     /// # Arguments
     ///
-    /// * `focus` - The focus value.
+    /// * `focus` - Whether this UI element currently owns active keyboard focus.
     ///
     /// # Returns
     ///
-    /// A newly constructed instance of `Self`.
+    /// Updated [`AccessibilityInfo`] with `has_focus` set to `focus`.
     #[must_use]
     pub const fn with_focus(mut self, focus: bool) -> Self {
         self.has_focus = focus;

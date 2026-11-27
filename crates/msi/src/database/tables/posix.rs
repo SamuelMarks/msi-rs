@@ -61,7 +61,7 @@ impl PosixFileRow {
     ///
     /// # Returns
     ///
-    /// An instance of this struct, or an appropriate return type.
+    /// Parsed [`PosixFileRow`] extracted from `rec`.
     pub fn from_record(rec: &Record) -> Result<Self> {
         if rec.len() < 5 {
             return Err(MsiError::RecordLengthMismatch {
@@ -163,7 +163,7 @@ impl PosixSymlinkRow {
     ///
     /// # Returns
     ///
-    /// An instance of this struct, or an appropriate return type.
+    /// Parsed [`PosixSymlinkRow`] extracted from `rec`.
     pub fn from_record(rec: &Record) -> Result<Self> {
         if rec.len() < 5 {
             return Err(MsiError::RecordLengthMismatch {
@@ -379,7 +379,7 @@ mod tests {
     /// Tests serialization, deserialization, and error handling for [`PosixFileRow`].
     #[test]
     fn test_posix_file_row_roundtrip() {
-        assert!(make_posix_file_rows("", 0o755, None, None, None).is_empty());
+        assert_eq!(make_posix_file_rows("", 0o755, None, None, None).len(), 0);
 
         for row in make_posix_file_rows("bin1", 0o755, Some("root"), Some("wheel"), Some(0)) {
             let rec = row.to_record();
@@ -429,8 +429,14 @@ mod tests {
     /// Tests serialization, deserialization, and error handling for [`PosixSymlinkRow`].
     #[test]
     fn test_posix_symlink_row_roundtrip() {
-        assert!(make_posix_symlink_rows("sym1", "/target", "", "name", "Comp1").is_empty());
-        assert!(make_posix_symlink_rows("sym1", "/target", "BINDIR", "name", "").is_empty());
+        assert_eq!(
+            make_posix_symlink_rows("sym1", "/target", "", "name", "Comp1").len(),
+            0
+        );
+        assert_eq!(
+            make_posix_symlink_rows("sym1", "/target", "BINDIR", "name", "").len(),
+            0
+        );
 
         for row in make_posix_symlink_rows("sym1", "/usr/bin/app", "BINDIR", "app", "Comp1") {
             let rec = row.to_record();

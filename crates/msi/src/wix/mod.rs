@@ -32,10 +32,10 @@ pub use extensions::{ExtensionRegistry, WixExtension};
 pub use harvest::{HarvestPayloadOptions, HarvestPayloadResult, Harvester};
 pub use linker::{
     inspect_binary_architecture, inspect_pe_metadata, inspect_pe_version, modularize_identifier,
-    CubValidator, ElfMachineType, IceDiagnostic, IceDiagnosticType, IceRegistry, IceReport,
-    IceRule, LinkedDatabase, Linker, MachOCpuType, MergeModule, PeMachineType, PeMetadata,
-    StandardActionOrder, StandardDirectory, StandardIceRule, STANDARD_DIRECTORIES,
-    STANDARD_INSTALL_EXECUTE_ACTIONS,
+    CubValidator, ElfMachineType, IceCode, IceDiagnostic, IceDiagnosticType, IceRegistry,
+    IceReport, IceRule, IceSeverity, LinkedDatabase, Linker, MachOCpuType, MergeModule,
+    PeMachineType, PeMetadata, StandardActionOrder, StandardDirectory, StandardIceRule,
+    STANDARD_DIRECTORIES, STANDARD_INSTALL_EXECUTE_ACTIONS,
 };
 pub use localization::{LocalizationCatalog, WixLocString, WixLocalization};
 pub use manifest::{
@@ -51,7 +51,10 @@ pub use preprocessor::{Preprocessor, PreprocessorContext, SystemVariables};
 pub use schema::{
     WixSchemaVersion, WIX_POSIX_V1_NAMESPACE, WIX_V3_NAMESPACE, WIX_V4_NAMESPACE, WIX_V5_NAMESPACE,
 };
-pub use toolchain::{CandleOptions, LightOptions, WixBuildOptions, WixSubcommand};
+pub use toolchain::{
+    CandleOptions, DarkOptions, HeatOptions, LightOptions, LitOptions, PyroOptions, SmokeOptions,
+    TorchOptions, WixBuildOptions, WixSubcommand,
+};
 pub use ui_library::{
     generate_placeholder_bmp, generate_placeholder_ico, inject_ui_library, WixUiDialogSet,
 };
@@ -168,7 +171,7 @@ mod tests {
         ctx.define_var("AppVersion", "3.1.4");
         ctx.define_var("BuildType", "Release");
 
-        assert!(compile_to_vec("$(var.MissingVar)", &mut ctx).is_empty());
+        assert_eq!(compile_to_vec("$(var.MissingVar)", &mut ctx).len(), 0);
 
         let source = r#"
 <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
@@ -194,7 +197,7 @@ mod tests {
 
         for obj in compile_to_vec(source, &mut ctx) {
             assert_eq!(obj.sections.len(), 1);
-            let sec = &obj.sections[0];
+            let sec = &obj.sections.first().cloned().unwrap_or_default();
             assert_eq!(sec.section_type, SectionType::Product);
 
             assert!(sec
@@ -209,4 +212,3 @@ mod tests {
         }
     }
 }
-pub mod runtime_patch;

@@ -39,12 +39,15 @@ pub fn query_host_volume_metrics(path: &str) -> (u64, u64) {
                 // SAFETY: c_path is a valid null-terminated C string and &raw mut stat points to valid memory.
                 let ret = unsafe { libc::statvfs(c_path.as_ptr(), &raw mut stat) };
                 if ret == 0 {
-                    #[allow(clippy::unnecessary_cast)]
-                    #[allow(trivial_numeric_casts)]
+                    #[allow(
+                        trivial_numeric_casts,
+                        reason = "Explicit numeric cast required across platform-dependent C/POSIX type aliases"
+                    )]
                     let frsize = stat.f_frsize as u64;
-                    #[allow(clippy::unnecessary_cast)]
-                    #[allow(clippy::cast_lossless)]
-                    #[allow(trivial_numeric_casts)]
+                    #[allow(
+                        clippy::cast_lossless,
+                        reason = "Explicit primitive cast matches target ABI or platform width"
+                    )]
                     let bavail = stat.f_bavail as u64;
                     let available = bavail.saturating_mul(frsize);
                     return (available, frsize);
@@ -63,7 +66,7 @@ pub fn query_host_volume_metrics(path: &str) -> (u64, u64) {
     }
 
     #[cfg(not(unix))]
-    let _ = path;
+    std::hint::black_box(&(path));
 
     (u64::MAX, DEFAULT_CLUSTER_SIZE)
 }
@@ -104,9 +107,9 @@ impl VolumeCost {
     ///
     /// # Arguments
     ///
-    /// * `volume` - The volume value.
-    /// * `cluster_size` - The cluster size value.
-    /// * `available_bytes` - The available bytes value.
+    /// * `volume` - Target filesystem volume or mount-point identifier.
+    /// * `cluster_size` - Filesystem allocation unit size in bytes (defaults to `DEFAULT_CLUSTER_SIZE` when `0`).
+    /// * `available_bytes` - Free space initially available on the volume in bytes.
     ///
     /// # Returns
     ///
@@ -130,7 +133,7 @@ impl VolumeCost {
     ///
     /// # Returns
     ///
-    /// The resolved or formatted string value.
+    /// Volume drive root or POSIX mount-point string slice.
     #[must_use]
     pub fn volume(&self) -> &str {
         &self.volume
@@ -140,7 +143,7 @@ impl VolumeCost {
     ///
     /// # Returns
     ///
-    /// Computed `u64` numeric result or status code.
+    /// Filesystem allocation cluster size in bytes.
     #[must_use]
     pub const fn cluster_size(&self) -> u64 {
         self.cluster_size
@@ -150,7 +153,7 @@ impl VolumeCost {
     ///
     /// # Returns
     ///
-    /// Computed `u64` numeric result or status code.
+    /// Free disk space available on the volume prior to installation, in bytes.
     #[must_use]
     pub const fn available_bytes(&self) -> u64 {
         self.available_bytes
@@ -160,7 +163,7 @@ impl VolumeCost {
     ///
     /// # Returns
     ///
-    /// Computed `i64` numeric result or status code.
+    /// Signed net disk space delta in bytes (positive for additions, negative for removals).
     #[must_use]
     pub const fn cost_bytes(&self) -> i64 {
         self.cost_bytes
@@ -170,7 +173,7 @@ impl VolumeCost {
     ///
     /// # Returns
     ///
-    /// Computed `u32` numeric result or status code.
+    /// Total count of files scheduled for installation on this volume.
     #[must_use]
     pub const fn file_count(&self) -> u32 {
         self.file_count
@@ -192,7 +195,8 @@ impl VolumeCost {
         if size == 0 {
             0
         } else {
-            size.div_ceil(self.cluster_size) * self.cluster_size
+            size.div_ceil(self.cluster_size)
+                .saturating_mul(self.cluster_size)
         }
     }
 
@@ -209,9 +213,11 @@ impl VolumeCost {
         let existing_clustered = existing_size.map_or(0, |s| self.round_to_cluster(s));
 
         let diff = if new_clustered >= existing_clustered {
-            i64::try_from(new_clustered - existing_clustered).unwrap_or(i64::MAX)
+            i64::try_from(new_clustered.saturating_sub(existing_clustered)).unwrap_or(i64::MAX)
         } else {
-            -i64::try_from(existing_clustered - new_clustered).unwrap_or(i64::MAX)
+            i64::try_from(existing_clustered.saturating_sub(new_clustered))
+                .unwrap_or(i64::MAX)
+                .saturating_neg()
         };
 
         self.cost_bytes = self.cost_bytes.saturating_add(diff);

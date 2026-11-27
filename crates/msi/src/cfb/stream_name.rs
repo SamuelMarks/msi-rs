@@ -38,9 +38,9 @@ const ALPHABET: &[u8; 64] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmn
 /// Returns [`MsiError::InvalidStreamName`] if character is not in the 64-character alphabet.
 pub fn char_to_index(ch: char) -> Result<u16> {
     match ch {
-        '0'..='9' => Ok(ch as u16 - '0' as u16),
-        'A'..='Z' => Ok(ch as u16 - 'A' as u16 + 10),
-        'a'..='z' => Ok(ch as u16 - 'a' as u16 + 36),
+        '0'..='9' => Ok((ch as u16).saturating_sub('0' as u16)),
+        'A'..='Z' => Ok((ch as u16).saturating_sub('A' as u16).saturating_add(10)),
+        'a'..='z' => Ok((ch as u16).saturating_sub('a' as u16).saturating_add(36)),
         '.' => Ok(62),
         '_' => Ok(63),
         _ => Err(MsiError::InvalidStreamName {
@@ -65,7 +65,7 @@ pub fn char_to_index(ch: char) -> Result<u16> {
 /// Returns [`MsiError::InvalidStreamName`] if index is 64 or greater.
 pub fn index_to_char(index: u16) -> Result<char> {
     if index < 64 {
-        Ok(ALPHABET[index as usize] as char)
+        Ok(ALPHABET.get(index as usize).copied().unwrap_or_default() as char)
     } else {
         Err(MsiError::InvalidStreamName {
             name: index.to_string(),
@@ -123,19 +123,21 @@ pub fn encode_msi_stream_name(name: &str, is_table: bool) -> Result<String> {
 
     let mut i = 0;
     while i < chars.len() {
-        let ch0 = chars[i];
+        let ch0 = chars.get(i).copied().unwrap_or_default();
         let val0 = char_to_index(ch0)?;
-        i += 1;
+        i = i.saturating_add(1);
 
         if i < chars.len() {
-            let ch1 = chars[i];
+            let ch1 = chars.get(i).copied().unwrap_or_default();
             let val1 = char_to_index(ch1)?;
-            i += 1;
-            let code_unit = MSI_NAME_COMPRESSION_BASE + val0 + (val1 * 64);
+            i = i.saturating_add(1);
+            let code_unit = MSI_NAME_COMPRESSION_BASE
+                .saturating_add(val0)
+                .saturating_add(val1.saturating_mul(64));
             encoded_units.push(code_unit);
         } else {
             // Trailing single odd character: encoded with MSI_NAME_SINGLE_CHAR_BASE (0x4800..0x483F)
-            let code_unit = MSI_NAME_SINGLE_CHAR_BASE + val0;
+            let code_unit = MSI_NAME_SINGLE_CHAR_BASE.saturating_add(val0);
             encoded_units.push(code_unit);
         }
     }
@@ -182,13 +184,13 @@ pub fn decode_msi_stream_name(encoded: &str) -> Result<(String, bool)> {
             let offset = unit.wrapping_sub(u32::from(MSI_NAME_COMPRESSION_BASE)) as usize;
             let val0 = offset % 64;
             let val1 = offset / 64;
-            decoded.push(ALPHABET[val0] as char);
-            decoded.push(ALPHABET[val1] as char);
+            decoded.push(ALPHABET.get(val0).copied().unwrap_or_default() as char);
+            decoded.push(ALPHABET.get(val1).copied().unwrap_or_default() as char);
         } else if (u32::from(MSI_NAME_SINGLE_CHAR_BASE)..u32::from(MSI_NAME_SINGLE_CHAR_BASE) + 64)
             .contains(&unit)
         {
             let val0 = unit.wrapping_sub(u32::from(MSI_NAME_SINGLE_CHAR_BASE)) as usize;
-            decoded.push(ALPHABET[val0] as char);
+            decoded.push(ALPHABET.get(val0).copied().unwrap_or_default() as char);
         } else {
             decoded.push(ch);
         }
@@ -205,7 +207,7 @@ mod tests {
     #[test]
     fn test_char_index_roundtrip() {
         for i in 0u16..64u16 {
-            let ch = ALPHABET[i as usize] as char;
+            let ch = ALPHABET.get(i as usize).copied().unwrap_or_default() as char;
             assert_eq!(char_to_index(ch), Ok(i));
             assert_eq!(index_to_char(i), Ok(ch));
         }

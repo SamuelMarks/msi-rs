@@ -1,10 +1,114 @@
 //! Types, structures, and severity levels for Internal Consistency Evaluator (ICE) validation.
 //!
 //! Grounded directly in the Windows Installer SDK and `WiX` validation engine specifications:
+//! - [`IceCode`]: Strongly-typed numeric ICE rule identifier (`ICE01`..`ICE105`+).
 //! - [`IceSeverity`]: Severity classification (`Error`, `Warning`).
 //! - [`IceReport`]: Diagnostic report output from an ICE rule evaluation.
 
+use crate::error::{MsiError, Result};
 use std::fmt;
+use std::str::FromStr;
+
+/// Strongly-typed Internal Consistency Evaluator rule identifier (for example `ICE01` or `ICE105`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct IceCode(u16);
+
+impl IceCode {
+    /// Creates an [`IceCode`] from a positive numeric rule index (`1` -> `ICE01`, `105` -> `ICE105`).
+    ///
+    /// # Arguments
+    ///
+    /// * `number` - Positive rule index (`1..=65535`).
+    ///
+    /// # Returns
+    ///
+    /// Constructed [`IceCode`].
+    #[must_use]
+    pub const fn new(number: u16) -> Self {
+        Self(number)
+    }
+
+    /// Returns the numeric rule index (`1` for `ICE01`, `105` for `ICE105`).
+    ///
+    /// # Returns
+    ///
+    /// Numeric rule index as [`u16`].
+    #[must_use]
+    pub const fn number(&self) -> u16 {
+        self.0
+    }
+
+    /// Parses a case-insensitive `"ICE<N>"` string (such as `"ICE01"`, `"ice4"`, or `"ICE105"`).
+    ///
+    /// # Arguments
+    ///
+    /// * `raw` - String identifier beginning with `"ICE"`.
+    ///
+    /// # Returns
+    ///
+    /// Validated [`IceCode`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MsiError::Validation`] if `raw` does not start with `"ICE"` or has a zero/invalid number.
+    pub fn parse(raw: &str) -> Result<Self> {
+        let trimmed = raw.trim();
+        let digits = trimmed
+            .get(3..)
+            .filter(|_| trimmed[..3].eq_ignore_ascii_case("ice"))
+            .ok_or_else(|| MsiError::Validation {
+                element: "IceCode".to_string(),
+                reason: format!("ICE code '{trimmed}' must start with 'ICE'"),
+            })?;
+        let num = digits.parse::<u16>().map_err(|_| MsiError::Validation {
+            element: "IceCode".to_string(),
+            reason: format!("ICE code '{trimmed}' has invalid numeric suffix"),
+        })?;
+        if num == 0 {
+            return Err(MsiError::Validation {
+                element: "IceCode".to_string(),
+                reason: "ICE rule number must be >= 1".to_string(),
+            });
+        }
+        Ok(Self(num))
+    }
+}
+
+impl fmt::Display for IceCode {
+    /// Formats this [`IceCode`] in canonical uppercase `ICE{:02}` notation (`ICE01`..`ICE105`).
+    ///
+    /// # Arguments
+    ///
+    /// * `f` - Destination text formatter.
+    ///
+    /// # Returns
+    ///
+    /// [`fmt::Result`] indicating formatting outcome.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ICE{:02}", self.0)
+    }
+}
+
+impl FromStr for IceCode {
+    type Err = MsiError;
+
+    /// Parses an [`IceCode`] from a string slice via [`IceCode::parse`].
+    ///
+    /// # Arguments
+    ///
+    /// * `s` - Candidate `"ICE<N>"` string.
+    ///
+    /// # Returns
+    ///
+    /// Validated [`IceCode`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MsiError::Validation`] if `s` is not a valid positive `"ICE<N>"` code.
+    fn from_str(s: &str) -> Result<Self> {
+        Self::parse(s)
+    }
+}
 
 /// Severity classification of an Internal Consistency Evaluator diagnostic.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -196,5 +300,26 @@ mod tests {
         let r1 = IceReport::warning("ICE01", "A");
         let r2 = IceReport::error("ICE02", "B");
         assert!(r1 < r2);
+    }
+
+    /// Tests `IceCode` parsing, zero-padded formatting, `FromStr`, and validation errors.
+    #[test]
+    fn test_ice_code_parse_and_display() -> Result<()> {
+        let c1 = IceCode::parse("ice1")?;
+        crate::check_eq!(c1.number(), 1);
+        crate::check_eq!(c1.to_string(), "ICE01");
+
+        let c105: IceCode = " ICE105 ".parse()?;
+        crate::check_eq!(c105, IceCode::new(105));
+        crate::check_eq!(c105.to_string(), "ICE105");
+        crate::check!(c1 < c105);
+
+        for invalid in ["", "IC", "FOO01", "ICE0", "ICEabc"] {
+            crate::check!(matches!(
+                IceCode::parse(invalid),
+                Err(MsiError::Validation { .. })
+            ));
+        }
+        Ok(())
     }
 }

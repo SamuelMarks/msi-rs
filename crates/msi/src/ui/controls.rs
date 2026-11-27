@@ -216,9 +216,10 @@ impl std::str::FromStr for ControlType {
             "Text" => Ok(Self::Text),
             "VolumeCostList" => Ok(Self::VolumeCostList),
             "VolumeSelectCombo" => Ok(Self::VolumeSelectCombo),
-            _ => Err(MsiError::User32RenderError(format!(
-                "Unsupported control type: {s}"
-            ))),
+            _ => Err(MsiError::UiRender {
+                component: "ControlType",
+                reason: format!("Unsupported control type: {s}"),
+            }),
         }
     }
 }
@@ -311,7 +312,7 @@ impl SelectionTreeNode {
     ///
     /// # Arguments
     ///
-    /// * `child` - The child value.
+    /// * `child` - Nested [`SelectionTreeNode`] sub-feature to append under this parent feature.
     pub fn add_child(&mut self, child: Self) {
         self.children.push(child);
     }
@@ -379,11 +380,11 @@ impl ControlDefinition {
     ///
     /// # Arguments
     ///
-    /// * `prop` - The prop value.
+    /// * `prop` - MSI property identifier bound to this control's value.
     ///
     /// # Returns
     ///
-    /// A newly constructed instance of `Self`.
+    /// Updated [`ControlDefinition`] with the bound property configured.
     #[must_use]
     pub fn property(mut self, prop: impl Into<String>) -> Self {
         self.property = Some(prop.into());
@@ -398,7 +399,7 @@ impl ControlDefinition {
     ///
     /// # Returns
     ///
-    /// A newly constructed instance of `Self`.
+    /// Updated [`ControlDefinition`] with its text template assigned.
     #[must_use]
     pub fn text(mut self, text: impl Into<String>) -> Self {
         self.text = Some(text.into());
@@ -409,11 +410,11 @@ impl ControlDefinition {
     ///
     /// # Arguments
     ///
-    /// * `next` - The next value.
+    /// * `next` - Identifier of the next control in the dialog's `Control_Next` chain.
     ///
     /// # Returns
     ///
-    /// A newly constructed instance of `Self`.
+    /// Updated [`ControlDefinition`] linked to `next`.
     #[must_use]
     pub fn control_next(mut self, next: impl Into<String>) -> Self {
         self.control_next = Some(next.into());
@@ -424,11 +425,11 @@ impl ControlDefinition {
     ///
     /// # Arguments
     ///
-    /// * `help` - The help value.
+    /// * `help` - Tooltip and status-bar help string (`Help|Status` format).
     ///
     /// # Returns
     ///
-    /// A newly constructed instance of `Self`.
+    /// Updated [`ControlDefinition`] with help text attached.
     #[must_use]
     pub fn help(mut self, help: impl Into<String>) -> Self {
         self.help = Some(help.into());
@@ -439,7 +440,7 @@ impl ControlDefinition {
     ///
     /// # Returns
     ///
-    /// The resolved or formatted string value.
+    /// Identifier of the parent `Dialog` row.
     #[must_use]
     pub fn dialog(&self) -> &str {
         &self.dialog
@@ -449,7 +450,7 @@ impl ControlDefinition {
     ///
     /// # Returns
     ///
-    /// The resolved or formatted string value.
+    /// Control identifier unique within the parent dialog.
     #[must_use]
     pub fn control(&self) -> &str {
         &self.control
@@ -459,7 +460,7 @@ impl ControlDefinition {
     ///
     /// # Returns
     ///
-    /// Computed `ControlType` value.
+    /// Strongly-typed [`ControlType`] classification.
     #[must_use]
     pub const fn control_type(&self) -> ControlType {
         self.control_type
@@ -469,7 +470,7 @@ impl ControlDefinition {
     ///
     /// # Returns
     ///
-    /// Computed `DluRect` value.
+    /// Dialog-unit [`DluRect`] bounding box relative to the dialog client origin.
     #[must_use]
     pub const fn rect(&self) -> DluRect {
         self.rect
@@ -479,7 +480,7 @@ impl ControlDefinition {
     ///
     /// # Returns
     ///
-    /// Computed `u32` numeric result or status code.
+    /// 32-bit `Control.Attributes` bitmask (`CONTROL_ATTR_*` flags).
     #[must_use]
     pub const fn attributes(&self) -> u32 {
         self.attributes
@@ -529,7 +530,7 @@ impl ControlDefinition {
     ///
     /// # Returns
     ///
-    /// `true` if the check succeeds or state matches, `false` otherwise.
+    /// `true` when `CONTROL_ATTR_VISIBLE` is set in the control attribute mask.
     #[must_use]
     pub const fn is_visible_by_default(&self) -> bool {
         self.attributes & CONTROL_ATTR_VISIBLE != 0
@@ -539,7 +540,7 @@ impl ControlDefinition {
     ///
     /// # Returns
     ///
-    /// `true` if the check succeeds or state matches, `false` otherwise.
+    /// `true` when `CONTROL_ATTR_ENABLED` is set in the control attribute mask.
     #[must_use]
     pub const fn is_enabled_by_default(&self) -> bool {
         self.attributes & CONTROL_ATTR_ENABLED != 0
@@ -549,7 +550,7 @@ impl ControlDefinition {
     ///
     /// # Returns
     ///
-    /// `true` if the check succeeds or state matches, `false` otherwise.
+    /// `true` when `CONTROL_ATTR_PASSWORD_INPUT` masks user keystrokes.
     #[must_use]
     pub const fn is_password_input(&self) -> bool {
         self.attributes & CONTROL_ATTR_PASSWORD_INPUT != 0
@@ -559,7 +560,7 @@ impl ControlDefinition {
     ///
     /// # Returns
     ///
-    /// `true` if the check succeeds or state matches, `false` otherwise.
+    /// `true` when `CONTROL_ATTR_INTEGER` restricts input to numeric digits.
     #[must_use]
     pub const fn is_integer_only(&self) -> bool {
         self.attributes & CONTROL_ATTR_INTEGER != 0
@@ -768,7 +769,10 @@ mod tests {
         let child = SelectionTreeNode::new("Docs", "Documentation", 5_000_000);
         root.add_child(child);
         assert_eq!(root.children.len(), 1);
-        assert_eq!(root.children[0].feature, "Docs");
+        assert_eq!(
+            root.children.first().map(|v| v.feature.as_str()),
+            Some("Docs")
+        );
     }
 
     /// Tests `VolumeCostEntry` and `ListItem`.

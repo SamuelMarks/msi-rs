@@ -481,6 +481,136 @@ pub fn validate_ice100(db: &LinkedDatabase) -> Option<IceReport> {
     None
 }
 
+/// ICE33: Validates `Class` CLSIDs and warns when COM registration is authored in raw `Registry` rows.
+///
+/// # Arguments
+///
+/// * `db` - In-memory [`LinkedDatabase`] to inspect.
+///
+/// # Returns
+///
+/// `Some(IceReport)` if `Class.CLSID` is malformed or `Registry` contains raw COM CLSID entries.
+#[must_use]
+pub fn validate_ice33(db: &LinkedDatabase) -> Option<IceReport> {
+    for r in db.get_records("Class") {
+        if let Some(FieldValue::String(clsid)) = r.get(0) {
+            if !clsid.starts_with('{') || !clsid.ends_with('}') || clsid.len() != 38 {
+                return Some(
+                    IceReport::error(
+                        "ICE33",
+                        format!("Invalid CLSID format in Class table: '{clsid}'"),
+                    )
+                    .with_table("Class"),
+                );
+            }
+        }
+    }
+
+    for r in db.get_records("Registry") {
+        if let (Some(&FieldValue::Short(root)), Some(FieldValue::String(key))) =
+            (r.get(1), r.get(2))
+        {
+            if (root == 0 && (key.starts_with("CLSID\\") || key.contains("\\InprocServer32")))
+                || (root == 2 && key.starts_with("Software\\Classes\\CLSID\\"))
+            {
+                return Some(
+                    IceReport::warning(
+                        "ICE33",
+                        format!(
+                            "Registry key '{key}' contains COM registration that should be placed in the Class table"
+                        ),
+                    )
+                    .with_table("Registry"),
+                );
+            }
+        }
+    }
+    None
+}
+
+/// Returns all 14 system, COM, MIME, registry, and service [`super::StandardIceRule`] definitions.
+///
+/// # Returns
+///
+/// Registered system/COM/service [`super::StandardIceRule`] list.
+#[must_use]
+pub fn rules() -> Vec<super::StandardIceRule> {
+    use super::{IceCode, StandardIceRule};
+    vec![
+        StandardIceRule::new(
+            IceCode::new(15),
+            "Verifies bidirectional MIME and Extension table references",
+            validate_ice15,
+        ),
+        StandardIceRule::new(
+            IceCode::new(17),
+            "Validates PushButton / Bitmap / Icon control picture payloads",
+            validate_ice17,
+        ),
+        StandardIceRule::new(
+            IceCode::new(32),
+            "Verifies foreign key column widths match referenced primary keys",
+            validate_ice32,
+        ),
+        StandardIceRule::new(
+            IceCode::new(33),
+            "Validates Registry table entries for COM class and ProgID registration",
+            validate_ice33,
+        )
+        .as_core_link_rule(),
+        StandardIceRule::new(
+            IceCode::new(36),
+            "Warns on unused Icon table streams not referenced by Shortcut, Class, or ProgId",
+            validate_ice36,
+        ),
+        StandardIceRule::new(
+            IceCode::new(49),
+            "Verifies default directory / property values fit ANSI codepage constraints",
+            validate_ice49,
+        ),
+        StandardIceRule::new(
+            IceCode::new(50),
+            "Verifies Icon extensions match target Shortcut / ProgId extensions",
+            validate_ice50,
+        ),
+        StandardIceRule::new(
+            IceCode::new(52),
+            "Verifies AppSearch properties are public uppercase identifiers",
+            validate_ice52,
+        ),
+        StandardIceRule::new(
+            IceCode::new(55),
+            "Verifies LockPermissions objects exist and have non-null permissions",
+            validate_ice55,
+        ),
+        StandardIceRule::new(
+            IceCode::new(56),
+            "Verifies Directory hierarchy has a single valid TARGETDIR root",
+            validate_ice56,
+        ),
+        StandardIceRule::new(
+            IceCode::new(65),
+            "Validates Environment table value separator syntax (`[~]`)",
+            validate_ice65,
+        ),
+        StandardIceRule::new(
+            IceCode::new(85),
+            "Validates SourceName column formatting in MoveFile table",
+            validate_ice85,
+        ),
+        StandardIceRule::new(
+            IceCode::new(88),
+            "Validates IniFile and RemoveIniFile DirProperty references",
+            validate_ice88,
+        ),
+        StandardIceRule::new(
+            IceCode::new(100),
+            "Validates ServiceInstall and ServiceControl service configuration",
+            validate_ice100,
+        ),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -615,119 +745,54 @@ mod tests {
         assert!(validate_ice32(&db_empty).is_none());
     }
 
+    /// Tests `ICE36` orphaned `Icon` detection across `Shortcut`, `ProgId`, and `Class` references.
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn test_ice36_orphaned_icon() {
         let mut db = make_test_db();
         db.add_record(
             "Icon",
             Record::with_fields(vec![FieldValue::String("OrphanIcon".to_string())]),
         );
-        db.add_record(
-            "Shortcut",
-            Record::with_fields(vec![
-                FieldValue::String("SC".to_string()),
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::String("UsedIcon".to_string()),
-            ]),
-        );
+        let mut sc_fields = vec![FieldValue::String("SC".to_string())];
+        sc_fields.extend(std::iter::repeat_n(FieldValue::Null, 7));
+        sc_fields.push(FieldValue::String("UsedIcon".to_string()));
+        db.add_record("Shortcut", Record::with_fields(sc_fields));
         assert!(validate_ice36(&db).is_some());
 
-        // Valid reference via Shortcut, ProgId, Class; empty references; non-string records
         let mut db_good = make_test_db();
-        db_good.add_record(
-            "Icon",
-            Record::with_fields(vec![FieldValue::String("IconSC".to_string())]),
-        );
-        db_good.add_record(
-            "Icon",
-            Record::with_fields(vec![FieldValue::String("IconProgId".to_string())]),
-        );
-        db_good.add_record(
-            "Icon",
-            Record::with_fields(vec![FieldValue::String("IconClass".to_string())]),
-        );
+        for icon in ["IconSC", "IconProgId", "IconClass"] {
+            db_good.add_record(
+                "Icon",
+                Record::with_fields(vec![FieldValue::String(icon.to_string())]),
+            );
+        }
         db_good.add_record("Icon", Record::with_fields(vec![FieldValue::Short(1)]));
-        db_good.add_record(
-            "Shortcut",
-            Record::with_fields(vec![
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::String("IconSC".to_string()),
-            ]),
-        );
-        db_good.add_record(
-            "Shortcut",
-            Record::with_fields(vec![
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::String(String::new()), // empty icon
-            ]),
-        );
+
+        for icon in ["IconSC", ""] {
+            let mut f = vec![FieldValue::Null; 8];
+            f.push(FieldValue::String(icon.to_string()));
+            db_good.add_record("Shortcut", Record::with_fields(f));
+        }
         db_good.add_record("Shortcut", Record::with_fields(vec![FieldValue::Short(1)]));
-        db_good.add_record(
-            "ProgId",
-            Record::with_fields(vec![
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::String("IconProgId".to_string()),
-            ]),
-        );
-        db_good.add_record(
-            "ProgId",
-            Record::with_fields(vec![
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::String(String::new()), // empty icon
-            ]),
-        );
+
+        for icon in ["IconProgId", ""] {
+            db_good.add_record(
+                "ProgId",
+                Record::with_fields(vec![
+                    FieldValue::Null,
+                    FieldValue::Null,
+                    FieldValue::Null,
+                    FieldValue::String(icon.to_string()),
+                ]),
+            );
+        }
         db_good.add_record("ProgId", Record::with_fields(vec![FieldValue::Short(1)]));
-        db_good.add_record(
-            "Class",
-            Record::with_fields(vec![
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::String("IconClass".to_string()),
-            ]),
-        );
-        db_good.add_record(
-            "Class",
-            Record::with_fields(vec![
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::String(String::new()), // empty icon
-            ]),
-        );
+
+        for icon in ["IconClass", ""] {
+            let mut f = vec![FieldValue::Null; 7];
+            f.push(FieldValue::String(icon.to_string()));
+            db_good.add_record("Class", Record::with_fields(f));
+        }
         db_good.add_record("Class", Record::with_fields(vec![FieldValue::Short(1)]));
         assert!(validate_ice36(&db_good).is_none());
 

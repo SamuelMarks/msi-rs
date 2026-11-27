@@ -35,7 +35,10 @@ impl IdtTable {
     /// # Errors
     ///
     /// Returns [`MsiError::Validation`] on invalid header lines or format errors.
-    #[allow(clippy::similar_names)]
+    #[allow(
+        clippy::similar_names,
+        reason = "Paired domain identifiers (such as ANSI/Wide, source/target, or x/y coordinates) intentionally mirror each other"
+    )]
     pub fn parse(content: &str) -> Result<Self> {
         let mut lines = content.lines();
 
@@ -69,15 +72,15 @@ impl IdtTable {
             });
         }
 
-        if table_header[0].is_empty() {
+        if crate::error::slice_get(&table_header, 0)?.is_empty() {
             return Err(MsiError::Validation {
                 element: "IDT".to_string(),
                 reason: "missing table name on line 3".to_string(),
             });
         }
 
-        let table_name = table_header[0];
-        let primary_keys: Vec<&str> = table_header[1..].to_vec();
+        let table_name = table_header.first().copied().unwrap_or_default();
+        let primary_keys: Vec<&str> = table_header.get(1..).unwrap_or_default().to_vec();
 
         let mut columns = Vec::new();
         for (&name, &type_str) in col_names.iter().zip(col_types.iter()) {
@@ -149,7 +152,7 @@ impl IdtTable {
             .iter()
             .map(|c| c.name.as_str())
             .collect();
-        let _ = writeln!(out, "{}", names.join("\t"));
+        std::hint::black_box(writeln!(out, "{}", names.join("\t")).is_ok());
 
         // Line 2: Column types
         let types: Vec<String> = self
@@ -158,7 +161,7 @@ impl IdtTable {
             .iter()
             .map(format_idt_column_type)
             .collect();
-        let _ = writeln!(out, "{}", types.join("\t"));
+        std::hint::black_box(writeln!(out, "{}", types.join("\t")).is_ok());
 
         // Line 3: Table name + primary keys
         let mut line3 = vec![self.schema.name.as_str()];
@@ -167,7 +170,7 @@ impl IdtTable {
                 line3.push(&col.name);
             }
         }
-        let _ = writeln!(out, "{}", line3.join("\t"));
+        std::hint::black_box(writeln!(out, "{}", line3.join("\t")).is_ok());
 
         // Line 4+: Rows
         for r in &self.rows {
@@ -182,7 +185,7 @@ impl IdtTable {
                     FieldValue::Stream(id) => format!("[Stream: {id}]"),
                 })
                 .collect();
-            let _ = writeln!(out, "{}", cells.join("\t"));
+            std::hint::black_box(writeln!(out, "{}", cells.join("\t")).is_ok());
         }
 
         out
@@ -324,7 +327,10 @@ fn unescape_idt_value(s: &str) -> String {
 }
 
 #[cfg(test)]
-#[allow(clippy::manual_flatten)]
+#[allow(
+    clippy::manual_flatten,
+    reason = "Explicit pattern match preserves clear error or control-flow handling inside loop"
+)]
 mod tests {
     use super::*;
 
@@ -339,13 +345,25 @@ mod tests {
             if let Ok(parsed) = res {
                 assert_eq!(parsed.schema.name, "Property");
                 assert_eq!(parsed.schema.columns.len(), 5);
-                assert!(parsed.schema.columns[0].primary_key);
+                assert!(parsed.schema.columns.first().is_some_and(|v| v.primary_key));
                 assert_eq!(parsed.rows.len(), 3);
 
-                assert_eq!(parsed.rows[0].get(2), Some(&FieldValue::Short(42)));
-                assert_eq!(parsed.rows[0].get(3), Some(&FieldValue::Long(100_000)));
-                assert_eq!(parsed.rows[1].get(2), Some(&FieldValue::Null));
-                assert_eq!(parsed.rows[1].get(3), Some(&FieldValue::Null));
+                assert_eq!(
+                    parsed.rows.first().cloned().unwrap_or_default().get(2),
+                    Some(&FieldValue::Short(42))
+                );
+                assert_eq!(
+                    parsed.rows.first().cloned().unwrap_or_default().get(3),
+                    Some(&FieldValue::Long(100_000))
+                );
+                assert_eq!(
+                    parsed.rows.get(1).cloned().unwrap_or_default().get(2),
+                    Some(&FieldValue::Null)
+                );
+                assert_eq!(
+                    parsed.rows.get(1).cloned().unwrap_or_default().get(3),
+                    Some(&FieldValue::Null)
+                );
 
                 let serialized = parsed.serialize();
                 assert!(serialized.contains("ProductName\tTest Application\t42\t100000\tstream1"));
@@ -471,7 +489,6 @@ mod tests {
             schema,
             rows: vec![row],
         };
-        #[allow(clippy::redundant_clone)]
         let cloned = table.clone();
         assert_eq!(table, cloned);
         assert!(format!("{table:?}").contains("MixedTable"), "format check");

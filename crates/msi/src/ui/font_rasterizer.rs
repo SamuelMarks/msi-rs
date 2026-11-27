@@ -73,7 +73,7 @@ impl TextStyleDefinition {
     ///
     /// # Returns
     ///
-    /// `true` if the check succeeds or state matches, `false` otherwise.
+    /// `true` when `MSI_TEXT_STYLE_BOLD` is set in `style_bits`.
     #[must_use]
     pub const fn is_bold(&self) -> bool {
         (self.style_bits & MSI_TEXT_STYLE_BOLD) != 0
@@ -83,7 +83,7 @@ impl TextStyleDefinition {
     ///
     /// # Returns
     ///
-    /// `true` if the check succeeds or state matches, `false` otherwise.
+    /// `true` when `MSI_TEXT_STYLE_ITALIC` is set in `style_bits`.
     #[must_use]
     pub const fn is_italic(&self) -> bool {
         (self.style_bits & MSI_TEXT_STYLE_ITALIC) != 0
@@ -93,7 +93,7 @@ impl TextStyleDefinition {
     ///
     /// # Returns
     ///
-    /// `true` if the check succeeds or state matches, `false` otherwise.
+    /// `true` when `MSI_TEXT_STYLE_UNDERLINE` is set in `style_bits`.
     #[must_use]
     pub const fn is_underline(&self) -> bool {
         (self.style_bits & MSI_TEXT_STYLE_UNDERLINE) != 0
@@ -103,7 +103,7 @@ impl TextStyleDefinition {
     ///
     /// # Returns
     ///
-    /// `true` if the check succeeds or state matches, `false` otherwise.
+    /// `true` when `MSI_TEXT_STYLE_STRIKEOUT` is set in `style_bits`.
     #[must_use]
     pub const fn is_strikeout(&self) -> bool {
         (self.style_bits & MSI_TEXT_STYLE_STRIKEOUT) != 0
@@ -152,8 +152,14 @@ impl TextLayoutEngine {
     ///
     /// Tuple of `(total_bounding_rect, glyph_placements)`.
     #[must_use]
-    #[allow(clippy::cast_possible_truncation)]
-    #[allow(clippy::cast_precision_loss)]
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "Bounded binary format or domain value fits within target integer width"
+    )]
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "Approximate floating-point metric or layout ratio tolerates mantissa precision loss"
+    )]
     pub fn layout_text(
         text: &str,
         default_style: &TextStyleDefinition,
@@ -173,36 +179,39 @@ impl TextLayoutEngine {
         let mut i = 0;
 
         while i < chars.len() {
-            let ch = chars[i];
+            let ch = chars.get(i).copied().unwrap_or_default();
 
             // Check for RTF-style tag: {\b ...}, {\i ...}, {\u ...}, etc.
-            if ch == '{' && i + 3 < chars.len() && chars[i + 1] == '\\' {
-                let tag = chars[i + 2];
-                if chars[i + 3] == ' ' {
+            if ch == '{'
+                && i.saturating_add(3) < chars.len()
+                && chars.get(i.saturating_add(1)).copied().unwrap_or_default() == '\\'
+            {
+                let tag = chars.get(i.saturating_add(2)).copied().unwrap_or_default();
+                if chars.get(i.saturating_add(3)).copied().unwrap_or_default() == ' ' {
                     match tag {
                         'b' => current_style.style_bits |= MSI_TEXT_STYLE_BOLD,
                         'i' => current_style.style_bits |= MSI_TEXT_STYLE_ITALIC,
                         'u' => current_style.style_bits |= MSI_TEXT_STYLE_UNDERLINE,
                         _ => {}
                     }
-                    i += 4;
+                    i = i.saturating_add(4);
                     continue;
                 }
             } else if ch == '}' {
                 current_style.style_bits = default_style.style_bits;
-                i += 1;
+                i = i.saturating_add(1);
                 continue;
             }
 
             if ch == '\r' {
-                i += 1;
+                i = i.saturating_add(1);
                 continue;
             }
 
             if ch == '\n' {
                 cur_x = start_x as f32;
                 cur_y += base_line_height;
-                i += 1;
+                i = i.saturating_add(1);
                 continue;
             }
 
@@ -211,7 +220,7 @@ impl TextLayoutEngine {
                 let rel_x = cur_x - start_x as f32;
                 let next_tab = ((rel_x / tab_space).floor() + 1.0) * tab_space;
                 cur_x = start_x as f32 + next_tab;
-                i += 1;
+                i = i.saturating_add(1);
                 continue;
             }
 
@@ -250,7 +259,7 @@ impl TextLayoutEngine {
             if cur_x > max_x_seen {
                 max_x_seen = cur_x;
             }
-            i += 1;
+            i = i.saturating_add(1);
         }
 
         let total_w = (max_x_seen - start_x as f32).max(0.0).ceil() as i32;
@@ -265,24 +274,38 @@ impl TextLayoutEngine {
 ///
 /// # Arguments
 ///
-/// * `bg` - The bg value.
-/// * `fg` - The fg value.
-/// * `alpha_coverage` - The alpha coverage value.
+/// * `bg` - Existing destination background pixel color.
+/// * `fg` - Incoming foreground glyph or stroke color.
+/// * `alpha_coverage` - Subpixel coverage opacity (`0..=255`).
 ///
 /// # Returns
 ///
-/// Computed `Color32` value.
+/// Composited [`Color32`] pixel value.
 #[inline]
 #[must_use]
-#[allow(clippy::cast_possible_truncation)]
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "Bounded binary format or domain value fits within target integer width"
+)]
 pub fn blend_pixel(bg: Color32, fg: Color32, alpha_coverage: u8) -> Color32 {
-    let a = u16::from(alpha_coverage) * u16::from(fg.a) / 255;
-    let inv_a = 255 - a;
+    let a = u16::from(alpha_coverage).saturating_mul(u16::from(fg.a)) / 255;
+    let inv_a = 255_u16.saturating_sub(a);
 
-    let r = ((u16::from(fg.r) * a + u16::from(bg.r) * inv_a) / 255) as u8;
-    let g = ((u16::from(fg.g) * a + u16::from(bg.g) * inv_a) / 255) as u8;
-    let b = ((u16::from(fg.b) * a + u16::from(bg.b) * inv_a) / 255) as u8;
-    let out_a = ((a + u16::from(bg.a) * inv_a / 255).min(255)) as u8;
+    let r = (u16::from(fg.r)
+        .saturating_mul(a)
+        .saturating_add(u16::from(bg.r).saturating_mul(inv_a))
+        / 255) as u8;
+    let g = (u16::from(fg.g)
+        .saturating_mul(a)
+        .saturating_add(u16::from(bg.g).saturating_mul(inv_a))
+        / 255) as u8;
+    let b = (u16::from(fg.b)
+        .saturating_mul(a)
+        .saturating_add(u16::from(bg.b).saturating_mul(inv_a))
+        / 255) as u8;
+    let out_a = (a
+        .saturating_add(u16::from(bg.a).saturating_mul(inv_a) / 255)
+        .min(255)) as u8;
 
     Color32::from_rgba(r, g, b, out_a)
 }
@@ -304,7 +327,7 @@ pub fn strip_accelerator(text: &str) -> String {
         if c == '&' {
             if let Some(&next_c) = chars.peek() {
                 out.push(next_c);
-                let _ = chars.next();
+                chars.next();
             }
         } else {
             out.push(c);
@@ -330,7 +353,7 @@ pub fn strip_wix_font_tags(text: &str) -> (String, bool, Option<f32>) {
     if let Some(after_open) = trimmed.strip_prefix(r"{\") {
         if let Some(end_brace) = after_open.find('}') {
             let tag = &after_open[..end_brace];
-            let rest = &after_open[end_brace + 1..];
+            let rest = &after_open[end_brace.saturating_add(1)..];
             let is_bigger = tag.contains("Bigger");
             let is_title = tag.contains("Title");
             let is_bold = is_bigger || is_title || tag.contains("Bold");
@@ -345,6 +368,56 @@ pub fn strip_wix_font_tags(text: &str) -> (String, bool, Option<f32>) {
         }
     }
     (text.to_string(), false, None)
+}
+
+/// Consumes a single RTF backslash control sequence starting at `chars[i] == '\\'`.
+///
+/// # Arguments
+///
+/// * `chars` - RTF source characters.
+/// * `i` - Index of the leading `\` character.
+/// * `out` - Destination plaintext buffer.
+///
+/// # Returns
+///
+/// Next character index after the consumed control word or escaped symbol.
+fn consume_rtf_control_sequence(chars: &[char], i: usize, out: &mut String) -> usize {
+    if i.saturating_add(1) >= chars.len() {
+        return i.saturating_add(1);
+    }
+    let next_c = chars.get(i.saturating_add(1)).copied().unwrap_or_default();
+    if matches!(next_c, '\\' | '{' | '}') {
+        out.push(next_c);
+        return i.saturating_add(2);
+    }
+    let mut j = i.saturating_add(1);
+    while j < chars.len()
+        && chars
+            .get(j)
+            .copied()
+            .unwrap_or_default()
+            .is_ascii_alphabetic()
+    {
+        j = j.saturating_add(1);
+    }
+    let word: String = chars
+        .get(i.saturating_add(1)..j)
+        .unwrap_or_default()
+        .iter()
+        .collect();
+    while j < chars.len()
+        && (chars.get(j).copied().unwrap_or_default().is_ascii_digit()
+            || chars.get(j).copied().unwrap_or_default() == '-')
+    {
+        j = j.saturating_add(1);
+    }
+    if j < chars.len() && chars.get(j).copied().unwrap_or_default() == ' ' {
+        j = j.saturating_add(1);
+    }
+    if matches!(word.as_str(), "par" | "line") {
+        out.push('\n');
+    }
+    j.max(i.saturating_add(1))
 }
 
 /// Converts Rich Text Format (`{\rtf1...}`) strings into multi-line plain text.
@@ -372,18 +445,31 @@ pub fn strip_rtf_to_plaintext(text: &str) -> String {
     let mut skip_group_depth: Option<i32> = None;
 
     while i < chars.len() {
-        let ch = chars[i];
+        let ch = chars.get(i).copied().unwrap_or_default();
         if ch == '{' {
-            brace_depth += 1;
-            if skip_group_depth.is_none() && i + 1 < chars.len() && chars[i + 1] == '\\' {
-                let mut j = i + 2;
-                if j < chars.len() && chars[j] == '*' {
+            brace_depth = brace_depth.saturating_add(1);
+            if skip_group_depth.is_none()
+                && i.saturating_add(1) < chars.len()
+                && chars.get(i.saturating_add(1)).copied().unwrap_or_default() == '\\'
+            {
+                let mut j = i.saturating_add(2);
+                if j < chars.len() && chars.get(j).copied().unwrap_or_default() == '*' {
                     skip_group_depth = Some(brace_depth);
                 } else {
-                    while j < chars.len() && chars[j].is_ascii_alphabetic() {
-                        j += 1;
+                    while j < chars.len()
+                        && chars
+                            .get(j)
+                            .copied()
+                            .unwrap_or_default()
+                            .is_ascii_alphabetic()
+                    {
+                        j = j.saturating_add(1);
                     }
-                    let word: String = chars[i + 2..j].iter().collect();
+                    let word: String = chars
+                        .get(i.saturating_add(2)..j)
+                        .unwrap_or_default()
+                        .iter()
+                        .collect();
                     if matches!(
                         word.as_str(),
                         "fonttbl" | "colortbl" | "stylesheet" | "info" | "pict"
@@ -392,53 +478,29 @@ pub fn strip_rtf_to_plaintext(text: &str) -> String {
                     }
                 }
             }
-            i += 1;
+            i = i.saturating_add(1);
             continue;
         }
         if ch == '}' {
             if skip_group_depth == Some(brace_depth) {
                 skip_group_depth = None;
             }
-            brace_depth = (brace_depth - 1).max(0);
-            i += 1;
+            brace_depth = brace_depth.saturating_sub(1).max(0);
+            i = i.saturating_add(1);
             continue;
         }
         if skip_group_depth.is_some() {
-            i += 1;
+            i = i.saturating_add(1);
             continue;
         }
         if ch == '\\' {
-            if i + 1 < chars.len() {
-                let next_c = chars[i + 1];
-                if matches!(next_c, '\\' | '{' | '}') {
-                    out.push(next_c);
-                    i += 2;
-                    continue;
-                }
-                let mut j = i + 1;
-                while j < chars.len() && chars[j].is_ascii_alphabetic() {
-                    j += 1;
-                }
-                let word: String = chars[i + 1..j].iter().collect();
-                while j < chars.len() && (chars[j].is_ascii_digit() || chars[j] == '-') {
-                    j += 1;
-                }
-                if j < chars.len() && chars[j] == ' ' {
-                    j += 1;
-                }
-                if matches!(word.as_str(), "par" | "line") {
-                    out.push('\n');
-                }
-                i = j.max(i + 1);
-                continue;
-            }
-            i += 1;
+            i = consume_rtf_control_sequence(&chars, i, &mut out);
             continue;
         }
         if ch != '\r' && ch != '\n' {
             out.push(ch);
         }
-        i += 1;
+        i = i.saturating_add(1);
     }
 
     out.trim().to_string()
@@ -509,7 +571,7 @@ const fn get_punctuation_glyph_8x8(ch: char) -> [u8; 8] {
 ///
 /// # Returns
 ///
-/// Computed `[u8` value.
+/// 8-row monochrome bitmap array (`[u8; 8]`, MSB left-most pixel per row).
 #[must_use]
 pub const fn get_glyph_bitmap_8x8(ch: char) -> [u8; 8] {
     match ch {
@@ -611,8 +673,14 @@ impl GlyphCache {
     ///
     /// The 8x8 byte pattern.
     #[must_use]
-    #[allow(clippy::cast_possible_truncation)]
-    #[allow(clippy::cast_sign_loss)]
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "Bounded binary format or domain value fits within target integer width"
+    )]
+    #[allow(
+        clippy::cast_sign_loss,
+        reason = "Bitwise representation or verified non-negative value intentionally reinterpreted as unsigned"
+    )]
     pub fn get_or_rasterize(&mut self, ch: char, style: &TextStyleDefinition) -> [u8; 8] {
         let size_pt = style.size.round() as u16;
         let key = (ch, size_pt, style.is_bold(), style.is_italic());
@@ -631,7 +699,7 @@ impl GlyphCache {
     ///
     /// # Returns
     ///
-    /// Computed `usize` numeric result or status code.
+    /// Count of rasterized `(char, style)` glyph entries currently stored in the cache.
     #[must_use]
     pub fn len(&self) -> usize {
         self.cache.len()
@@ -641,7 +709,7 @@ impl GlyphCache {
     ///
     /// # Returns
     ///
-    /// `true` if the check succeeds or state matches, `false` otherwise.
+    /// `true` when no rasterized glyph bitmaps are currently cached.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.cache.is_empty()
@@ -659,10 +727,22 @@ impl FontVectorRasterizer {
     ///
     /// * `buffer` - Canvas buffer.
     /// * `glyph` - Positioned glyph instruction.
-    #[allow(clippy::cast_possible_truncation)]
-    #[allow(clippy::cast_sign_loss)]
-    #[allow(clippy::cast_precision_loss)]
-    #[allow(clippy::similar_names)]
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "Bounded binary format or domain value fits within target integer width"
+    )]
+    #[allow(
+        clippy::cast_sign_loss,
+        reason = "Bitwise representation or verified non-negative value intentionally reinterpreted as unsigned"
+    )]
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "Approximate floating-point metric or layout ratio tolerates mantissa precision loss"
+    )]
+    #[allow(
+        clippy::similar_names,
+        reason = "Paired domain identifiers (such as ANSI/Wide, source/target, or x/y coordinates) intentionally mirror each other"
+    )]
     pub fn render_glyph(buffer: &mut SoftwareBuffer, glyph: &PlacedGlyph) {
         let bitmap = get_glyph_bitmap_8x8(glyph.ch);
         let scale = (glyph.style.size / 8.0).max(1.0);
@@ -693,9 +773,15 @@ impl FontVectorRasterizer {
 
                     for py in y0..y1 {
                         for px in x0..x1 {
-                            let idx = (py as usize) * (buffer.width as usize) + (px as usize);
-                            let bg = buffer.pixels[idx];
-                            buffer.pixels[idx] = blend_pixel(bg, glyph.style.color, 240);
+                            let idx = (py as usize)
+                                .saturating_mul(buffer.width as usize)
+                                .saturating_add(px as usize);
+                            let bg = buffer.pixels.get(idx).copied().unwrap_or_default();
+                            crate::error::slice_set(
+                                buffer.pixels.as_mut(),
+                                idx,
+                                blend_pixel(bg, glyph.style.color, 240),
+                            );
                         }
                     }
                 }
@@ -899,6 +985,15 @@ mod tests {
         assert_eq!(trailing_bs, "Test");
         let lone_bs = strip_rtf_to_plaintext(r"{\rtf1 A\.B}");
         assert_eq!(lone_bs, "A.B");
+        assert_eq!(strip_rtf_to_plaintext(r"{\rtf1 {"), "");
+        assert_eq!(
+            strip_rtf_to_plaintext(r"{\rtf1 {plain text}}"),
+            "plain text"
+        );
+        assert_eq!(strip_rtf_to_plaintext(r"{\rtf1 {\"), "");
+        assert_eq!(strip_rtf_to_plaintext(r"{\rtf1 {\fonttbl"), "");
+        assert_eq!(strip_rtf_to_plaintext(r"{\rtf1 \par"), "");
+        assert_eq!(strip_rtf_to_plaintext(r"{\rtf1 \fs24"), "");
     }
 
     #[test]

@@ -49,24 +49,36 @@ fn make_temp_dir(suffix: &str) -> Result<PathBuf> {
 /// Byte vector containing the synthetic PE image.
 fn make_synthetic_pe(machine: u16, is_pe32_plus: bool, is_clr: bool) -> Vec<u8> {
     let mut pe = vec![0u8; 512];
-    pe[0..2].copy_from_slice(b"MZ");
-    pe[0x3C..0x40].copy_from_slice(&0x40u32.to_le_bytes());
-    pe[0x40..0x44].copy_from_slice(b"PE\0\0");
-    pe[0x44..0x46].copy_from_slice(&machine.to_le_bytes());
-    pe[0x46..0x48].copy_from_slice(&0u16.to_le_bytes());
-    pe[0x54..0x56].copy_from_slice(&240u16.to_le_bytes());
-    let opt_off = 0x58;
+    msi::slice_copy(&mut pe, 0..2, b"MZ");
+    msi::slice_copy(&mut pe, 0x3C..0x40, &0x40u32.to_le_bytes());
+    msi::slice_copy(&mut pe, 0x40..0x44, b"PE\0\0");
+    msi::slice_copy(&mut pe, 0x44..0x46, &machine.to_le_bytes());
+    msi::slice_copy(&mut pe, 0x46..0x48, &0u16.to_le_bytes());
+    msi::slice_copy(&mut pe, 0x54..0x56, &240u16.to_le_bytes());
+    let opt_off: usize = 0x58;
     let magic: u16 = if is_pe32_plus { 0x020B } else { 0x010B };
-    pe[opt_off..opt_off + 2].copy_from_slice(&magic.to_le_bytes());
+    msi::slice_copy(
+        &mut pe,
+        opt_off..opt_off.saturating_add(2),
+        &magic.to_le_bytes(),
+    );
     if is_clr {
         let data_dirs = if is_pe32_plus {
-            opt_off + 112
+            opt_off.saturating_add(112)
         } else {
-            opt_off + 96
+            opt_off.saturating_add(96)
         };
-        let clr_off = data_dirs + 14 * 8;
-        pe[clr_off..clr_off + 4].copy_from_slice(&0x2000u32.to_le_bytes());
-        pe[clr_off + 4..clr_off + 8].copy_from_slice(&72u32.to_le_bytes());
+        let clr_off = data_dirs.saturating_add(14 * 8);
+        msi::slice_copy(
+            &mut pe,
+            clr_off..clr_off.saturating_add(4),
+            &0x2000u32.to_le_bytes(),
+        );
+        msi::slice_copy(
+            &mut pe,
+            clr_off.saturating_add(4)..clr_off.saturating_add(8),
+            &72u32.to_le_bytes(),
+        );
     }
     pe
 }
@@ -93,45 +105,50 @@ fn write_synthetic_pe(path: &Path, machine: u16, is_pe32_plus: bool, is_clr: boo
     Ok(())
 }
 
-/// Builds and verifies a single architecture entry in the `PackageBuilder` matrix.
+/// Expected architectural metadata for a `PackageBuilder` matrix test case.
+struct BuilderArchCase<'a> {
+    /// Target processor architecture.
+    arch: Architecture,
+    /// Expected `PID_TEMPLATE` summary value.
+    expected_template: &'a str,
+    /// Expected 32-bit / 64-bit / neutral classification.
+    expected_bitness: Bitness,
+    /// Expected minimum `PID_PAGECOUNT` installer version.
+    expected_min_ver: i32,
+    /// Expected default component attribute bitmask.
+    expected_comp_attr: i16,
+    /// Expected `ProgramFiles` standard directory identifier.
+    expected_pf: &'a str,
+}
+
+/// Verifies building, saving, and reopening a package for a single [`BuilderArchCase`].
 ///
 /// # Arguments
 ///
-/// * `temp_dir` - Temporary output directory.
-/// * `arch` - Target [`Architecture`].
-/// * `expected_template` - Expected `PID_TEMPLATE` string.
-/// * `expected_bitness` - Expected [`Bitness`].
-/// * `expected_min_ver` - Expected `PID_PAGECOUNT` installer version.
-/// * `expected_comp_attr` - Expected default component attribute bitflag.
-/// * `expected_pf` - Expected standard `ProgramFiles` directory identifier.
+/// * `temp_dir` - Temporary working directory.
+/// * `case` - Expected architecture parameters and summary outputs.
 ///
 /// # Returns
 ///
-/// `Ok(())` on success.
+/// `Ok(())` when all assertions hold.
 ///
 /// # Errors
 ///
 /// Returns [`msi::MsiError`] if building, saving, or reopening fails.
-#[allow(clippy::too_many_arguments)]
-fn verify_builder_architecture_entry(
-    temp_dir: &Path,
-    arch: Architecture,
-    expected_template: &str,
-    expected_bitness: Bitness,
-    expected_min_ver: i32,
-    expected_comp_attr: i16,
-    expected_pf: &str,
-) -> Result<()> {
-    assert_eq!(arch.bitness(), expected_bitness);
-    assert_eq!(arch.default_program_files_folder_id(), expected_pf);
+fn verify_builder_architecture_entry(temp_dir: &Path, case: &BuilderArchCase<'_>) -> Result<()> {
+    msi::check_eq!(case.arch.bitness(), case.expected_bitness);
+    msi::check_eq!(
+        case.arch.default_program_files_folder_id(),
+        case.expected_pf
+    );
 
-    let msi_path = temp_dir.join(format!("pkg_{}.msi", arch.as_wix_str()));
+    let msi_path = temp_dir.join(format!("pkg_{}.msi", case.arch.as_wix_str()));
     let pkg = Package::builder()
-        .product_name(format!("App_{}", arch.as_wix_str()))
+        .product_name(format!("App_{}", case.arch.as_wix_str()))
         .manufacturer("Acme Corp")
         .version(ProductVersion::new(1, 2, 3))
         .product_code("{11111111-2222-3333-4444-555555555555}")
-        .architecture(arch)
+        .architecture(case.arch)
         .installer_version(200)
         .add_directory(DirectoryRow {
             directory: DirectoryId::new("TARGETDIR")?,
@@ -139,14 +156,14 @@ fn verify_builder_architecture_entry(
             default_dir: "SourceDir".to_string(),
         })
         .add_directory(DirectoryRow {
-            directory: DirectoryId::new(expected_pf)?,
+            directory: DirectoryId::new(case.expected_pf)?,
             directory_parent: Some(DirectoryId::new("TARGETDIR")?),
             default_dir: "PFiles".to_string(),
         })
         .add_component_with_bitness(
             "MainComp",
             "*",
-            expected_pf,
+            case.expected_pf,
             ComponentBitnessRule::Default,
             0,
             None,
@@ -175,24 +192,33 @@ fn verify_builder_architecture_entry(
     pkg.save(&msi_path)?;
 
     let reopened = Package::open(&msi_path)?;
-    assert_eq!(
+    msi::check_eq!(
         reopened.summary_info().template.as_deref(),
-        Some(expected_template)
+        Some(case.expected_template)
     );
-    assert_eq!(
+    msi::check_eq!(
         reopened.summary_info().template_summary(),
-        Some(TemplateSummary::new(arch, vec![1033]))
+        Some(TemplateSummary::new(case.arch, vec![1033]))
     );
-    assert_eq!(reopened.summary_info().page_count, Some(expected_min_ver));
+    msi::check_eq!(
+        reopened.summary_info().page_count,
+        Some(case.expected_min_ver)
+    );
 
     let comps = reopened.database().get_records("Component");
-    assert_eq!(comps.len(), 3);
-    assert_eq!(
-        comps[0].get(3),
-        Some(&FieldValue::Short(expected_comp_attr))
+    msi::check_eq!(comps.len(), 3);
+    msi::check_eq!(
+        msi::slice_get(comps, 0)?.get(3),
+        Some(&FieldValue::Short(case.expected_comp_attr))
     );
-    assert_eq!(comps[1].get(3), Some(&FieldValue::Short(0)));
-    assert_eq!(comps[2].get(3), Some(&FieldValue::Short(0x0100)));
+    msi::check_eq!(
+        msi::slice_get(comps, 1)?.get(3),
+        Some(&FieldValue::Short(0))
+    );
+    msi::check_eq!(
+        msi::slice_get(comps, 2)?.get(3),
+        Some(&FieldValue::Short(0x0100))
+    );
     Ok(())
 }
 
@@ -259,11 +285,37 @@ fn test_package_builder_all_architectures_matrix() -> Result<()> {
     ];
 
     for (arch, tmpl, bitness, min_ver, comp_attr, pf) in matrix {
-        verify_builder_architecture_entry(&temp_dir, arch, tmpl, bitness, min_ver, comp_attr, pf)?;
+        verify_builder_architecture_entry(
+            &temp_dir,
+            &BuilderArchCase {
+                arch,
+                expected_template: tmpl,
+                expected_bitness: bitness,
+                expected_min_ver: min_ver,
+                expected_comp_attr: comp_attr,
+                expected_pf: pf,
+            },
+        )?;
     }
 
-    let _ = fs::remove_dir_all(&temp_dir);
+    drop(fs::remove_dir_all(&temp_dir));
     Ok(())
+}
+
+/// Expected `Candle` + `Light` build outputs for a single `-arch` invocation.
+struct CandleArchCase<'a> {
+    /// `-arch` CLI flag value.
+    arch_flag: &'a str,
+    /// Expected expanded `ProductName`.
+    expected_name: &'a str,
+    /// Expected `ARCH_FLAVOR` property value.
+    expected_flavor: &'a str,
+    /// Expected `PID_TEMPLATE` summary value.
+    expected_template: &'a str,
+    /// Expected standard `ProgramFiles` directory ID.
+    expected_pf: &'a str,
+    /// Expected `CompDefault` component attributes.
+    expected_attr: i16,
 }
 
 /// Verifies a single `Candle` + `Light` cross-architecture build and `.wixobj` persistence case.
@@ -272,12 +324,7 @@ fn test_package_builder_all_architectures_matrix() -> Result<()> {
 ///
 /// * `temp_dir` - Temporary directory.
 /// * `wxs_path` - Path to `.wxs` source file.
-/// * `arch_flag` - `-arch` flag passed to `CandleOptions`.
-/// * `expected_name` - Expected `ProductName`.
-/// * `expected_flavor` - Expected `ARCH_FLAVOR` property value.
-/// * `expected_template` - Expected `PID_TEMPLATE` string.
-/// * `expected_pf` - Expected standard `ProgramFiles` directory ID.
-/// * `expected_attr` - Expected `CompDefault` attributes.
+/// * `case` - Expected architecture compiler/linker outputs.
 ///
 /// # Returns
 ///
@@ -286,29 +333,23 @@ fn test_package_builder_all_architectures_matrix() -> Result<()> {
 /// # Errors
 ///
 /// Returns [`msi::MsiError`] if compilation, linking, or verification fails.
-#[allow(clippy::too_many_arguments)]
 fn verify_candle_light_arch_case(
     temp_dir: &Path,
     wxs_path: &Path,
-    arch_flag: &str,
-    expected_name: &str,
-    expected_flavor: &str,
-    expected_template: &str,
-    expected_pf: &str,
-    expected_attr: i16,
+    case: &CandleArchCase<'_>,
 ) -> Result<()> {
-    let wixobj_path = temp_dir.join(format!("out_{arch_flag}.wixobj"));
-    let msi_path = temp_dir.join(format!("out_{arch_flag}.msi"));
+    let wixobj_path = temp_dir.join(format!("out_{}.wixobj", case.arch_flag));
+    let msi_path = temp_dir.join(format!("out_{}.msi", case.arch_flag));
 
     let candle = CandleOptions::parse(&[
         "-arch".to_string(),
-        arch_flag.to_string(),
+        case.arch_flag.to_string(),
         "-out".to_string(),
         wixobj_path.to_string_lossy().to_string(),
         wxs_path.to_string_lossy().to_string(),
     ])?;
     let candle_outs = candle.execute()?;
-    assert_eq!(candle_outs, vec![wixobj_path.clone()]);
+    msi::check_eq!(candle_outs, vec![wixobj_path.clone()]);
 
     let light = LightOptions::parse(&[
         "-out".to_string(),
@@ -316,31 +357,31 @@ fn verify_candle_light_arch_case(
         wixobj_path.to_string_lossy().to_string(),
     ])?;
     let linked_msi = light.execute()?;
-    assert_eq!(linked_msi, msi_path);
+    msi::check_eq!(linked_msi, msi_path);
 
     let pkg = Package::open(&msi_path)?;
-    assert_eq!(pkg.metadata().product_name(), expected_name);
-    assert_eq!(
+    msi::check_eq!(pkg.metadata().product_name(), case.expected_name);
+    msi::check_eq!(
         pkg.summary_info().template.as_deref(),
-        Some(expected_template)
+        Some(case.expected_template)
     );
 
     let props = pkg.database().get_records("Property");
-    assert!(props.iter().any(|r| {
+    msi::check!(props.iter().any(|r| {
         r.get(0) == Some(&FieldValue::String("ARCH_FLAVOR".to_string()))
-            && r.get(1) == Some(&FieldValue::String(expected_flavor.to_string()))
+            && r.get(1) == Some(&FieldValue::String(case.expected_flavor.to_string()))
     }));
 
     let dirs = pkg.database().get_records("Directory");
-    assert!(dirs
+    msi::check!(dirs
         .iter()
-        .any(|r| r.get(0) == Some(&FieldValue::String(expected_pf.to_string()))));
+        .any(|r| r.get(0) == Some(&FieldValue::String(case.expected_pf.to_string()))));
 
     for c in pkg.database().get_records("Component") {
         if c.get(0) == Some(&FieldValue::String("CompDefault".to_string())) {
-            assert_eq!(c.get(3), Some(&FieldValue::Short(expected_attr)));
+            msi::check_eq!(c.get(3), Some(&FieldValue::Short(case.expected_attr)));
         } else if c.get(0) == Some(&FieldValue::String("CompAlways32".to_string())) {
-            assert_eq!(c.get(3), Some(&FieldValue::Short(0)));
+            msi::check_eq!(c.get(3), Some(&FieldValue::Short(0)));
         }
     }
     Ok(())
@@ -427,16 +468,18 @@ fn test_wix_conditional_buildarch_and_wixobj_persistence() -> Result<()> {
         verify_candle_light_arch_case(
             &temp_dir,
             &wxs_path,
-            arch_flag,
-            expected_name,
-            expected_flavor,
-            expected_template,
-            expected_pf,
-            expected_attr,
+            &CandleArchCase {
+                arch_flag,
+                expected_name,
+                expected_flavor,
+                expected_template,
+                expected_pf,
+                expected_attr,
+            },
         )?;
     }
 
-    let _ = fs::remove_dir_all(&temp_dir);
+    drop(fs::remove_dir_all(&temp_dir));
     Ok(())
 }
 
@@ -491,12 +534,12 @@ fn test_pe_payload_binding_and_ice80_enforcement() -> Result<()> {
     };
     opts_valid.execute()?;
     let pkg_arm64 = Package::open(&valid_arm64_msi)?;
-    assert_eq!(
+    msi::check_eq!(
         pkg_arm64.summary_info().template.as_deref(),
         Some("Arm64;1033")
     );
     let asm_names = pkg_arm64.database().get_records("MsiAssemblyName");
-    assert!(asm_names.iter().any(|r| {
+    msi::check!(asm_names.iter().any(|r| {
         r.get(1) == Some(&FieldValue::String("processorArchitecture".to_string()))
             && r.get(2) == Some(&FieldValue::String("arm64".to_string()))
     }));
@@ -532,9 +575,9 @@ fn test_pe_payload_binding_and_ice80_enforcement() -> Result<()> {
         arch: Some("x86".to_string()),
         ..WixBuildOptions::new()
     };
-    assert!(opts_invalid.execute().is_err());
+    msi::check!(opts_invalid.execute().is_err());
 
-    let _ = fs::remove_dir_all(&temp_dir);
+    drop(fs::remove_dir_all(&temp_dir));
     Ok(())
 }
 
@@ -595,7 +638,7 @@ fn test_simulated_cross_architecture_installation() -> Result<()> {
     let mut disp_32 = ActionDispatcher::new(&mut tx_32);
     let seq = SequenceName("InstallExecuteSequence".to_string());
     let status_32 = disp_32.execute_sequence(&seq)?;
-    assert_eq!(status_32, ActionStatus::Failure);
+    msi::check_eq!(status_32, ActionStatus::Failure);
 
     // 2. Simulate installing on a 64-bit target OS (VersionNT64 = 603) + directory resolution
     let mut ctx_64 = EvaluationContext::new();
@@ -608,12 +651,12 @@ fn test_simulated_cross_architecture_installation() -> Result<()> {
     {
         let mut disp_64 = ActionDispatcher::new(&mut tx_64);
         let status = disp_64.execute_sequence(&seq)?;
-        assert_eq!(status, ActionStatus::Success);
+        msi::check_eq!(status, ActionStatus::Success);
     }
     let tx_prep = tx_64.prepare()?;
     let resolved_dir = tx_prep.context().get_property("INSTALLFOLDER");
-    assert!(resolved_dir.unwrap_or_default().contains("Sim64App"));
+    msi::check!(resolved_dir.unwrap_or_default().contains("Sim64App"));
 
-    let _ = fs::remove_dir_all(&temp_dir);
+    drop(fs::remove_dir_all(&temp_dir));
     Ok(())
 }

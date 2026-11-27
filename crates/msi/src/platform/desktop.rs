@@ -5,7 +5,10 @@
 //! - Generates macOS Application Bundles (`<Product>.app/Contents/Info.plist`) with executable structure.
 //! - Provides commands for cache updates (`update-desktop-database`, `gtk-update-icon-cache`, `lsregister`).
 
-#[allow(unused_imports)]
+#[allow(
+    unused_imports,
+    reason = "Shared submodule preamble imports common symbols across split implementation/test files"
+)]
 use crate::error::MsiError;
 use crate::error::Result;
 use std::path::{Path, PathBuf};
@@ -72,7 +75,7 @@ impl XdgDesktopEntry {
     ///
     /// # Arguments
     ///
-    /// * `terminal` - The terminal value.
+    /// * `terminal` - `true` if the application must be launched inside a terminal emulator.
     ///
     /// # Returns
     ///
@@ -87,7 +90,7 @@ impl XdgDesktopEntry {
     ///
     /// # Arguments
     ///
-    /// * `cat` - The cat value.
+    /// * `cat` - `FreeDesktop` menu category name (e.g., `"Development"`).
     ///
     /// # Returns
     ///
@@ -102,7 +105,7 @@ impl XdgDesktopEntry {
     ///
     /// # Arguments
     ///
-    /// * `mime` - The mime value.
+    /// * `mime` - MIME media type handled by the application (e.g., `"text/plain"`).
     ///
     /// # Returns
     ///
@@ -117,7 +120,7 @@ impl XdgDesktopEntry {
     ///
     /// # Arguments
     ///
-    /// * `comment` - The comment value.
+    /// * `comment` - Tooltip or short description shown in desktop application launchers.
     ///
     /// # Returns
     ///
@@ -136,7 +139,7 @@ impl XdgDesktopEntry {
     ///
     /// # Returns
     ///
-    /// Computed `PathBuf` value.
+    /// Target `.desktop` file path in the system or user applications directory.
     #[must_use]
     pub fn destination_path(&self, is_system: bool) -> PathBuf {
         let slug = self.name.to_ascii_lowercase().replace(' ', "-");
@@ -154,7 +157,10 @@ impl XdgDesktopEntry {
     ///
     /// File content string.
     #[must_use]
-    #[allow(clippy::format_push_string)]
+    #[allow(
+        clippy::format_push_string,
+        reason = "Incremental formatted string construction prioritizes readability over Write::write_fmt"
+    )]
     pub fn generate_desktop_file(&self) -> String {
         let mut out = String::new();
         out.push_str(
@@ -216,7 +222,7 @@ impl XdgDesktopEntry {
     ///
     /// # Returns
     ///
-    /// Computed `PathBuf` value.
+    /// System-wide XDG applications directory (`/usr/share/applications`).
     #[must_use]
     pub fn system_applications_dir() -> PathBuf {
         PathBuf::from("/usr/share/applications")
@@ -226,7 +232,7 @@ impl XdgDesktopEntry {
     ///
     /// # Returns
     ///
-    /// Computed `PathBuf` value.
+    /// Per-user XDG applications directory (`~/.local/share/applications`).
     #[must_use]
     pub fn user_applications_dir() -> PathBuf {
         PathBuf::from("~/.local/share/applications")
@@ -325,7 +331,7 @@ impl MacOsAppBundle {
     ///
     /// # Returns
     ///
-    /// The resolved or formatted string value.
+    /// Directory name of the macOS application bundle ending in `.app`.
     #[must_use]
     pub fn bundle_dir_name(&self) -> String {
         format!("{}.app", self.product_name)
@@ -350,7 +356,10 @@ impl MacOsAppBundle {
     ///
     /// XML string.
     #[must_use]
-    #[allow(clippy::format_push_string)]
+    #[allow(
+        clippy::format_push_string,
+        reason = "Incremental formatted string construction prioritizes readability over Write::write_fmt"
+    )]
     pub fn generate_info_plist(&self) -> String {
         let mut out = String::new();
         out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
@@ -457,20 +466,20 @@ impl MacOsAppBundle {
             },
             PathBuf::from,
         );
-        let _ = std::fs::create_dir_all(&app_dir);
+        std::fs::create_dir_all(&app_dir)?;
         let link_target = app_dir.join(name);
         #[cfg(unix)]
         {
             if link_target.is_symlink() || link_target.is_file() {
-                let _ = std::fs::remove_file(&link_target);
+                drop(std::fs::remove_file(&link_target));
             } else if link_target.is_dir() {
-                let _ = std::fs::remove_dir_all(&link_target);
+                drop(std::fs::remove_dir_all(&link_target));
             }
             std::os::unix::fs::symlink(bundle_path, &link_target)?;
         }
         #[cfg(not(unix))]
         {
-            let _ = (bundle_path, &link_target);
+            std::hint::black_box(&((bundle_path, &link_target)));
         }
         Ok(link_target)
     }
@@ -697,7 +706,7 @@ impl Win32ShellLink {
     /// # Arguments
     ///
     /// * `s` - Input string slice to parse or transform.
-    /// * `buf` - The buf value.
+    /// * `buf` - Output byte buffer receiving the length-prefixed UTF-16LE string.
     fn encode_string_data(s: &str, buf: &mut Vec<u8>) {
         let utf16: Vec<u16> = s.encode_utf16().collect();
         let len = u16::try_from(utf16.len()).unwrap_or(u16::MAX);
@@ -797,15 +806,106 @@ mod tests {
         assert_eq!(&bundle, &bundle.clone());
         assert!(!format!("{bundle:?}").is_empty(), "format check");
     }
-    #[allow(clippy::cognitive_complexity)]
+
+    /// Exercises `MacOsAppBundle::create_applications_symlink` across existing, dangling, and default targets.
+    fn assert_macos_app_bundle_symlinks(temp_dir: &Path) {
+        let app_test_dir = temp_dir.join("Applications");
+        std::env::set_var("MSI_APPLICATIONS_DIR", &app_test_dir);
+
+        let mock_bundle = temp_dir.join("MyStudio.app");
+        assert!(std::fs::create_dir_all(&mock_bundle).is_ok());
+
+        let target1 = app_test_dir.join("MyStudioLink.app");
+        assert_eq!(
+            MacOsAppBundle::create_applications_symlink(&mock_bundle, Some("MyStudioLink.app"))
+                .as_ref(),
+            Ok(&target1)
+        );
+        assert!(MacOsAppBundle::create_applications_symlink(
+            &mock_bundle,
+            Some("MyStudioLink.app")
+        )
+        .is_ok());
+
+        let dir_target = app_test_dir.join("ExistingDir.app");
+        assert!(std::fs::create_dir_all(&dir_target).is_ok());
+        assert_eq!(
+            MacOsAppBundle::create_applications_symlink(&mock_bundle, Some("ExistingDir.app"))
+                .as_ref(),
+            Ok(&dir_target)
+        );
+        assert!(dir_target.exists());
+        assert!(std::fs::remove_file(&dir_target).is_ok());
+
+        let file_target = app_test_dir.join("ExistingFile.app");
+        assert!(std::fs::write(&file_target, b"regular file content").is_ok());
+        assert_eq!(
+            MacOsAppBundle::create_applications_symlink(&mock_bundle, Some("ExistingFile.app"))
+                .as_ref(),
+            Ok(&file_target)
+        );
+        assert!(file_target.exists());
+        assert!(std::fs::remove_file(&file_target).is_ok());
+
+        std::env::remove_var("MSI_APPLICATIONS_DIR");
+        let default_res =
+            MacOsAppBundle::create_applications_symlink(&mock_bundle, Some("DefaultApp.app"));
+        let _default_attempted = default_res.is_ok();
+        std::env::set_var("MSI_APPLICATIONS_DIR", &app_test_dir);
+
+        assert!(std::fs::remove_file(&target1).is_ok());
+        #[cfg(unix)]
+        {
+            let dangling_dest = temp_dir.join("nonexistent_dangling.app");
+            assert!(std::os::unix::fs::symlink(&dangling_dest, &target1).is_ok());
+            assert!(MacOsAppBundle::create_applications_symlink(
+                &mock_bundle,
+                Some("MyStudioLink.app")
+            )
+            .is_ok());
+        }
+        assert!(std::fs::remove_file(&target1).is_ok());
+
+        let target2 = app_test_dir.join("MyStudioLink.app");
+        assert_eq!(
+            MacOsAppBundle::create_applications_symlink(&mock_bundle, Some("MyStudioLink"))
+                .as_ref(),
+            Ok(&target2)
+        );
+        assert!(std::fs::remove_file(&target2).is_ok());
+
+        let target3 = app_test_dir.join("MyStudio.app");
+        assert_eq!(
+            MacOsAppBundle::create_applications_symlink(&mock_bundle, None).as_ref(),
+            Ok(&target3)
+        );
+        assert!(std::fs::remove_file(&target3).is_ok());
+
+        let target4 = app_test_dir.join("App.app");
+        assert_eq!(
+            MacOsAppBundle::create_applications_symlink(Path::new("/"), None).as_ref(),
+            Ok(&target4)
+        );
+        assert!(std::fs::remove_file(&target4).is_ok());
+
+        #[cfg(unix)]
+        {
+            let file_as_dir = temp_dir.join("file_blocking_dir");
+            assert!(std::fs::write(&file_as_dir, b"blocker").is_ok());
+            std::env::set_var("MSI_APPLICATIONS_DIR", file_as_dir.join("sub"));
+            assert!(
+                MacOsAppBundle::create_applications_symlink(&mock_bundle, Some("Err.app")).is_err()
+            );
+        }
+        std::env::remove_var("MSI_APPLICATIONS_DIR");
+    }
+
     /// Tests `Win32ShellLink` binary serialization, `XdgDesktopEntry` directory installation, and macOS symlinks.
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn test_win32_shell_link_and_app_symlink() {
         let temp_dir = std::env::temp_dir().join(format!("desktop_test_{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&temp_dir);
+        assert!(std::fs::create_dir_all(&temp_dir).is_ok());
 
-        // 1. XDG desktop entry installation
         assert_eq!(
             XdgDesktopEntry::system_applications_dir(),
             PathBuf::from("/usr/share/applications")
@@ -825,158 +925,50 @@ mod tests {
         assert!(installed_xdg.exists());
         assert!(std::fs::read_to_string(&installed_xdg).is_ok_and(|c| c.contains("Name=Test App")));
 
-        // Negative path for XDG install
         let blocker_file = temp_dir.join("blocker_file");
-        let _ = std::fs::write(&blocker_file, b"blocker");
+        assert!(std::fs::write(&blocker_file, b"blocker").is_ok());
         let invalid_path = blocker_file.join("impossible/path");
         assert!(xdg.install_to_directory(&invalid_path).is_err());
 
-        // Error path for std::fs::write when target file path is an existing directory
         let bad_dir = temp_dir.join("bad_dir");
-        let _ = std::fs::create_dir_all(bad_dir.join("test-app.desktop"));
+        assert!(std::fs::create_dir_all(bad_dir.join("test-app.desktop")).is_ok());
         assert!(xdg.install_to_directory(&bad_dir).is_err());
 
-        // 2. Win32 Shell Link (.lnk) generation
         let lnk = Win32ShellLink::new(r"C:\Program Files\App\app.exe")
             .arguments("--verbose --mode=gui")
             .working_dir(r"C:\Program Files\App")
             .icon(r"C:\Program Files\App\app.ico", 0)
             .description("Shortcut to App")
-            .show_command(3); // SW_SHOWMAXIMIZED
-
+            .show_command(3);
         let bytes = lnk.to_bytes();
-        // Header check: HeaderSize = 76 bytes (0x4C)
-        assert_eq!(&bytes[0..4], &0x0000_004Cu32.to_le_bytes());
-        // LinkCLSID check
         assert_eq!(
-            &bytes[4..20],
+            bytes.get(0..4).unwrap_or_default(),
+            &0x0000_004Cu32.to_le_bytes()
+        );
+        assert_eq!(
+            bytes.get(4..20).unwrap_or_default(),
             &[
                 0x01, 0x14, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00,
                 0x00, 0x46
             ]
         );
-        // ShowCommand check at offset 0x3C (60)
-        assert_eq!(&bytes[60..64], &3u32.to_le_bytes());
+        assert_eq!(bytes.get(60..64).unwrap_or_default(), &3u32.to_le_bytes());
 
-        // File save check
         let lnk_path = temp_dir.join("App.lnk");
         assert!(lnk.save_to_disk(lnk_path.as_path()).is_ok());
-        assert!(lnk_path.exists());
         assert!(std::fs::read(&lnk_path).is_ok_and(|b| b == bytes));
-
-        // Negative path for lnk save
         assert!(lnk.save_to_disk(&invalid_path).is_err());
 
-        // Minimal Win32ShellLink without optional flags and empty target path
         let empty_lnk = Win32ShellLink::new("");
-        let empty_bytes = empty_lnk.to_bytes();
-        assert_eq!(&empty_bytes[0..4], &0x0000_004Cu32.to_le_bytes());
+        assert_eq!(
+            empty_lnk.to_bytes().get(0..4).unwrap_or_default(),
+            &0x0000_004Cu32.to_le_bytes()
+        );
         assert!(empty_lnk.save_to_disk(Path::new("")).is_err());
-
-        // Trait derives
         assert_eq!(&lnk, &lnk.clone());
         assert!(!format!("{lnk:?}").is_empty(), "format check");
 
-        // 3. macOS App Bundle symlink
-        let app_test_dir = temp_dir.join("Applications");
-        std::env::set_var("MSI_APPLICATIONS_DIR", &app_test_dir);
-
-        let mock_bundle = temp_dir.join("MyStudio.app");
-        let _ = std::fs::create_dir_all(&mock_bundle);
-
-        // Name with explicit .app extension
-        let target1 = app_test_dir.join("MyStudioLink.app");
-        assert_eq!(
-            MacOsAppBundle::create_applications_symlink(&mock_bundle, Some("MyStudioLink.app"))
-                .as_ref(),
-            Ok(&target1)
-        );
-
-        // Second call when target already exists (exercises link_target.exists() == true branch)
-        let link_res_repeat =
-            MacOsAppBundle::create_applications_symlink(&mock_bundle, Some("MyStudioLink.app"));
-        assert!(link_res_repeat.is_ok());
-
-        // Pre-existing directory target (exercises link_target.is_dir() branch)
-        let dir_target = app_test_dir.join("ExistingDir.app");
-        let _ = std::fs::create_dir_all(&dir_target);
-        assert_eq!(
-            MacOsAppBundle::create_applications_symlink(&mock_bundle, Some("ExistingDir.app"))
-                .as_ref(),
-            Ok(&dir_target)
-        );
-        assert!(dir_target.exists());
-        let _ = std::fs::remove_file(&dir_target);
-
-        // Pre-existing regular file target (exercises link_target.is_file() branch when not a symlink)
-        let file_target = app_test_dir.join("ExistingFile.app");
-        let _ = std::fs::write(&file_target, b"regular file content");
-        assert_eq!(
-            MacOsAppBundle::create_applications_symlink(&mock_bundle, Some("ExistingFile.app"))
-                .as_ref(),
-            Ok(&file_target)
-        );
-        assert!(file_target.exists());
-        let _ = std::fs::remove_file(&file_target);
-
-        // Test with MSI_APPLICATIONS_DIR unset
-        std::env::remove_var("MSI_APPLICATIONS_DIR");
-        let target_default =
-            MacOsAppBundle::create_applications_symlink(&mock_bundle, Some("DefaultApp.app"));
-        let _ = target_default;
-        std::env::set_var("MSI_APPLICATIONS_DIR", &app_test_dir);
-
-        // Dangling symlink (exercises link_target.exists() == false && link_target.is_symlink() == true)
-        let _ = std::fs::remove_file(&target1);
-        #[cfg(unix)]
-        {
-            let dangling_dest = temp_dir.join("nonexistent_dangling.app");
-            let _ = std::os::unix::fs::symlink(&dangling_dest, &target1);
-            assert!(MacOsAppBundle::create_applications_symlink(
-                &mock_bundle,
-                Some("MyStudioLink.app")
-            )
-            .is_ok());
-        }
-        let _ = std::fs::remove_file(&target1);
-
-        // Name without .app extension
-        let target2 = app_test_dir.join("MyStudioLink.app");
-        assert_eq!(
-            MacOsAppBundle::create_applications_symlink(&mock_bundle, Some("MyStudioLink"))
-                .as_ref(),
-            Ok(&target2)
-        );
-        let _ = std::fs::remove_file(&target2);
-
-        // None name with file_name() present on bundle_path
-        let target3 = app_test_dir.join("MyStudio.app");
-        assert_eq!(
-            MacOsAppBundle::create_applications_symlink(&mock_bundle, None).as_ref(),
-            Ok(&target3)
-        );
-        let _ = std::fs::remove_file(&target3);
-
-        // None name with bundle_path without file_name (e.g. root "/")
-        let target4 = app_test_dir.join("App.app");
-        assert_eq!(
-            MacOsAppBundle::create_applications_symlink(Path::new("/"), None).as_ref(),
-            Ok(&target4)
-        );
-        let _ = std::fs::remove_file(&target4);
-
-        #[cfg(unix)]
-        {
-            // Negative path where symlink fails (e.g. invalid applications dir)
-            let file_as_dir = temp_dir.join("file_blocking_dir");
-            let _ = std::fs::write(&file_as_dir, b"blocker");
-            std::env::set_var("MSI_APPLICATIONS_DIR", file_as_dir.join("sub"));
-            assert!(
-                MacOsAppBundle::create_applications_symlink(&mock_bundle, Some("Err.app")).is_err()
-            );
-        }
-
-        std::env::remove_var("MSI_APPLICATIONS_DIR");
-        let _ = std::fs::remove_dir_all(&temp_dir);
+        assert_macos_app_bundle_symlinks(&temp_dir);
+        assert!(std::fs::remove_dir_all(&temp_dir).is_ok());
     }
 }

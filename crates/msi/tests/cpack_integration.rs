@@ -16,60 +16,37 @@ use msi::wix::toolchain::{CandleOptions, LightOptions, WixBuildOptions, WixToolc
 use msi::wix::xml::XmlParser;
 use std::fs;
 
-#[test]
-#[allow(clippy::too_many_lines)]
-#[allow(clippy::similar_names)]
-fn test_cpack_wix_end_to_end_pipeline() -> Result<()> {
-    let temp_dir = std::env::temp_dir().join("msi_test_cpack_e2e");
-    let _ = fs::create_dir_all(&temp_dir);
+/// Writes the patched `.wxs` and `.wxl` files for `test_cpack_wix_end_to_end_pipeline`.
+fn write_cpack_e2e_fixtures(
+    source_dir: &std::path::Path,
+) -> Result<(std::path::PathBuf, std::path::PathBuf)> {
+    fs::write(
+        source_dir.join("my_app.exe"),
+        b"Executable binary content for CPack test",
+    )?;
+    fs::write(source_dir.join("app.ico"), b"Icon binary content")?;
 
-    let bin_dir = temp_dir.join("bin");
-    let src_dir = temp_dir.join("src");
-    let out_dir = temp_dir.join("out");
-    fs::create_dir_all(&bin_dir)?;
-    fs::create_dir_all(&src_dir)?;
-    fs::create_dir_all(&out_dir)?;
-
-    // 1. Create simulated payload file to be installed
-    let payload_file = src_dir.join("my_app.exe");
-    fs::write(&payload_file, b"Executable binary content for CPack test")?;
-
-    let icon_file = src_dir.join("app.ico");
-    fs::write(&icon_file, b"Icon binary content")?;
-
-    // 2. Create CPack localization file (.wxl)
-    let wxl_file = src_dir.join("cpack_strings.wxl");
-    let wxl_content = r#"
-<WixLocalization Culture="en-US" Codepage="1252" xmlns="http://schemas.microsoft.com/wix/2006/localization">
+    let strings_file = source_dir.join("cpack_strings.wxl");
+    fs::write(
+        &strings_file,
+        r#"<WixLocalization Culture="en-US" Codepage="1252" xmlns="http://schemas.microsoft.com/wix/2006/localization">
     <String Id="ProductDescription">CPack Automated WiX Package Description</String>
     <String Id="WelcomeTitle">Welcome to My CMake App Installer</String>
-</WixLocalization>
-"#;
-    fs::write(&wxl_file, wxl_content)?;
+</WixLocalization>"#,
+    )?;
 
-    // 3. Create CPack XML patch file (CPACK_WIX_PATCH_FILE)
-    let patch_file = src_dir.join("cpack_patch.xml");
-    let patch_content = r##"
-<CPackWiXPatch>
+    let patch_text = r##"<CPackWiXPatch>
     <CPackWiXFragment Id="#PRODUCT">
         <Property Id="CPACK_CUSTOM_PROP" Value="InjectedByPatch" />
     </CPackWiXFragment>
     <CPackWiXFragment Id="MyComponent">
         <CreateFolder />
     </CPackWiXFragment>
-</CPackWiXPatch>
-"##;
-    fs::write(&patch_file, patch_content)?;
+</CPackWiXPatch>"##;
+    fs::write(source_dir.join("cpack_patch.xml"), patch_text)?;
 
-    // 4. Create CMake/CPack-generated .wxs template
-    let wxs_file = src_dir.join("cpack_generated.wxs");
-    let wxs_content = r##"
-<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
-    <Product Id="{A1111111-1111-1111-1111-111111111111}"
-             Name="MyCMakeApp"
-             Version="1.2.3"
-             Manufacturer="CMake Test Corp"
-             UpgradeCode="{B2222222-2222-2222-2222-222222222222}">
+    let wxs_template = r##"<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+    <Product Id="{A1111111-1111-1111-1111-111111111111}" Name="MyCMakeApp" Version="1.2.3" Manufacturer="CMake Test Corp" UpgradeCode="{B2222222-2222-2222-2222-222222222222}">
         <Package Description="!(loc.ProductDescription)" Comments="CMake CPack WiX Generator" />
         <Upgrade Id="{B2222222-2222-2222-2222-222222222222}">
             <UpgradeVersion Minimum="1.0.0" Maximum="1.2.3" IncludeMinimum="yes" IncludeMaximum="no" Property="UPGRADEFOUND" />
@@ -90,36 +67,53 @@ fn test_cpack_wix_end_to_end_pipeline() -> Result<()> {
         <UIRef Id="WixUI_InstallDir" />
         <Property Id="WIXUI_INSTALLDIR" Value="INSTALLFOLDER" />
     </Product>
-</Wix>
-"##;
+</Wix>"##;
 
-    // Apply CPack patch file to AST prior to compilation (simulating CPack's patch step)
-    let patch = CPackWiXPatch::parse(patch_content)?;
-    let parser = XmlParser::new();
-    let mut ast = parser.parse(wxs_content)?;
-    let applied_count = patch.apply_to_ast(&mut ast);
-    assert_eq!(applied_count, 2);
+    let patch = CPackWiXPatch::parse(patch_text)?;
+    let mut ast = XmlParser::new().parse(wxs_template)?;
+    msi::check_eq!(patch.apply_to_ast(&mut ast), 2);
 
-    // Save patched wxs
-    fs::write(&wxs_file, ast.to_string())?;
+    let manifest_file = source_dir.join("cpack_generated.wxs");
+    fs::write(&manifest_file, ast.to_string())?;
+    Ok((manifest_file, strings_file))
+}
+
+/// Tests end-to-end CMake/CPack `.wxs` patching, `Candle` compilation, `Light` linking, and `WixBuildOptions` parity.
+///
+/// # Errors
+///
+/// Returns [`msi::MsiError`] on I/O, patching, compilation, or package verification failure.
+#[test]
+fn test_cpack_wix_end_to_end_pipeline() -> Result<()> {
+    let temp_dir = std::env::temp_dir().join("msi_test_cpack_e2e");
+    drop(fs::create_dir_all(&temp_dir));
+
+    let binary_dir = temp_dir.join("bin");
+    let source_dir = temp_dir.join("src");
+    let output_dir = temp_dir.join("out");
+    fs::create_dir_all(&binary_dir)?;
+    fs::create_dir_all(&source_dir)?;
+    fs::create_dir_all(&output_dir)?;
+
+    let (manifest_file, strings_file) = write_cpack_e2e_fixtures(&source_dir)?;
 
     // 5. Run Candle compiler shim
-    let obj_file = out_dir.join("cpack_generated.wixobj");
+    let obj_file = output_dir.join("cpack_generated.wixobj");
     let candle_args = vec![
         "-nologo".to_string(),
         "-arch".to_string(),
         "x64".to_string(),
         "-out".to_string(),
         obj_file.to_string_lossy().to_string(),
-        wxs_file.to_string_lossy().to_string(),
+        manifest_file.to_string_lossy().to_string(),
     ];
     let candle_opts = CandleOptions::parse(&candle_args)?;
     let candle_outputs = candle_opts.execute()?;
-    assert_eq!(candle_outputs.len(), 1);
-    assert!(obj_file.exists());
+    msi::check_eq!(candle_outputs.len(), 1);
+    msi::check!(obj_file.exists());
 
     // 6. Run Light linker/binder shim with base directories, localization, and UI extension
-    let msi_file = out_dir.join("MyCMakeApp-1.2.3.msi");
+    let msi_file = output_dir.join("MyCMakeApp-1.2.3.msi");
     let light_args = vec![
         "-nologo".to_string(),
         "-sval".to_string(),
@@ -127,32 +121,32 @@ fn test_cpack_wix_end_to_end_pipeline() -> Result<()> {
         "WixUIExtension".to_string(),
         "-cultures:en-us".to_string(),
         "-loc".to_string(),
-        wxl_file.to_string_lossy().to_string(),
+        strings_file.to_string_lossy().to_string(),
         "-b".to_string(),
-        src_dir.to_string_lossy().to_string(),
+        source_dir.to_string_lossy().to_string(),
         "-out".to_string(),
         msi_file.to_string_lossy().to_string(),
         obj_file.to_string_lossy().to_string(),
     ];
     let light_opts = LightOptions::parse(&light_args)?;
     let generated_msi = light_opts.execute()?;
-    assert_eq!(generated_msi, msi_file);
-    assert!(msi_file.exists());
+    msi::check_eq!(generated_msi, msi_file);
+    msi::check!(msi_file.exists());
 
     // 7. Verify generated MSI package
     let pkg = Package::open(&msi_file)?;
-    assert_eq!(pkg.metadata().product_name(), "MyCMakeApp");
-    assert_eq!(pkg.metadata().manufacturer(), "CMake Test Corp");
-    assert_eq!(
+    msi::check_eq!(pkg.metadata().product_name(), "MyCMakeApp");
+    msi::check_eq!(pkg.metadata().manufacturer(), "CMake Test Corp");
+    msi::check_eq!(
         pkg.metadata().product_code(),
         "{A1111111-1111-1111-1111-111111111111}"
     );
 
     // Verify Upgrade table record exists (CPACK_WIX_UPGRADE_GUID)
     let upgrade_records = pkg.database().get_records("Upgrade");
-    assert_eq!(upgrade_records.len(), 1);
-    assert_eq!(
-        upgrade_records[0].get(0),
+    msi::check_eq!(upgrade_records.len(), 1);
+    msi::check_eq!(
+        msi::slice_get(upgrade_records, 0)?.get(0),
         Some(&FieldValue::String(
             "{B2222222-2222-2222-2222-222222222222}".to_string()
         ))
@@ -160,28 +154,28 @@ fn test_cpack_wix_end_to_end_pipeline() -> Result<()> {
 
     // Verify Property injected by CPack patch file exists
     let prop_records = pkg.database().get_records("Property");
-    assert!(prop_records.iter().any(|r| {
+    msi::check!(prop_records.iter().any(|r| {
         matches!((r.get(0), r.get(1)), (Some(FieldValue::String(k)), Some(FieldValue::String(v))) if k == "CPACK_CUSTOM_PROP" && v == "InjectedByPatch")
     }));
 
     // Verify Localization string was expanded
-    assert_eq!(pkg.summary_info().subject.as_deref(), Some("MyCMakeApp"));
+    msi::check_eq!(pkg.summary_info().subject.as_deref(), Some("MyCMakeApp"));
 
     // Verify WixUI standard dialogs and controls were injected
     let dialog_records = pkg.database().get_records("Dialog");
-    assert_ne!(dialog_records, []);
-    assert!(dialog_records
+    msi::check_ne!(dialog_records, []);
+    msi::check!(dialog_records
         .iter()
         .any(|r| { matches!(r.get(0), Some(FieldValue::String(s)) if s == "WelcomeDlg") }));
-    assert!(dialog_records
+    msi::check!(dialog_records
         .iter()
         .any(|r| { matches!(r.get(0), Some(FieldValue::String(s)) if s == "InstallDirDlg") }));
 
     // Verify embedded cabinet archive exists
-    assert!(pkg.embedded_cabinets().contains_key("cab1.cab"));
+    msi::check!(pkg.embedded_cabinets().contains_key("cab1.cab"));
 
     // 8. Test WixBuildOptions unified one-step pipeline parity
-    let unified_msi = out_dir.join("Unified_MyCMakeApp.msi");
+    let unified_msi = output_dir.join("Unified_MyCMakeApp.msi");
     let wix_build_args = vec![
         "-arch".to_string(),
         "x64".to_string(),
@@ -190,22 +184,22 @@ fn test_cpack_wix_end_to_end_pipeline() -> Result<()> {
         "-culture".to_string(),
         "en-US".to_string(),
         "-b".to_string(),
-        src_dir.to_string_lossy().to_string(),
+        source_dir.to_string_lossy().to_string(),
         "-sval".to_string(),
         "-o".to_string(),
         unified_msi.to_string_lossy().to_string(),
-        wxs_file.to_string_lossy().to_string(),
-        wxl_file.to_string_lossy().to_string(),
+        manifest_file.to_string_lossy().to_string(),
+        strings_file.to_string_lossy().to_string(),
     ];
     let wix_opts = WixBuildOptions::parse(&wix_build_args)?;
     let built_msi = wix_opts.execute()?;
-    assert_eq!(built_msi, unified_msi);
-    assert!(unified_msi.exists());
+    msi::check_eq!(built_msi, unified_msi);
+    msi::check!(unified_msi.exists());
 
     let pkg_unified = Package::open(&unified_msi)?;
-    assert_eq!(pkg_unified.metadata().product_name(), "MyCMakeApp");
+    msi::check_eq!(pkg_unified.metadata().product_name(), "MyCMakeApp");
 
-    let _ = fs::remove_dir_all(&temp_dir);
+    drop(fs::remove_dir_all(&temp_dir));
     Ok(())
 }
 
@@ -216,7 +210,7 @@ fn test_cpack_wix_discovery_and_version_flags() -> Result<()> {
         "msi_test_cpack_discovery_suite_{}",
         std::process::id()
     ));
-    let _ = fs::remove_dir_all(&temp_dir);
+    drop(fs::remove_dir_all(&temp_dir));
     let bin_dir = temp_dir.join("bin");
     fs::create_dir_all(&bin_dir)?;
 
@@ -232,37 +226,22 @@ fn test_cpack_wix_discovery_and_version_flags() -> Result<()> {
     )?;
 
     let discovery = WixToolchainDiscovery::discover(Some(&temp_dir))?;
-    assert_eq!(discovery.candle, candle_file);
-    assert_eq!(discovery.light, light_file);
+    msi::check_eq!(discovery.candle, candle_file);
+    msi::check_eq!(discovery.light, light_file);
 
-    let _ = fs::remove_dir_all(&temp_dir);
+    drop(fs::remove_dir_all(&temp_dir));
     Ok(())
 }
 
-/// Tests complete `CPack` `WiX` integration pipeline with component groups, hidden/required/disabled
-/// components, desktop shortcuts, `CMake` package registry, external cabinets, and patch deletion.
-#[test]
-#[allow(clippy::too_many_lines)]
-#[allow(clippy::similar_names)]
-fn test_cpack_full_features_pipeline() -> Result<()> {
-    let temp_dir = std::env::temp_dir().join("msi_test_cpack_full_pipeline");
-    let _ = fs::create_dir_all(&temp_dir);
+/// Writes `CPack` payload, localization, registry fragment, and patched `.wxs` sources.
+fn write_cpack_complex_sources(
+    source_dir: &std::path::Path,
+) -> Result<(std::path::PathBuf, std::path::PathBuf, std::path::PathBuf)> {
+    fs::write(source_dir.join("app.exe"), b"App payload binary")?;
+    fs::write(source_dir.join("manual.txt"), b"Documentation content")?;
+    fs::write(source_dir.join("internal.dat"), b"Internal data")?;
 
-    let src_dir = temp_dir.join("src");
-    let out_dir = temp_dir.join("out");
-    fs::create_dir_all(&src_dir)?;
-    fs::create_dir_all(&out_dir)?;
-
-    // Payload files
-    let app_exe = src_dir.join("app.exe");
-    fs::write(&app_exe, b"App payload binary")?;
-    let doc_file = src_dir.join("manual.txt");
-    fs::write(&doc_file, b"Documentation content")?;
-    let hidden_file = src_dir.join("internal.dat");
-    fs::write(&hidden_file, b"Internal data")?;
-
-    // Localization file
-    let loc_file = src_dir.join("strings.wxl");
+    let loc_file = source_dir.join("strings.wxl");
     fs::write(
         &loc_file,
         r#"<WixLocalization Culture="en-US" Codepage="1252" xmlns="http://schemas.microsoft.com/wix/2006/localization">
@@ -270,36 +249,27 @@ fn test_cpack_full_features_pipeline() -> Result<()> {
 </WixLocalization>"#,
     )?;
 
-    // CMake Package Registry fragment
     let registry_fragment =
         generate_cmake_package_registry_fragment("MyComplexApp", "INSTALLFOLDER", true);
-    let reg_frag_file = src_dir.join("registry.wxs");
+    let reg_frag_file = source_dir.join("registry.wxs");
     fs::write(&reg_frag_file, &registry_fragment)?;
 
-    // Patch file: deletes old placeholder and injects custom property
-    let patch_content = r##"
-<CPackWiXPatch>
+    let patch_text = r##"<CPackWiXPatch>
     <CPackWiXFragment Id="CM_CP_AppComp">
         <Delete Id="OldPlaceholderFile" />
     </CPackWiXFragment>
     <CPackWiXFragment Id="#PRODUCT">
         <Property Id="CPACK_INJECTED_TEST" Value="Passes" />
     </CPackWiXFragment>
-</CPackWiXPatch>
-"##;
-    let patch_file = src_dir.join("patch.xml");
-    fs::write(&patch_file, patch_content)?;
+</CPackWiXPatch>"##;
+    fs::write(source_dir.join("patch.xml"), patch_text)?;
 
-    // Main CPack-generated WXS
-    let wxs_file = src_dir.join("cpack_main.wxs");
-    let wxs_content = r#"
-<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+    let wxs_template = r#"<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
     <Product Id="*" Name="MyComplexApp" Version="2.1.0" Manufacturer="Kitware Corp" UpgradeCode="{D4444444-4444-4444-4444-444444444444}">
         <Package Description="!(loc.ProductDesc)" InstallScope="perMachine" InstallPrivileges="elevated" Comments="CPack package" />
         <Upgrade Id="{D4444444-4444-4444-4444-444444444444}">
             <UpgradeVersion Minimum="1.0.0" Maximum="2.1.0" Property="OLDERVERSIONBEINGUPGRADED" IncludeMinimum="yes" IncludeMaximum="no" />
         </Upgrade>
-
         <Directory Id="TARGETDIR" Name="SourceDir">
             <Directory Id="ProgramFiles64Folder">
                 <Directory Id="INSTALLFOLDER" Name="MyComplexApp">
@@ -323,7 +293,6 @@ fn test_cpack_full_features_pipeline() -> Result<()> {
             </Directory>
             <Directory Id="DesktopFolder" Name="Desktop" />
         </Directory>
-
         <Feature Id="CM_G_Core" Title="Core Group" Level="1">
             <Feature Id="CM_C_App" Title="Application" Absent="disallow" Level="1">
                 <ComponentRef Id="CM_CP_AppComp" />
@@ -339,24 +308,97 @@ fn test_cpack_full_features_pipeline() -> Result<()> {
                 <ComponentRef Id="CM_PACKAGE_REGISTRY_MyComplexApp" />
             </Feature>
         </Feature>
-
         <Media Id="1" Cabinet="app_payload.cab" EmbedCab="no" CompressionLevel="high" />
     </Product>
-</Wix>
-"#;
+</Wix>"#;
 
-    // Apply CPack patch
-    let patch = CPackWiXPatch::parse(patch_content)?;
-    let parser = XmlParser::new();
-    let mut ast = parser.parse(wxs_content)?;
-    let applied_count = patch.apply_to_ast(&mut ast);
-    assert_eq!(applied_count, 2);
-
+    let patch = CPackWiXPatch::parse(patch_text)?;
+    let mut ast = XmlParser::new().parse(wxs_template)?;
+    msi::check_eq!(patch.apply_to_ast(&mut ast), 2);
+    let wxs_file = source_dir.join("cpack_main.wxs");
     fs::write(&wxs_file, ast.to_string())?;
+    Ok((wxs_file, reg_frag_file, loc_file))
+}
 
-    // Compile main and registry fragment
-    let main_obj = out_dir.join("main.wixobj");
-    let reg_obj = out_dir.join("reg.wixobj");
+/// Verifies table rows, shortcuts, `CMake` registry entries, and summary metadata of `pkg`.
+///
+/// # Arguments
+///
+/// * `pkg` - Linked `CPack` [`Package`] under inspection.
+///
+/// # Errors
+///
+/// Returns [`msi::MsiError`] if any expected table row or metadata field is missing or mismatched.
+fn verify_cpack_complex_package(pkg: &Package) -> Result<()> {
+    msi::check_eq!(pkg.metadata().product_name(), "MyComplexApp");
+    msi::check_eq!(pkg.metadata().manufacturer(), "Kitware Corp");
+    let prod_code = pkg.metadata().product_code();
+    msi::check_ne!(prod_code, "*");
+    msi::check!(prod_code.starts_with('{') && prod_code.ends_with('}'));
+
+    let prop_records = pkg.database().get_records("Property");
+    msi::check!(prop_records.iter().any(|r| {
+        matches!((r.get(0), r.get(1)), (Some(FieldValue::String(k)), Some(FieldValue::String(v))) if k == "ALLUSERS" && v == "1")
+    }));
+    msi::check!(prop_records.iter().any(|r| {
+        matches!((r.get(0), r.get(1)), (Some(FieldValue::String(k)), Some(FieldValue::String(v))) if k == "CPACK_INJECTED_TEST" && v == "Passes")
+    }));
+
+    let feat_records = pkg.database().get_records("Feature");
+    for feat_id in ["CM_G_Core", "CM_C_App", "CM_C_Hidden", "CM_C_Disabled"] {
+        msi::check!(feat_records
+            .iter()
+            .any(|r| r.get(0) == Some(&FieldValue::String(feat_id.to_string()))));
+    }
+
+    let shortcut_records = pkg.database().get_records("Shortcut");
+    msi::check!(shortcut_records
+        .iter()
+        .any(|r| r.get(0) == Some(&FieldValue::String("AppStartMenuShortcut".to_string()))));
+    msi::check!(shortcut_records
+        .iter()
+        .any(|r| r.get(0) == Some(&FieldValue::String("AppDesktopShortcut".to_string()))));
+
+    let reg_records = pkg.database().get_records("Registry");
+    msi::check!(reg_records.iter().any(|r| {
+        matches!(r.get(2), Some(FieldValue::String(key)) if key.contains("Software\\Kitware\\CMake\\Packages\\MyComplexApp"))
+    }));
+
+    let remove_reg_records = pkg.database().get_records("RemoveRegistry");
+    msi::check!(remove_reg_records.iter().any(|r| {
+        matches!(r.get(2), Some(FieldValue::String(key)) if key.contains("Software\\Kitware\\CMake\\Packages\\MyComplexApp"))
+    }));
+
+    let upg_records = pkg.database().get_records("Upgrade");
+    msi::check_eq!(upg_records.len(), 1);
+    msi::check_eq!(
+        msi::slice_get(upg_records, 0)?.get(4),
+        Some(&FieldValue::Long(256))
+    );
+    msi::check_eq!(pkg.summary_info().codepage, Some(1252));
+    Ok(())
+}
+
+/// Tests complete `CPack` `WiX` integration pipeline with component groups, hidden/required/disabled
+/// components, desktop shortcuts, `CMake` package registry, external cabinets, and patch deletion.
+///
+/// # Errors
+///
+/// Returns [`msi::MsiError`] on compilation, linking, or package verification failure.
+#[test]
+fn test_cpack_full_features_pipeline() -> Result<()> {
+    let temp_dir = std::env::temp_dir().join("msi_test_cpack_full_pipeline");
+    drop(fs::create_dir_all(&temp_dir));
+
+    let source_dir = temp_dir.join("src");
+    let output_dir = temp_dir.join("out");
+    fs::create_dir_all(&source_dir)?;
+    fs::create_dir_all(&output_dir)?;
+
+    let (wxs_file, reg_frag_file, loc_file) = write_cpack_complex_sources(&source_dir)?;
+
+    let main_obj = output_dir.join("main.wixobj");
+    let registry_obj = output_dir.join("reg.wixobj");
 
     let candle_main_args = vec![
         "-arch".to_string(),
@@ -368,19 +410,21 @@ fn test_cpack_full_features_pipeline() -> Result<()> {
         main_obj.to_string_lossy().to_string(),
         wxs_file.to_string_lossy().to_string(),
     ];
-    let candle_reg_args = vec![
-        "-arch".to_string(),
-        "x64".to_string(),
-        "-out".to_string(),
-        reg_obj.to_string_lossy().to_string(),
-        reg_frag_file.to_string_lossy().to_string(),
-    ];
+    msi::check_eq!(CandleOptions::parse(&candle_main_args)?.execute()?.len(), 1);
+    msi::check_eq!(
+        CandleOptions::parse(&[
+            "-arch".to_string(),
+            "x64".to_string(),
+            "-out".to_string(),
+            registry_obj.to_string_lossy().to_string(),
+            reg_frag_file.to_string_lossy().to_string(),
+        ])?
+        .execute()?
+        .len(),
+        1
+    );
 
-    assert_eq!(CandleOptions::parse(&candle_main_args)?.execute()?.len(), 1);
-    assert_eq!(CandleOptions::parse(&candle_reg_args)?.execute()?.len(), 1);
-
-    // Link
-    let msi_path = out_dir.join("MyComplexApp-2.1.0.msi");
+    let msi_path = output_dir.join("MyComplexApp-2.1.0.msi");
     let light_args = vec![
         "-nologo".to_string(),
         "-sval".to_string(),
@@ -388,90 +432,19 @@ fn test_cpack_full_features_pipeline() -> Result<()> {
         "-loc".to_string(),
         loc_file.to_string_lossy().to_string(),
         "-b".to_string(),
-        src_dir.to_string_lossy().to_string(),
+        source_dir.to_string_lossy().to_string(),
         "-out".to_string(),
         msi_path.to_string_lossy().to_string(),
         main_obj.to_string_lossy().to_string(),
-        reg_obj.to_string_lossy().to_string(),
+        registry_obj.to_string_lossy().to_string(),
     ];
     let linked_msi = LightOptions::parse(&light_args)?.execute()?;
-    assert_eq!(linked_msi, msi_path);
-    assert!(msi_path.exists());
+    msi::check_eq!(linked_msi, msi_path);
+    msi::check!(output_dir.join("app_payload.cab").exists());
 
-    // Verify external cabinet was generated and written next to MSI
-    let ext_cab_path = out_dir.join("app_payload.cab");
-    assert!(ext_cab_path.exists());
-
-    // Inspect final MSI package
     let pkg = Package::open(&msi_path)?;
-    assert_eq!(pkg.metadata().product_name(), "MyComplexApp");
-    assert_eq!(pkg.metadata().manufacturer(), "Kitware Corp");
-    // Verify Product Id="*" was converted into a valid RFC GUID
-    let prod_code = pkg.metadata().product_code();
-    assert_ne!(prod_code, "*");
-    assert!(prod_code.starts_with('{') && prod_code.ends_with('}'));
+    verify_cpack_complex_package(&pkg)?;
 
-    // Verify Property table ALLUSERS=1 for perMachine
-    let prop_records = pkg.database().get_records("Property");
-    assert!(prop_records.iter().any(|r| {
-        matches!((r.get(0), r.get(1)), (Some(FieldValue::String(k)), Some(FieldValue::String(v))) if k == "ALLUSERS" && v == "1")
-    }));
-    // Verify patch property was injected
-    assert!(prop_records.iter().any(|r| {
-        matches!((r.get(0), r.get(1)), (Some(FieldValue::String(k)), Some(FieldValue::String(v))) if k == "CPACK_INJECTED_TEST" && v == "Passes")
-    }));
-
-    // Verify Feature table hierarchy and flags
-    let feat_records = pkg.database().get_records("Feature");
-    let core_feat = feat_records
-        .iter()
-        .find(|r| r.get(0) == Some(&FieldValue::String("CM_G_Core".to_string())));
-    assert!(core_feat.is_some());
-
-    let app_feat = feat_records
-        .iter()
-        .find(|r| r.get(0) == Some(&FieldValue::String("CM_C_App".to_string())));
-    assert!(app_feat.is_some());
-
-    let hidden_feat = feat_records
-        .iter()
-        .find(|r| r.get(0) == Some(&FieldValue::String("CM_C_Hidden".to_string())));
-    assert!(hidden_feat.is_some());
-
-    let disabled_feat = feat_records
-        .iter()
-        .find(|r| r.get(0) == Some(&FieldValue::String("CM_C_Disabled".to_string())));
-    assert!(disabled_feat.is_some());
-
-    // Verify Shortcuts table
-    let shortcut_records = pkg.database().get_records("Shortcut");
-    assert!(shortcut_records
-        .iter()
-        .any(|r| r.get(0) == Some(&FieldValue::String("AppStartMenuShortcut".to_string()))));
-    assert!(shortcut_records
-        .iter()
-        .any(|r| r.get(0) == Some(&FieldValue::String("AppDesktopShortcut".to_string()))));
-
-    // Verify Registry table has CMake package registry key
-    let reg_records = pkg.database().get_records("Registry");
-    assert!(reg_records.iter().any(|r| {
-        matches!(r.get(2), Some(FieldValue::String(key)) if key.contains("Software\\Kitware\\CMake\\Packages\\MyComplexApp"))
-    }));
-
-    // Verify RemoveRegistry table has cleanup record
-    let remove_reg_records = pkg.database().get_records("RemoveRegistry");
-    assert!(remove_reg_records.iter().any(|r| {
-        matches!(r.get(2), Some(FieldValue::String(key)) if key.contains("Software\\Kitware\\CMake\\Packages\\MyComplexApp"))
-    }));
-
-    // Verify Upgrade table record has inclusive minimum flag
-    let upg_records = pkg.database().get_records("Upgrade");
-    assert_eq!(upg_records.len(), 1);
-    assert_eq!(upg_records[0].get(4), Some(&FieldValue::Long(256)));
-
-    // Verify Summary Information codepage assignment from localization
-    assert_eq!(pkg.summary_info().codepage, Some(1252));
-
-    let _ = fs::remove_dir_all(&temp_dir);
+    drop(fs::remove_dir_all(&temp_dir));
     Ok(())
 }

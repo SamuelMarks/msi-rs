@@ -88,7 +88,7 @@ impl RegistryRow {
     ///
     /// # Returns
     ///
-    /// An instance of this struct, or an appropriate return type.
+    /// Parsed [`RegistryRow`] extracted from `rec`.
     pub fn from_record(rec: &Record) -> Result<Self> {
         if rec.len() < 6 {
             return Err(MsiError::RecordLengthMismatch {
@@ -250,7 +250,7 @@ impl EnvironmentRow {
     ///
     /// # Returns
     ///
-    /// An instance of this struct, or an appropriate return type.
+    /// Parsed [`EnvironmentRow`] extracted from `rec`.
     pub fn from_record(rec: &Record) -> Result<Self> {
         if rec.len() < 4 {
             return Err(MsiError::RecordLengthMismatch {
@@ -481,16 +481,16 @@ impl MsiServiceConfigRow {
     ///
     /// # Arguments
     ///
-    /// * `msi_service_config` - Appropriate argument value.
-    /// * `name` - Appropriate argument value.
-    /// * `event` - Appropriate argument value.
-    /// * `config_type` - Appropriate argument value.
-    /// * `argument` - Appropriate argument value.
-    /// * `component` - Appropriate argument value.
+    /// * `msi_service_config` - Primary key identifier for the `MsiServiceConfig` row.
+    /// * `name` - Target Windows or POSIX service name.
+    /// * `event` - Lifecycle event bitmask (`Install`, `Uninstall`, `Reinstall`).
+    /// * `config_type` - Service configuration parameter code (`SERVICE_CONFIG_*`).
+    /// * `argument` - Optional formatted argument value for `ChangeServiceConfig2`.
+    /// * `component` - Owning [`ComponentName`] governing configuration application.
     ///
     /// # Returns
     ///
-    /// An instance of this struct, or an appropriate return type.
+    /// Validated [`MsiServiceConfigRow`] instance.
     fn new_impl(
         msi_service_config: String,
         name: String,
@@ -707,7 +707,10 @@ impl ServiceConfigRow {
     /// # Errors
     ///
     /// Returns [`MsiError::Validation`] on invalid input.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Function signature mirrors multi-column MSI table schema or Win32/C-ABI export contract"
+    )]
     pub fn new(
         service_name: impl Into<String>,
         component: ComponentName,
@@ -742,23 +745,26 @@ impl ServiceConfigRow {
     ///
     /// # Arguments
     ///
-    /// * `service_name` - Appropriate argument value.
-    /// * `component` - Appropriate argument value.
-    /// * `on_install` - Appropriate argument value.
-    /// * `on_reinstall` - Appropriate argument value.
-    /// * `on_uninstall` - Appropriate argument value.
-    /// * `first_failure_action_type` - Appropriate argument value.
-    /// * `second_failure_action_type` - Appropriate argument value.
-    /// * `third_failure_action_type` - Appropriate argument value.
-    /// * `reset_period_in_days` - Appropriate argument value.
-    /// * `restart_service_delay_in_seconds` - Appropriate argument value.
-    /// * `program_command_line` - Appropriate argument value.
-    /// * `reboot_message` - Appropriate argument value.
+    /// * `service_name` - Primary key service name in the `WiX` `ServiceConfig` table.
+    /// * `component` - Owning [`ComponentName`] controlling service recovery configuration.
+    /// * `on_install` - Flag (`1` or `0`) applying configuration during installation.
+    /// * `on_reinstall` - Flag (`1` or `0`) applying configuration during reinstallation.
+    /// * `on_uninstall` - Flag (`1` or `0`) applying configuration during uninstallation.
+    /// * `first_failure_action_type` - Optional recovery action code (`SC_ACTION_*`) on first failure.
+    /// * `second_failure_action_type` - Optional recovery action code (`SC_ACTION_*`) on second failure.
+    /// * `third_failure_action_type` - Optional recovery action code (`SC_ACTION_*`) on subsequent failures.
+    /// * `reset_period_in_days` - Optional failure counter reset interval in days.
+    /// * `restart_service_delay_in_seconds` - Optional delay in seconds before restarting the service.
+    /// * `program_command_line` - Optional command line executed for `runCommand` failure actions.
+    /// * `reboot_message` - Optional broadcast message sent prior to a failure-triggered reboot.
     ///
     /// # Returns
     ///
-    /// An instance of this struct, or an appropriate return type.
-    #[allow(clippy::too_many_arguments)]
+    /// Validated [`ServiceConfigRow`] instance.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Function signature mirrors multi-column MSI table schema or Win32/C-ABI export contract"
+    )]
     fn new_impl(
         service_name: String,
         component: ComponentName,
@@ -1194,7 +1200,7 @@ mod tests {
     /// Tests serialization, deserialization, and error handling for [`RegistryRow`].
     #[test]
     fn test_registry_row_roundtrip() {
-        assert!(make_registry_rows("Reg1", 0, "k", None, None, "").is_empty());
+        assert_eq!(make_registry_rows("Reg1", 0, "k", None, None, "").len(), 0);
 
         for row in make_registry_rows(
             "Reg1",
@@ -1288,7 +1294,7 @@ mod tests {
     /// Tests serialization, deserialization, and error handling for [`EnvironmentRow`].
     #[test]
     fn test_environment_row_roundtrip() {
-        assert!(make_environment_rows("Env1", "n", "v", "").is_empty());
+        assert_eq!(make_environment_rows("Env1", "n", "v", "").len(), 0);
 
         for row in make_environment_rows("Env1", "=PATH", "[INSTALLDIR]", "Comp1") {
             let rec = row.to_record();
@@ -1439,13 +1445,13 @@ mod tests {
         };
         let parsed = MsiServiceConfigRow::from_record(&rec);
         if stage_to_fail == 3 {
-            assert!(parsed.is_err());
+            crate::check!(parsed.is_err());
             return Err(MsiError::Validation {
                 element: "short".to_string(),
                 reason: "short".to_string(),
             });
         }
-        assert_eq!(parsed.as_ref(), Ok(&row));
+        crate::check_eq!(parsed.as_ref(), Ok(&row));
 
         if stage_to_fail == 4 {
             return Err(MsiError::Validation {
@@ -1462,7 +1468,7 @@ mod tests {
             component: comp,
         };
         let rec_no_arg = row_no_arg.to_record();
-        assert_eq!(rec_no_arg.get(4), Some(&FieldValue::Null));
+        crate::check_eq!(rec_no_arg.get(4), Some(&FieldValue::Null));
 
         Ok(())
     }
@@ -1616,13 +1622,13 @@ mod tests {
         };
         let parsed = ServiceConfigRow::from_record(&rec);
         if stage_to_fail == 3 {
-            assert!(parsed.is_err());
+            crate::check!(parsed.is_err());
             return Err(MsiError::Validation {
                 element: "short".to_string(),
                 reason: "short".to_string(),
             });
         }
-        assert_eq!(parsed.as_ref(), Ok(&row));
+        crate::check_eq!(parsed.as_ref(), Ok(&row));
 
         if stage_to_fail == 4 {
             return Err(MsiError::Validation {
@@ -1646,17 +1652,60 @@ mod tests {
         };
         let rec_min = row_min.to_record();
         for col in 5..=11 {
-            assert_eq!(rec_min.get(col), Some(&FieldValue::Null));
+            crate::check_eq!(rec_min.get(col), Some(&FieldValue::Null));
         }
         let parsed_min = ServiceConfigRow::from_record(&rec_min);
-        assert_eq!(parsed_min.as_ref(), Ok(&row_min));
+        crate::check_eq!(parsed_min.as_ref(), Ok(&row_min));
 
         Ok(())
     }
-    #[allow(clippy::cognitive_complexity)]
+
+    /// Verifies negative validation branches in [`ServiceConfigRow::new`] and [`ServiceConfigRow::from_record`].
+    fn assert_service_config_validation_errors() {
+        let comp = ComponentName::from_static("C_MySQL");
+        assert!(
+            ServiceConfigRow::new("", comp, 0, 0, 0, None, None, None, None, None, None, None)
+                .is_err()
+        );
+        assert!(
+            ServiceConfigRow::from_record(&Record::with_fields(vec![FieldValue::String(
+                "A".to_string()
+            )]))
+            .is_err()
+        );
+
+        for (svc, cmp) in [
+            (FieldValue::Null, FieldValue::String("c".to_string())),
+            (
+                FieldValue::String(String::new()),
+                FieldValue::String("c".to_string()),
+            ),
+            (FieldValue::String("svc".to_string()), FieldValue::Null),
+            (
+                FieldValue::String("svc".to_string()),
+                FieldValue::String(String::new()),
+            ),
+        ] {
+            let rec = Record::with_fields(vec![
+                svc,
+                cmp,
+                FieldValue::Short(0),
+                FieldValue::Short(0),
+                FieldValue::Short(0),
+                FieldValue::Null,
+                FieldValue::Null,
+                FieldValue::Null,
+                FieldValue::Null,
+                FieldValue::Null,
+                FieldValue::Null,
+                FieldValue::Null,
+            ]);
+            assert!(ServiceConfigRow::from_record(&rec).is_err());
+        }
+    }
+
     /// Tests `ServiceConfig` schema and typed row conversions.
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn test_service_config_row_and_schema() {
         let schema = service_config_schema();
         assert_eq!(schema.name, "ServiceConfig");
@@ -1664,12 +1713,10 @@ mod tests {
         assert_eq!(schema.primary_keys(), vec!["ServiceName", "Component_"]);
 
         assert!(check_service_config_pipeline(0).is_ok());
-        assert!(check_service_config_pipeline(1).is_err());
-        assert!(check_service_config_pipeline(2).is_err());
-        assert!(check_service_config_pipeline(3).is_err());
-        assert!(check_service_config_pipeline(4).is_err());
+        for err_mode in 1..=4 {
+            assert!(check_service_config_pipeline(err_mode).is_err());
+        }
 
-        // from_record with Long for install flags, Short for action types/delays, and empty strings for text
         let rec_long_flags = Record::with_fields(vec![
             FieldValue::String("SvcLong".to_string()),
             FieldValue::String("C_MySQL".to_string()),
@@ -1721,7 +1768,6 @@ mod tests {
             Ok(None)
         );
 
-        // from_record with Null install flags
         let mut rec_null_flags = rec_long_flags;
         rec_null_flags.set(2, FieldValue::Null);
         rec_null_flags.set(3, FieldValue::Null);
@@ -1731,55 +1777,6 @@ mod tests {
         assert_eq!(parsed_null_flags.as_ref().map(|p| p.on_reinstall), Ok(0));
         assert_eq!(parsed_null_flags.as_ref().map(|p| p.on_uninstall), Ok(0));
 
-        let comp = ComponentName::from_static("C_MySQL");
-
-        // Validation errors
-        assert!(
-            ServiceConfigRow::new("", comp, 0, 0, 0, None, None, None, None, None, None, None)
-                .is_err()
-        );
-
-        let short_rec = Record::with_fields(vec![FieldValue::String("A".to_string())]);
-        assert!(ServiceConfigRow::from_record(&short_rec).is_err());
-
-        let empty_name = Record::with_fields(vec![
-            FieldValue::Null,
-            FieldValue::String("c".to_string()),
-            FieldValue::Short(0),
-            FieldValue::Short(0),
-            FieldValue::Short(0),
-            FieldValue::Null,
-            FieldValue::Null,
-            FieldValue::Null,
-            FieldValue::Null,
-            FieldValue::Null,
-            FieldValue::Null,
-            FieldValue::Null,
-        ]);
-        assert!(ServiceConfigRow::from_record(&empty_name).is_err());
-
-        let empty_comp = Record::with_fields(vec![
-            FieldValue::String("svc".to_string()),
-            FieldValue::Null,
-            FieldValue::Short(0),
-            FieldValue::Short(0),
-            FieldValue::Short(0),
-            FieldValue::Null,
-            FieldValue::Null,
-            FieldValue::Null,
-            FieldValue::Null,
-            FieldValue::Null,
-            FieldValue::Null,
-            FieldValue::Null,
-        ]);
-        assert!(ServiceConfigRow::from_record(&empty_comp).is_err());
-
-        let mut empty_str_name = empty_name;
-        empty_str_name.set(0, FieldValue::String(String::new()));
-        assert!(ServiceConfigRow::from_record(&empty_str_name).is_err());
-
-        let mut empty_str_comp = empty_comp;
-        empty_str_comp.set(1, FieldValue::String(String::new()));
-        assert!(ServiceConfigRow::from_record(&empty_str_comp).is_err());
+        assert_service_config_validation_errors();
     }
 }

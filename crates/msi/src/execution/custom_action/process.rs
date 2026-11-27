@@ -50,7 +50,7 @@ pub fn translate_shell_command(prog: &Path, args: &[String]) -> (PathBuf, Vec<St
     #[cfg(not(target_os = "windows"))]
     if is_batch {
         let mut script_path_buf = prog.to_string_lossy().replace('\\', "/");
-        script_path_buf.truncate(script_path_buf.len() - 4);
+        script_path_buf.truncate(script_path_buf.len().saturating_sub(4));
         script_path_buf.push_str(".sh");
         let mut sh_args = vec![script_path_buf];
         for a in args {
@@ -72,7 +72,7 @@ pub fn translate_shell_command(prog: &Path, args: &[String]) -> (PathBuf, Vec<St
             }
             if arg.eq_ignore_ascii_case("/c") || arg.eq_ignore_ascii_case("/k") {
                 // If there's an immediate next argument, that is the target script or command
-                if let Some(target_cmd) = args.get(idx + 1) {
+                if let Some(target_cmd) = args.get(idx.saturating_add(1)) {
                     script_cmd_found = Some(target_cmd.clone());
                     skip_next = true;
                 }
@@ -94,7 +94,7 @@ pub fn translate_shell_command(prog: &Path, args: &[String]) -> (PathBuf, Vec<St
                 ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat")
             });
             if is_script_ext {
-                script_path_buf.truncate(script_path_buf.len() - 4);
+                script_path_buf.truncate(script_path_buf.len().saturating_sub(4));
                 script_path_buf.push_str(".sh");
             }
             for arg in &mut new_args {
@@ -162,14 +162,14 @@ pub fn parse_command_line(cmd: &str) -> (PathBuf, Vec<String>) {
 ///
 /// # Arguments
 ///
-/// * `prog` - The prog argument.
+/// * `prog` - Executable filename or absolute path to probe.
 ///
 /// # Returns
 ///
-/// `true` if the check succeeds or state matches, `false` otherwise.
+/// `true` if `prog` exists directly as an absolute path or resolves to a regular file in `PATH`.
 pub(crate) fn is_executable_in_path(prog: &Path) -> bool {
     if prog.is_absolute() {
-        return prog.exists();
+        return prog.is_file();
     }
     std::env::var_os("PATH").is_some_and(|path_var| {
         std::env::split_paths(&path_var).any(|dir| dir.join(prog).is_file())

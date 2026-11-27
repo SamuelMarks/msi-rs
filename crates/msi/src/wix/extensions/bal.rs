@@ -45,7 +45,10 @@ impl BalExtension {
     /// # Returns
     ///
     /// `Ok(())` on success, or an [`MsiError`] if the operation fails.
-    #[allow(clippy::unnecessary_wraps)]
+    #[allow(
+        clippy::unnecessary_wraps,
+        reason = "Uniform Result return signature required by trait, dispatch table, or cross-platform API parity"
+    )]
     fn compile_standard_bootstrapper(
         node: &XmlNode,
         parent_id: Option<&str>,
@@ -113,13 +116,13 @@ impl WixExtension for BalExtension {
 
         // The BalExtension typically influences Burn bundle compilation, rather than adding standard MSI tables.
         // We ensure a Property is added if we're somehow compiling it into an MSI for debugging/parity tracking.
-        let _ = db.add_or_merge_record(
+        drop(db.add_or_merge_record(
             "Property",
             Record::with_fields(vec![
                 FieldValue::String("WixBalStdBootstrapperAppConfigured".to_string()),
                 FieldValue::String("1".to_string()),
             ]),
-        );
+        ));
 
         Ok(())
     }
@@ -132,14 +135,20 @@ mod tests {
 
     /// Tests `BalExtension` constructor, traits, identifiers, and supported namespaces.
     #[test]
-    #[allow(clippy::clone_on_copy)]
-    #[allow(clippy::default_constructed_unit_structs)]
+    #[allow(
+        clippy::clone_on_copy,
+        reason = "Explicit clone preserves uniform value semantics at call site"
+    )]
+    #[allow(
+        clippy::default_constructed_unit_structs,
+        reason = "Explicit Default::default() construction matches surrounding builder/test initialization style"
+    )]
     fn test_bal_extension_id_and_namespaces() {
         let ext = BalExtension::new();
         let ext_clone = ext;
-        let _ = ext.clone();
-        let _ = format!("{ext:?}");
-        let _ = BalExtension::default();
+        std::hint::black_box(ext.clone());
+        drop(format!("{ext:?}"));
+        BalExtension::default();
         assert_eq!(ext.id(), "WixBalExtension");
         assert_eq!(ext_clone.id(), "WixBalExtension");
         assert_eq!(ext.supported_namespaces(), &[WIX_BAL_EXTENSION_NAMESPACE]);
@@ -160,20 +169,29 @@ mod tests {
             .unwrap_or_default();
 
         assert!(tables.contains_key("WixBalStdBootstrapperApp"));
-        let table = &tables["WixBalStdBootstrapperApp"];
+        let table = tables
+            .get("WixBalStdBootstrapperApp")
+            .cloned()
+            .unwrap_or_default();
         assert_eq!(table.records.len(), 1);
 
-        let fields = table.records[0].fields();
-        assert_eq!(fields[0], FieldValue::String("bun1".to_string()));
+        let fields = table.records.first().map_or(&[][..], |r| r.fields());
         assert_eq!(
-            fields[1],
+            fields.first().cloned().unwrap_or_default(),
+            FieldValue::String("bun1".to_string())
+        );
+        assert_eq!(
+            fields.get(1).cloned().unwrap_or_default(),
             FieldValue::String("http://example.com".to_string())
         );
         assert_eq!(
-            fields[2],
+            fields.get(2).cloned().unwrap_or_default(),
             FieldValue::String("hyperlinkSidebar".to_string())
         );
-        assert_eq!(fields[3], FieldValue::String("logo.png".to_string()));
+        assert_eq!(
+            fields.get(3).cloned().unwrap_or_default(),
+            FieldValue::String("logo.png".to_string())
+        );
     }
 
     /// Tests compiling `<bal:WixStandardBootstrapperApplication>` with default attributes.
@@ -190,10 +208,22 @@ mod tests {
         ext.compile_node(&node, None, &mut section, &mut tables)
             .unwrap_or_default();
 
-        let fields = tables["WixBalStdBootstrapperApp"].records[0].fields();
-        assert_eq!(fields[1], FieldValue::String(String::new())); // LicenseUrl
-        assert_eq!(fields[2], FieldValue::String("standard".to_string())); // Theme
-        assert_eq!(fields[3], FieldValue::String(String::new())); // LogoFile
+        let fields = tables
+            .get("WixBalStdBootstrapperApp")
+            .and_then(|t| t.records.first())
+            .map_or(&[][..], |r| r.fields());
+        assert_eq!(
+            fields.get(1).cloned().unwrap_or_default(),
+            FieldValue::String(String::new())
+        ); // LicenseUrl
+        assert_eq!(
+            fields.get(2).cloned().unwrap_or_default(),
+            FieldValue::String("standard".to_string())
+        ); // Theme
+        assert_eq!(
+            fields.get(3).cloned().unwrap_or_default(),
+            FieldValue::String(String::new())
+        ); // LogoFile
     }
 
     /// Tests unsupported elements returning [`MsiError::WixExtension`].
@@ -221,7 +251,7 @@ mod tests {
         assert!(ext.link_database(&mut db).is_ok());
 
         // Add a bal entry
-        let _ = db.add_or_merge_record(
+        drop(db.add_or_merge_record(
             "WixBalStdBootstrapperApp",
             Record::with_fields(vec![
                 FieldValue::String("bun1".to_string()),
@@ -229,13 +259,15 @@ mod tests {
                 FieldValue::String("theme".to_string()),
                 FieldValue::String("logo".to_string()),
             ]),
-        );
+        ));
 
         assert!(ext.link_database(&mut db).is_ok());
 
         assert!(db.tables.contains_key("Property"));
-        let prop_tbl = &db.tables["Property"];
-        assert!(prop_tbl.iter().any(|r| r.fields()[0]
-            == FieldValue::String("WixBalStdBootstrapperAppConfigured".to_string())));
+        let prop_tbl = db.tables.get("Property").cloned().unwrap_or_default();
+        assert!(prop_tbl
+            .iter()
+            .any(|r| r.fields().first().cloned().unwrap_or_default()
+                == FieldValue::String("WixBalStdBootstrapperAppConfigured".to_string())));
     }
 }

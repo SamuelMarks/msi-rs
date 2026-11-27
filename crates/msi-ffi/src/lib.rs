@@ -1,11 +1,15 @@
 #![deny(missing_docs)]
 #![deny(clippy::missing_docs_in_private_items)]
-#![allow(non_snake_case)]
+#![deny(clippy::not_unsafe_ptr_arg_deref)]
+#![allow(
+    non_snake_case,
+    reason = "Win32 msi.dll and COM ABI exports require exact PascalCase Microsoft symbol and parameter names"
+)]
 #![allow(
     clippy::significant_drop_tightening,
     clippy::missing_const_for_fn,
-    clippy::not_unsafe_ptr_arg_deref,
-    unused_variables
+    unused_variables,
+    reason = "C-ABI extern functions preserve fixed Win32 reserved parameters and explicit handle-guard lifetimes"
 )]
 //! # msi-ffi
 //!
@@ -21,16 +25,6 @@
 //! - No `unwrap` or `expect`
 //! - Total panic boundary isolation (`catch_unwind`)
 //! - Explicit memory lifecycle management
-
-#![allow(clippy::undocumented_unsafe_blocks)]
-#![cfg_attr(
-    test,
-    allow(
-        clippy::panic,
-        clippy::panic_in_result_fn,
-        clippy::let_underscore_must_use
-    )
-)]
 
 pub mod action;
 pub mod advertisement;

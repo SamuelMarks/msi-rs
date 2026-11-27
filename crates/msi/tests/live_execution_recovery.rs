@@ -34,7 +34,7 @@ fn create_test_sandbox(test_name: &str) -> Result<(PathBuf, PathBuf, PathBuf)> {
     let quarantine_dir = temp_root.join("quarantine");
 
     if temp_root.exists() {
-        let _ = fs::remove_dir_all(&temp_root);
+        drop(fs::remove_dir_all(&temp_root));
     }
     fs::create_dir_all(&target_dir)?;
     fs::create_dir_all(&quarantine_dir)?;
@@ -211,34 +211,34 @@ fn test_live_execution_cabinet_extraction_and_permissions() -> Result<()> {
 
     // Verify files were extracted to target directory: target_dir / "Program Files 64" / "LibScriptApp"
     let installed_dir = target_dir.join("Program Files 64").join("LibScriptApp");
-    assert!(installed_dir.exists());
+    msi::check!(installed_dir.exists());
 
     let entry_file = installed_dir.join("entry.sh");
     let config_file = installed_dir.join("config.json");
     let readme_file = installed_dir.join("readme.txt");
 
-    assert!(entry_file.exists());
-    assert!(config_file.exists());
-    assert!(readme_file.exists());
+    msi::check!(entry_file.exists());
+    msi::check!(config_file.exists());
+    msi::check!(readme_file.exists());
 
     let entry_content = fs::read(&entry_file)?;
-    assert_eq!(entry_content, b"#!/bin/sh\necho Launching Application\n");
+    msi::check_eq!(entry_content, b"#!/bin/sh\necho Launching Application\n");
 
     let config_content = fs::read(&config_file)?;
-    assert_eq!(
+    msi::check_eq!(
         config_content,
         b"{\"database\": \"libscript_db\", \"port\": 3306}\n"
     );
 
     let readme_content = fs::read(&readme_file)?;
-    assert_eq!(readme_content, b"LibScript Product Suite Documentation\n");
+    msi::check_eq!(readme_content, b"LibScript Product Suite Documentation\n");
 
     // Commit transaction and verify quarantine directory is purged
     let tx_commit = tx_exec.commit(&mut worker)?;
-    assert_eq!(tx_commit.return_code(), ERROR_SUCCESS);
-    assert!(!quarantine_dir.exists());
+    msi::check_eq!(tx_commit.return_code(), ERROR_SUCCESS);
+    msi::check!(!quarantine_dir.exists());
 
-    let _ = fs::remove_dir_all(&temp_root);
+    drop(fs::remove_dir_all(&temp_root));
     Ok(())
 }
 
@@ -284,25 +284,25 @@ fn test_live_execution_atomic_recovery_on_failure() -> Result<()> {
     worker.simulate_failure_at("FailCustomAction");
 
     let exec_res = tx_prep.execute(&mut worker);
-    assert!(exec_res.is_err());
+    msi::check!(exec_res.is_err());
 
     // Verify recovery:
     // 1. Existing file was restored from quarantine back to original content
-    assert!(existing_file.exists());
+    msi::check!(existing_file.exists());
     let restored_content = fs::read(&existing_file)?;
-    assert_eq!(restored_content, b"OLD_CUSTOM_DATABASE_SETTINGS\n");
+    msi::check_eq!(restored_content, b"OLD_CUSTOM_DATABASE_SETTINGS\n");
 
     // 2. Newly installed files were purged from disk
     let entry_file = installed_dir.join("entry.sh");
-    assert!(!entry_file.exists());
+    msi::check!(!entry_file.exists());
 
     let readme_file = installed_dir.join("readme.txt");
-    assert!(!readme_file.exists());
+    msi::check!(!readme_file.exists());
 
     // 3. Quarantine storage directory was purged
-    assert!(!quarantine_dir.exists());
+    msi::check!(!quarantine_dir.exists());
 
-    let _ = fs::remove_dir_all(&temp_root);
+    drop(fs::remove_dir_all(&temp_root));
     Ok(())
 }
 
@@ -328,18 +328,18 @@ fn test_live_execution_disk_space_exhaustion() -> Result<()> {
         available_bytes,
     }) = prep_res
     {
-        assert_eq!(volume, "TARGETDIR");
-        assert!(required_bytes > available_bytes);
-        assert_eq!(available_bytes, 10);
+        msi::check_eq!(volume, "TARGETDIR");
+        msi::check!(required_bytes > available_bytes);
+        msi::check_eq!(available_bytes, 10);
     } else {
-        assert!(matches!(prep_res, Err(MsiError::DiskCostExceeded { .. })));
+        msi::check!(matches!(prep_res, Err(MsiError::DiskCostExceeded { .. })));
     }
 
     // Verify no physical directories or files were created
     let installed_dir = target_dir.join("Program Files 64");
-    assert!(!installed_dir.exists());
+    msi::check!(!installed_dir.exists());
 
-    let _ = fs::remove_dir_all(&temp_root);
+    drop(fs::remove_dir_all(&temp_root));
     Ok(())
 }
 
@@ -392,18 +392,18 @@ fn test_live_execution_read_only_target_recovery() -> Result<()> {
         // Restore write permissions so cleanup works
         let mut perms = fs::metadata(&installed_dir)?.permissions();
         perms.set_mode(0o755);
-        let _ = fs::set_permissions(&installed_dir, perms);
+        drop(fs::set_permissions(&installed_dir, perms));
     }
 
     // Either execute failed or succeeded depending on OS permission model
     if res.is_err() {
-        assert_eq!(worker.quarantine_count(), 0);
+        msi::check_eq!(worker.quarantine_count(), 0);
     }
 
     // Canary file was untouched
     let canary_content = fs::read(&canary_file)?;
-    assert_eq!(canary_content, b"CANARY_ALIVE");
+    msi::check_eq!(canary_content, b"CANARY_ALIVE");
 
-    let _ = fs::remove_dir_all(&temp_root);
+    drop(fs::remove_dir_all(&temp_root));
     Ok(())
 }

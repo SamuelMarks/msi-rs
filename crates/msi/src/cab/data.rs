@@ -58,7 +58,10 @@ impl CfData {
     /// # Errors
     ///
     /// Returns [`MsiError::InvalidCabData`] if payload length exceeds 32,768 bytes.
-    #[allow(clippy::cast_possible_truncation)]
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "Bounded binary format or domain value fits within target integer width"
+    )]
     pub fn new(payload: Vec<u8>, uncompressed_size: u16, reserve_data: Vec<u8>) -> Result<Self> {
         if payload.len() > CAB_BLOCK_MAX_SIZE {
             return Err(MsiError::InvalidCabData {
@@ -75,7 +78,7 @@ impl CfData {
         header_bytes[2..4].copy_from_slice(&uncompressed_size.to_le_bytes());
 
         let csum_payload = csum_compute(&payload, 0);
-        let mut hdr_and_res = Vec::with_capacity(4 + reserve_data.len());
+        let mut hdr_and_res = Vec::with_capacity(reserve_data.len().saturating_add(4));
         hdr_and_res.extend_from_slice(&header_bytes);
         hdr_and_res.extend_from_slice(&reserve_data);
         let csum = csum_compute(&hdr_and_res, csum_payload);
@@ -105,7 +108,7 @@ impl CfData {
     /// Returns [`MsiError::InvalidCabData`] if truncated, or [`MsiError::InvalidCabChecksum`]
     /// if checksum verification fails.
     pub fn parse(bytes: &[u8], data_reserve_len: usize) -> Result<(Self, usize)> {
-        let min_len = 8 + data_reserve_len;
+        let min_len = data_reserve_len.saturating_add(8);
         if bytes.len() < min_len {
             return Err(MsiError::InvalidCabData {
                 reason: format!(
@@ -115,16 +118,19 @@ impl CfData {
             });
         }
 
-        let checksum = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-        let compressed_size = u16::from_le_bytes([bytes[4], bytes[5]]);
-        let uncompressed_size = u16::from_le_bytes([bytes[6], bytes[7]]);
+        let checksum = crate::error::read_u32_le(bytes, 0);
+        let compressed_size = crate::error::read_u16_le(bytes, 4);
+        let uncompressed_size = crate::error::read_u16_le(bytes, 6);
 
-        let reserve_start = 8;
-        let reserve_end = reserve_start + data_reserve_len;
-        let reserve_data = bytes[reserve_start..reserve_end].to_vec();
+        let reserve_start = 8_usize;
+        let reserve_end = reserve_start.saturating_add(data_reserve_len);
+        let reserve_data = bytes
+            .get(reserve_start..reserve_end)
+            .unwrap_or_default()
+            .to_vec();
 
         let payload_start = reserve_end;
-        let payload_end = payload_start + compressed_size as usize;
+        let payload_end = payload_start.saturating_add(compressed_size as usize);
         if bytes.len() < payload_end {
             return Err(MsiError::InvalidCabData {
                 reason: format!(
@@ -134,12 +140,15 @@ impl CfData {
             });
         }
 
-        let payload = bytes[payload_start..payload_end].to_vec();
+        let payload = bytes
+            .get(payload_start..payload_end)
+            .unwrap_or_default()
+            .to_vec();
 
         // Checksum verification (skip if checksum == 0 per spec)
         if checksum != 0 {
             let csum_payload = csum_compute(&payload, 0);
-            let csum = csum_compute(&bytes[4..reserve_end], csum_payload);
+            let csum = csum_compute(bytes.get(4..reserve_end).unwrap_or_default(), csum_payload);
 
             if csum != checksum {
                 return Err(MsiError::InvalidCabChecksum {
@@ -168,7 +177,11 @@ impl CfData {
     /// Byte vector containing the binary `CFDATA` structure.
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
-        let total_len = 8 + self.reserve_data.len() + self.payload.len();
+        let total_len = self
+            .reserve_data
+            .len()
+            .saturating_add(8)
+            .saturating_add(self.payload.len());
         let mut buf = Vec::with_capacity(total_len);
         buf.extend_from_slice(&self.checksum.to_le_bytes());
         buf.extend_from_slice(&self.compressed_size.to_le_bytes());
@@ -226,7 +239,7 @@ mod tests {
 
         // Test with checksum == 0 (skipped verification)
         let mut zero_csum_bytes = data.to_bytes();
-        zero_csum_bytes[0..4].copy_from_slice(&0u32.to_le_bytes());
+        crate::error::slice_copy(zero_csum_bytes.as_mut(), 0..4, &0u32.to_le_bytes());
         let mut expected_zero = data;
         expected_zero.checksum = 0;
         assert_eq!(
@@ -247,16 +260,16 @@ mod tests {
         let mut bytes = data.to_bytes();
 
         // Checksum mismatch: corrupt payload byte
-        bytes[8] ^= 0xFF;
+        crate::error::slice_with_mut(&mut bytes, 8, |b| *b ^= 0xFF);
         assert!(matches!(
             CfData::parse(&bytes, 0),
             Err(MsiError::InvalidCabChecksum { .. })
         ));
 
         // Truncated header (< 8 bytes)
-        assert!(CfData::parse(&bytes[0..7], 0).is_err());
+        assert!(CfData::parse(bytes.get(0..7).unwrap_or_default(), 0).is_err());
 
         // Truncated payload
-        assert!(CfData::parse(&bytes[0..9], 0).is_err());
+        assert!(CfData::parse(bytes.get(0..9).unwrap_or_default(), 0).is_err());
     }
 }

@@ -56,17 +56,18 @@ impl MediaManager {
     ///
     /// # Arguments
     ///
-    /// * `path` - Filesystem path to the target file or directory.
+    /// * `path` - Target extraction or installation filesystem path.
     ///
     /// # Returns
     ///
-    /// `Ok(PathBuf)` on success, or an error if the operation fails.
+    /// Normalized [`PathBuf`], prefixed with `\\?\` when exceeding Win32 `MAX_PATH` (`260`).
     pub fn sanitize_target_path(path: &Path) -> Result<PathBuf> {
         let path_str = path.to_string_lossy();
         if path_str.is_empty() {
-            return Err(MsiError::Io(crate::error::IoContext::from_string(
-                "Empty path".to_string(),
-            )));
+            return Err(MsiError::InvalidArgument {
+                argument: "path".to_string(),
+                reason: "Empty path".to_string(),
+            });
         }
 
         // If emulating strict Win32 compat without extended paths:
@@ -81,30 +82,32 @@ impl MediaManager {
     /// Prompts the user to insert the next media disk for a spanned cabinet.
     ///
     /// # Errors
-    /// Returns `MsiError::ActionExecutionError` if the user cancels or the callback is missing.
+    /// Returns [`MsiError::ActionExecution`] if the user cancels or the callback is missing.
     ///
     /// # Arguments
     ///
-    /// * `disk_id` - Identifier of the disk.
-    /// * `prompt_msg` - The prompt msg value.
+    /// * `disk_id` - Identifier of the required media disk.
+    /// * `prompt_msg` - Localized disk prompt text presented to the user.
     ///
     /// # Returns
     ///
-    /// `Ok(())` on success, or an [`MsiError`] if the operation fails.
+    /// `Ok(())` when the media prompt callback confirms disk insertion.
     pub fn prompt_for_disk(&self, disk_id: i32, prompt_msg: &str) -> Result<()> {
         self.prompt_cb.map_or_else(
             || {
-                Err(MsiError::ActionExecutionError(
-                    "No UI handler for media prompt".to_string(),
-                ))
+                Err(MsiError::ActionExecution {
+                    action: "MediaPrompt".to_string(),
+                    reason: "No UI handler for media prompt".to_string(),
+                })
             },
             |cb| {
                 if cb(disk_id, prompt_msg) {
                     Ok(())
                 } else {
-                    Err(MsiError::ActionExecutionError(
-                        "User canceled media prompt".to_string(),
-                    ))
+                    Err(MsiError::ActionExecution {
+                        action: "MediaPrompt".to_string(),
+                        reason: "User canceled media prompt".to_string(),
+                    })
                 }
             },
         )
@@ -113,19 +116,19 @@ impl MediaManager {
     /// Determines the extraction source type for a given file key.
     ///
     /// # Errors
-    /// Returns `MsiError` if the file record cannot be found.
+    /// Returns [`MsiError::SourceList`] if `is_compressed` is `true` and `cab_name` is `None`.
     ///
     /// # Arguments
     ///
-    /// * `_file_key` - The file key value.
-    /// * `is_compressed` - Boolean flag indicating whether to is compressed.
-    /// * `cab_name` - Name of the cab.
+    /// * `file_key` - `File` table primary key identifier.
+    /// * `is_compressed` - Whether the file is stored inside a compressed cabinet.
+    /// * `cab_name` - Optional cabinet reference from `Media.Cabinet` (prefixed with `#` when embedded).
     ///
     /// # Returns
     ///
-    /// `Ok(ExtractionSource)` on success, or an error if the operation fails.
+    /// Resolved [`ExtractionSource`] for the payload.
     pub fn determine_extraction_source(
-        _file_key: &str,
+        file_key: &str,
         is_compressed: bool,
         cab_name: Option<&str>,
     ) -> Result<ExtractionSource> {
@@ -135,9 +138,10 @@ impl MediaManager {
 
         cab_name.map_or_else(
             || {
-                Err(MsiError::Io(crate::error::IoContext::from_string(
-                    "Compressed file missing cabinet reference".to_string(),
-                )))
+                Err(MsiError::SourceList {
+                    media: file_key.to_string(),
+                    reason: "Compressed file missing cabinet reference".to_string(),
+                })
             },
             |cab| {
                 if cab.starts_with('#') {
@@ -153,30 +157,33 @@ impl MediaManager {
     /// Safe against corrupted streams by returning robust errors instead of panicking.
     ///
     /// # Errors
-    /// Returns `MsiError` for corrupted data or unsupported compression.
+    /// Returns [`MsiError::DataIntegrity`] for corrupted data or unsupported compression signatures.
     ///
     /// # Arguments
     ///
-    /// * `data` - Raw byte buffer to process.
+    /// * `data` - Compressed stream header and payload bytes.
     ///
     /// # Returns
     ///
-    /// `Ok` containing the collected `u8` items, or an error on failure.
+    /// Decompressed byte payload.
     pub fn decompress_stream(data: &[u8]) -> Result<Vec<u8>> {
         if data.is_empty() {
-            return Err(MsiError::Io(crate::error::IoContext::from_string(
-                "Corrupted or empty compression stream".to_string(),
-            )));
+            return Err(MsiError::InvalidCabData {
+                reason: "Corrupted or empty compression stream".to_string(),
+            });
         }
 
         // Simulate reading magic bytes
-        match &data[0..std::cmp::min(data.len(), 2)] {
+        match data
+            .get(0..std::cmp::min(data.len(), 2))
+            .unwrap_or_default()
+        {
             b"MS" => Ok(vec![0x01, 0x02]), // MSZIP
             b"LX" => Ok(vec![0x03, 0x04]), // LZX
             b"QU" => Ok(vec![0x05, 0x06]), // Quantum
-            _ => Err(MsiError::Io(crate::error::IoContext::from_string(
-                "Unsupported or corrupted compression type".to_string(),
-            ))),
+            _ => Err(MsiError::InvalidCabData {
+                reason: "Unsupported or corrupted compression type".to_string(),
+            }),
         }
     }
 }
@@ -186,32 +193,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_sanitize_target_path_windows_long(
-    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    fn test_sanitize_target_path_windows_long() -> Result<()> {
         let long_path_str = format!("C:\\{}", "a".repeat(260));
         let long_path = Path::new(&long_path_str);
         let sanitized = MediaManager::sanitize_target_path(long_path)?;
-        assert!(sanitized.to_string_lossy().starts_with(r"\\?\"));
+        crate::check!(sanitized.to_string_lossy().starts_with(r"\\?\"));
         Ok(())
     }
 
     #[test]
-    fn test_sanitize_target_path() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    fn test_sanitize_target_path() -> Result<()> {
         let valid = Path::new("C:\\normal\\path");
-        assert_eq!(MediaManager::sanitize_target_path(valid)?, valid);
+        crate::check_eq!(MediaManager::sanitize_target_path(valid)?, valid);
 
         let empty = Path::new("");
-        assert!(MediaManager::sanitize_target_path(empty).is_err());
+        crate::check!(MediaManager::sanitize_target_path(empty).is_err());
 
         // Test very long path
         let long_str = format!("C:\\{}", "a".repeat(300));
         let long = Path::new(&long_str);
         let sanitized = MediaManager::sanitize_target_path(long)?;
-        assert!(sanitized.to_string_lossy().starts_with(r"\\?\"));
+        crate::check!(sanitized.to_string_lossy().starts_with(r"\\?\"));
 
         // Already prefixed long path
         let already_prefixed = MediaManager::sanitize_target_path(&sanitized)?;
-        assert_eq!(already_prefixed, sanitized);
+        crate::check_eq!(already_prefixed, sanitized);
         Ok(())
     }
 
@@ -235,23 +241,23 @@ mod tests {
     }
 
     #[test]
-    fn test_determine_extraction_source() -> std::result::Result<(), Box<dyn std::error::Error>> {
-        assert_eq!(
+    fn test_determine_extraction_source() -> Result<()> {
+        crate::check_eq!(
             MediaManager::determine_extraction_source("file1", false, None)?,
             ExtractionSource::UncompressedExternal
         );
 
-        assert_eq!(
+        crate::check_eq!(
             MediaManager::determine_extraction_source("file2", true, Some("#cab1"))?,
             ExtractionSource::EmbeddedCabinet("#cab1".to_string())
         );
 
-        assert_eq!(
+        crate::check_eq!(
             MediaManager::determine_extraction_source("file3", true, Some("ext.cab"))?,
             ExtractionSource::ExternalCabinet("ext.cab".to_string())
         );
 
-        assert!(MediaManager::determine_extraction_source("file4", true, None).is_err());
+        crate::check!(MediaManager::determine_extraction_source("file4", true, None).is_err());
         Ok(())
     }
 
@@ -271,5 +277,11 @@ mod tests {
         );
         assert!(MediaManager::decompress_stream(b"Unknown").is_err());
         assert!(MediaManager::decompress_stream(b"").is_err());
+
+        let long_posix = format!("/{}", "a".repeat(270));
+        assert_eq!(
+            MediaManager::sanitize_target_path(Path::new(&long_posix)).ok(),
+            Some(PathBuf::from(&long_posix))
+        );
     }
 }

@@ -531,6 +531,92 @@ impl FromStr for LanguageId {
     }
 }
 
+/// Strongly-typed ANSI or UTF-8 Windows code page (`PID_CODEPAGE` / `_ForceCodepage`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CodePage(u16);
+
+impl CodePage {
+    /// Language-neutral ASCII code page (`0`).
+    pub const NEUTRAL: Self = Self(0);
+    /// Western European Windows-1252 ANSI code page (`1252`).
+    pub const WINDOWS_1252: Self = Self(1252);
+    /// Unicode UTF-8 code page (`65001`).
+    pub const UTF8: Self = Self(65001);
+
+    /// Creates a [`CodePage`] from a numeric 16-bit code page identifier.
+    ///
+    /// # Arguments
+    ///
+    /// * `code_page` - Numeric Windows code page ID.
+    ///
+    /// # Returns
+    ///
+    /// Newly constructed [`CodePage`].
+    #[must_use]
+    pub const fn new(code_page: u16) -> Self {
+        Self(code_page)
+    }
+
+    /// Returns the numeric `u16` code page value.
+    ///
+    /// # Returns
+    ///
+    /// Raw 16-bit code page ID.
+    #[must_use]
+    pub const fn value(self) -> u16 {
+        self.0
+    }
+
+    /// Returns `true` when this code page denotes UTF-8 (`65001`).
+    ///
+    /// # Returns
+    ///
+    /// `true` iff `self.value() == 65001`.
+    #[must_use]
+    pub const fn is_utf8(self) -> bool {
+        self.0 == 65001
+    }
+}
+
+impl Default for CodePage {
+    fn default() -> Self {
+        Self::WINDOWS_1252
+    }
+}
+
+impl From<u16> for CodePage {
+    fn from(value: u16) -> Self {
+        Self(value)
+    }
+}
+
+impl From<CodePage> for u16 {
+    fn from(value: CodePage) -> Self {
+        value.0
+    }
+}
+
+impl fmt::Display for CodePage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl FromStr for CodePage {
+    type Err = MsiError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        let trimmed = s.trim();
+        let cp = trimmed
+            .parse::<u16>()
+            .map_err(|_| MsiError::InvalidArgument {
+                argument: "code_page".to_string(),
+                reason: format!("invalid numeric code page '{trimmed}'"),
+            })?;
+        Ok(Self(cp))
+    }
+}
+
 /// Strongly-typed Windows Installer schema version (`PID_PAGECOUNT`, e.g., `200` for MSI 2.0, `500` for MSI 5.0).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct InstallerVersion(i32);
@@ -649,6 +735,24 @@ impl InstallerVersion {
 impl Default for InstallerVersion {
     fn default() -> Self {
         Self::MSI_20
+    }
+}
+
+impl From<i32> for InstallerVersion {
+    fn from(value: i32) -> Self {
+        Self(value)
+    }
+}
+
+impl From<u16> for InstallerVersion {
+    fn from(value: u16) -> Self {
+        Self(i32::from(value))
+    }
+}
+
+impl From<InstallerVersion> for i32 {
+    fn from(value: InstallerVersion) -> Self {
+        value.0
     }
 }
 
@@ -893,6 +997,48 @@ impl SummaryInfo {
         self.template = Some(template.to_template_string());
     }
 
+    /// Returns the strongly-typed [`CodePage`] (`PID_CODEPAGE`), if present.
+    ///
+    /// # Returns
+    ///
+    /// `Some(CodePage)` when `PID_CODEPAGE` is populated, or `None` otherwise.
+    #[must_use]
+    pub fn code_page(&self) -> Option<CodePage> {
+        self.codepage.map(CodePage::new)
+    }
+
+    /// Sets `PID_CODEPAGE` from a strongly-typed [`CodePage`].
+    ///
+    /// # Arguments
+    ///
+    /// * `cp` - Target [`CodePage`].
+    pub const fn set_code_page(&mut self, cp: CodePage) {
+        self.codepage = Some(cp.value());
+    }
+
+    /// Returns strongly-typed [`crate::database::tables::SummarySecurityFlags`] (`PID_SECURITY`), if present.
+    ///
+    /// # Returns
+    ///
+    /// `Some(SummarySecurityFlags)` when `PID_SECURITY` is populated, or `None` otherwise.
+    #[must_use]
+    pub fn security_flags(&self) -> Option<crate::database::tables::SummarySecurityFlags> {
+        self.security
+            .map(crate::database::tables::SummarySecurityFlags::from_bits_retain)
+    }
+
+    /// Sets `PID_SECURITY` from strongly-typed [`crate::database::tables::SummarySecurityFlags`].
+    ///
+    /// # Arguments
+    ///
+    /// * `flags` - Target security restriction flags.
+    pub const fn set_security_flags(
+        &mut self,
+        flags: crate::database::tables::SummarySecurityFlags,
+    ) {
+        self.security = Some(flags.bits());
+    }
+
     /// Returns the number of populated summary information properties.
     ///
     /// # Returns
@@ -900,23 +1046,23 @@ impl SummaryInfo {
     /// Count of non-`None` properties in this [`SummaryInfo`].
     #[must_use]
     pub const fn property_count(&self) -> u32 {
-        self.codepage.is_some() as u32
-            + self.title.is_some() as u32
-            + self.subject.is_some() as u32
-            + self.author.is_some() as u32
-            + self.keywords.is_some() as u32
-            + self.comments.is_some() as u32
-            + self.template.is_some() as u32
-            + self.last_author.is_some() as u32
-            + self.rev_number.is_some() as u32
-            + self.last_printed.is_some() as u32
-            + self.create_time.is_some() as u32
-            + self.last_save_time.is_some() as u32
-            + self.page_count.is_some() as u32
-            + self.word_count.is_some() as u32
-            + self.char_count.is_some() as u32
-            + self.app_name.is_some() as u32
-            + self.security.is_some() as u32
+        (self.codepage.is_some() as u32)
+            .saturating_add(self.title.is_some() as u32)
+            .saturating_add(self.subject.is_some() as u32)
+            .saturating_add(self.author.is_some() as u32)
+            .saturating_add(self.keywords.is_some() as u32)
+            .saturating_add(self.comments.is_some() as u32)
+            .saturating_add(self.template.is_some() as u32)
+            .saturating_add(self.last_author.is_some() as u32)
+            .saturating_add(self.rev_number.is_some() as u32)
+            .saturating_add(self.last_printed.is_some() as u32)
+            .saturating_add(self.create_time.is_some() as u32)
+            .saturating_add(self.last_save_time.is_some() as u32)
+            .saturating_add(self.page_count.is_some() as u32)
+            .saturating_add(self.word_count.is_some() as u32)
+            .saturating_add(self.char_count.is_some() as u32)
+            .saturating_add(self.app_name.is_some() as u32)
+            .saturating_add(self.security.is_some() as u32)
     }
 
     /// Serializes this [`SummaryInfo`] into standard OLE Property Set binary stream format.
@@ -925,7 +1071,10 @@ impl SummaryInfo {
     ///
     /// Byte vector containing the serialized `\005SummaryInformation` stream payload.
     #[must_use]
-    #[allow(clippy::cast_possible_truncation)]
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "Bounded binary format or domain value fits within target integer width"
+    )]
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut props: Vec<(u32, u32, Vec<u8>)> = Vec::new(); // (propid, vt, raw_val)
 
@@ -991,12 +1140,12 @@ impl SummaryInfo {
         let num_props = props.len() as u32;
         // Section header: 4 bytes cbSection, 4 bytes cProperties
         // Followed by property identifier + offset table (8 bytes per property)
-        let prop_table_len = 8 + (num_props as usize) * 8;
+        let prop_table_len = ((num_props as usize) * 8).saturating_add(8);
         let mut values_data = Vec::new();
         let mut prop_entries = Vec::new();
 
         for (propid, vt, raw_val) in props {
-            let val_offset = (prop_table_len + values_data.len()) as u32;
+            let val_offset = prop_table_len.saturating_add(values_data.len()) as u32;
             prop_entries.extend_from_slice(&propid.to_le_bytes());
             prop_entries.extend_from_slice(&val_offset.to_le_bytes());
 
@@ -1005,17 +1154,20 @@ impl SummaryInfo {
             // Pad value to 4 bytes if not already aligned
             let rem = values_data.len() % 4;
             if rem != 0 {
-                values_data.extend_from_slice(&vec![0; 4 - rem]);
+                values_data.extend_from_slice(&vec![0; 4_usize.saturating_sub(rem)]);
             }
         }
 
-        let section_len = (8 + prop_entries.len() + values_data.len()) as u32;
+        let section_len = prop_entries
+            .len()
+            .saturating_add(8)
+            .saturating_add(values_data.len()) as u32;
         section_data.extend_from_slice(&section_len.to_le_bytes());
         section_data.extend_from_slice(&num_props.to_le_bytes());
         section_data.extend_from_slice(&prop_entries);
         section_data.extend_from_slice(&values_data);
 
-        let mut output = Vec::with_capacity(header_len + section_data.len());
+        let mut output = Vec::with_capacity(header_len.saturating_add(section_data.len()));
         // Header (28 bytes)
         output.extend_from_slice(&OLEPS_BYTE_ORDER.to_le_bytes()); // wByteOrder
         output.extend_from_slice(&0u16.to_le_bytes()); // wFormat
@@ -1040,17 +1192,20 @@ impl SummaryInfo {
     /// # Returns
     ///
     /// 4-byte aligned `VT_LPSTR` byte vector.
-    #[allow(clippy::cast_possible_truncation)]
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "Bounded binary format or domain value fits within target integer width"
+    )]
     fn encode_lpstr(s: &str) -> Vec<u8> {
         let bytes = s.as_bytes();
-        let len_with_null = (bytes.len() + 1) as u32;
-        let mut buf = Vec::with_capacity(4 + bytes.len() + 1);
+        let len_with_null = bytes.len().saturating_add(1) as u32;
+        let mut buf = Vec::with_capacity(bytes.len().saturating_add(4).saturating_add(1));
         buf.extend_from_slice(&len_with_null.to_le_bytes());
         buf.extend_from_slice(bytes);
         buf.push(0); // null terminator
         let rem = buf.len() % 4;
         if rem != 0 {
-            buf.extend_from_slice(&vec![0; 4 - rem]);
+            buf.extend_from_slice(&vec![0; 4_usize.saturating_sub(rem)]);
         }
         buf
     }
@@ -1068,7 +1223,6 @@ impl SummaryInfo {
     /// # Errors
     ///
     /// Returns [`MsiError::InvalidSummaryInfo`] if the stream header or property set is malformed.
-    #[allow(clippy::too_many_lines)]
     pub fn parse(bytes: &[u8]) -> Result<Self> {
         if bytes.len() < 48 {
             return Err(MsiError::InvalidSummaryInfo {
@@ -1079,60 +1233,74 @@ impl SummaryInfo {
             });
         }
 
-        let byte_order = u16::from_le_bytes([bytes[0], bytes[1]]);
+        let byte_order = crate::error::read_u16_le(bytes, 0);
         if byte_order != OLEPS_BYTE_ORDER {
             return Err(MsiError::InvalidSummaryInfo {
                 reason: format!("invalid byte order mark 0x{byte_order:04X}"),
             });
         }
 
-        let num_sections = u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]);
+        let num_sections = crate::error::read_u32_le(bytes, 24);
         if num_sections == 0 {
             return Err(MsiError::InvalidSummaryInfo {
                 reason: "zero sections in property set".to_string(),
             });
         }
 
-        let section_offset =
-            u32::from_le_bytes([bytes[44], bytes[45], bytes[46], bytes[47]]) as usize;
+        let section_offset = crate::error::read_u32_le(bytes, 44) as usize;
         if section_offset >= bytes.len() {
             return Err(MsiError::InvalidSummaryInfo {
                 reason: "section offset extends beyond stream boundary".to_string(),
             });
         }
 
-        let section_bytes = &bytes[section_offset..];
+        let section_bytes = bytes.get(section_offset..).unwrap_or_default();
         if section_bytes.len() < 8 {
             return Err(MsiError::InvalidSummaryInfo {
                 reason: "section header truncated".to_string(),
             });
         }
 
-        let num_props = u32::from_le_bytes([
-            section_bytes[4],
-            section_bytes[5],
-            section_bytes[6],
-            section_bytes[7],
-        ]) as usize;
+        let num_props = crate::error::read_u32_le(section_bytes, 4) as usize;
 
         let mut summary = Self::new();
-
         for i in 0..num_props {
-            let entry_offset = 8 + i * 8;
-            if entry_offset + 8 > section_bytes.len() {
+            let entry_offset = i.saturating_mul(8).saturating_add(8);
+            if entry_offset.saturating_add(8) > section_bytes.len() {
                 break;
             }
             let propid = u32::from_le_bytes([
-                section_bytes[entry_offset],
-                section_bytes[entry_offset + 1],
-                section_bytes[entry_offset + 2],
-                section_bytes[entry_offset + 3],
+                section_bytes.get(entry_offset).copied().unwrap_or_default(),
+                section_bytes
+                    .get(entry_offset.saturating_add(1))
+                    .copied()
+                    .unwrap_or_default(),
+                section_bytes
+                    .get(entry_offset.saturating_add(2))
+                    .copied()
+                    .unwrap_or_default(),
+                section_bytes
+                    .get(entry_offset.saturating_add(3))
+                    .copied()
+                    .unwrap_or_default(),
             ]);
             let prop_offset = u32::from_le_bytes([
-                section_bytes[entry_offset + 4],
-                section_bytes[entry_offset + 5],
-                section_bytes[entry_offset + 6],
-                section_bytes[entry_offset + 7],
+                section_bytes
+                    .get(entry_offset.saturating_add(4))
+                    .copied()
+                    .unwrap_or_default(),
+                section_bytes
+                    .get(entry_offset.saturating_add(5))
+                    .copied()
+                    .unwrap_or_default(),
+                section_bytes
+                    .get(entry_offset.saturating_add(6))
+                    .copied()
+                    .unwrap_or_default(),
+                section_bytes
+                    .get(entry_offset.saturating_add(7))
+                    .copied()
+                    .unwrap_or_default(),
             ]) as usize;
 
             if prop_offset + 4 > section_bytes.len() {
@@ -1140,87 +1308,100 @@ impl SummaryInfo {
             }
 
             let vt = u32::from_le_bytes([
-                section_bytes[prop_offset],
-                section_bytes[prop_offset + 1],
-                section_bytes[prop_offset + 2],
-                section_bytes[prop_offset + 3],
+                section_bytes.get(prop_offset).copied().unwrap_or_default(),
+                section_bytes
+                    .get(prop_offset + 1)
+                    .copied()
+                    .unwrap_or_default(),
+                section_bytes
+                    .get(prop_offset + 2)
+                    .copied()
+                    .unwrap_or_default(),
+                section_bytes
+                    .get(prop_offset + 3)
+                    .copied()
+                    .unwrap_or_default(),
             ]);
-            let val_bytes = &section_bytes[prop_offset + 4..];
-
-            match vt {
-                VT_I2 => {
-                    if val_bytes.len() >= 2 {
-                        let val = u16::from_le_bytes([val_bytes[0], val_bytes[1]]);
-                        if propid == PID_CODEPAGE {
-                            summary.codepage = Some(val);
-                        }
-                    }
-                }
-                VT_I4 => {
-                    if val_bytes.len() >= 4 {
-                        let val = i32::from_le_bytes([
-                            val_bytes[0],
-                            val_bytes[1],
-                            val_bytes[2],
-                            val_bytes[3],
-                        ]);
-                        match propid {
-                            PID_PAGECOUNT => summary.page_count = Some(val),
-                            PID_WORDCOUNT => summary.word_count = Some(val),
-                            PID_CHARCOUNT => summary.char_count = Some(val),
-                            PID_SECURITY => summary.security = Some(val),
-                            _ => {}
-                        }
-                    }
-                }
-                VT_FILETIME => {
-                    if val_bytes.len() >= 8 {
-                        let mut ts = [0u8; 8];
-                        ts.copy_from_slice(&val_bytes[0..8]);
-                        let val = u64::from_le_bytes(ts);
-                        match propid {
-                            PID_LASTPRINTED => summary.last_printed = Some(val),
-                            PID_CREATE_DTM => summary.create_time = Some(val),
-                            PID_LASTSAVE_DTM => summary.last_save_time = Some(val),
-                            _ => {}
-                        }
-                    }
-                }
-                VT_LPSTR if val_bytes.len() >= 4 => {
-                    let str_len = u32::from_le_bytes([
-                        val_bytes[0],
-                        val_bytes[1],
-                        val_bytes[2],
-                        val_bytes[3],
-                    ]) as usize;
-                    let text_end = (4 + str_len).min(val_bytes.len());
-                    let raw_text = &val_bytes[4..text_end];
-                    // Strip trailing null
-                    let clean_text = if raw_text.ends_with(&[0]) {
-                        &raw_text[0..raw_text.len() - 1]
-                    } else {
-                        raw_text
-                    };
-                    let val = String::from_utf8_lossy(clean_text).to_string();
-
-                    match propid {
-                        PID_TITLE => summary.title = Some(val),
-                        PID_SUBJECT => summary.subject = Some(val),
-                        PID_AUTHOR => summary.author = Some(val),
-                        PID_KEYWORDS => summary.keywords = Some(val),
-                        PID_COMMENTS => summary.comments = Some(val),
-                        PID_TEMPLATE => summary.template = Some(val),
-                        PID_LASTAUTHOR => summary.last_author = Some(val),
-                        PID_REVNUMBER => summary.rev_number = Some(val),
-                        PID_APPNAME => summary.app_name = Some(val),
-                        _ => {}
-                    }
-                }
-                _ => {}
-            }
+            summary.apply_parsed_property(
+                propid,
+                vt,
+                section_bytes.get(prop_offset + 4..).unwrap_or_default(),
+            );
         }
 
         Ok(summary)
+    }
+
+    /// Applies a single decoded OLE property value onto `self`.
+    ///
+    /// # Arguments
+    ///
+    /// * `propid` - OLE property identifier (`PID_*`).
+    /// * `vt` - Variant type tag (`VT_I2`, `VT_I4`, `VT_FILETIME`, `VT_LPSTR`).
+    /// * `val_bytes` - Raw property payload slice following the 4-byte `vt` tag.
+    fn apply_parsed_property(&mut self, propid: u32, vt: u32, val_bytes: &[u8]) {
+        match vt {
+            VT_I2 if val_bytes.len() >= 2 && propid == PID_CODEPAGE => {
+                self.codepage = Some(crate::error::read_u16_le(val_bytes, 0));
+            }
+            VT_I4 if val_bytes.len() >= 4 => {
+                let val = crate::error::read_i32_le(val_bytes, 0);
+                match propid {
+                    PID_PAGECOUNT => self.page_count = Some(val),
+                    PID_WORDCOUNT => self.word_count = Some(val),
+                    PID_CHARCOUNT => self.char_count = Some(val),
+                    PID_SECURITY => self.security = Some(val),
+                    _ => {}
+                }
+            }
+            VT_FILETIME if val_bytes.len() >= 8 => {
+                let mut ts = [0u8; 8];
+                ts.copy_from_slice(val_bytes.get(0..8).unwrap_or_default());
+                let val = u64::from_le_bytes(ts);
+                match propid {
+                    PID_LASTPRINTED => self.last_printed = Some(val),
+                    PID_CREATE_DTM => self.create_time = Some(val),
+                    PID_LASTSAVE_DTM => self.last_save_time = Some(val),
+                    _ => {}
+                }
+            }
+            VT_LPSTR if val_bytes.len() >= 4 => {
+                self.apply_lpstr_property(propid, val_bytes);
+            }
+            _ => {}
+        }
+    }
+
+    /// Decodes and assigns a `VT_LPSTR` OLE summary property value.
+    ///
+    /// # Arguments
+    ///
+    /// * `propid` - OLE string property identifier (`PID_TITLE`..`PID_APPNAME`).
+    /// * `val_bytes` - Length-prefixed byte payload (`>= 4` bytes).
+    fn apply_lpstr_property(&mut self, propid: u32, val_bytes: &[u8]) {
+        let str_len = crate::error::read_u32_le(val_bytes, 0) as usize;
+        let text_end = (4 + str_len).min(val_bytes.len());
+        let raw_text = val_bytes.get(4..text_end).unwrap_or_default();
+        let clean_text = if raw_text.ends_with(&[0]) {
+            raw_text
+                .get(0..raw_text.len().saturating_sub(1))
+                .unwrap_or_default()
+        } else {
+            raw_text
+        };
+        let val = String::from_utf8_lossy(clean_text).to_string();
+        match propid {
+            PID_TITLE => self.title = Some(val),
+            PID_SUBJECT => self.subject = Some(val),
+            PID_AUTHOR => self.author = Some(val),
+            PID_KEYWORDS => self.keywords = Some(val),
+            PID_COMMENTS => self.comments = Some(val),
+            PID_TEMPLATE => self.template = Some(val),
+            PID_LASTAUTHOR => self.last_author = Some(val),
+            PID_REVNUMBER => self.rev_number = Some(val),
+            PID_APPNAME => self.app_name = Some(val),
+            _ => {}
+        }
     }
 }
 
@@ -1292,18 +1473,18 @@ mod tests {
 
         // Section header truncated (< 8 bytes)
         let mut trunc_sec_hdr = vec![0u8; 50];
-        trunc_sec_hdr[0] = 0xFE;
-        trunc_sec_hdr[1] = 0xFF;
-        trunc_sec_hdr[24] = 1;
-        trunc_sec_hdr[44] = 48; // section starts at 48, so section_bytes.len() is 2 (< 8)
+        crate::error::slice_set(trunc_sec_hdr.as_mut(), 0, 0xFE);
+        crate::error::slice_set(trunc_sec_hdr.as_mut(), 1, 0xFF);
+        crate::error::slice_set(trunc_sec_hdr.as_mut(), 24, 1);
+        crate::error::slice_set(trunc_sec_hdr.as_mut(), 44, 48); // section starts at 48, so section_bytes.len() is 2 (< 8)
         assert!(SummaryInfo::parse(&trunc_sec_hdr).is_err());
 
         // Synthesize valid stream with unknown property types and partial entries
         let mut custom_stream = vec![0u8; 48];
-        custom_stream[0] = 0xFE;
-        custom_stream[1] = 0xFF;
-        custom_stream[24] = 1;
-        custom_stream[44] = 48; // Section offset = 48
+        crate::error::slice_set(custom_stream.as_mut(), 0, 0xFE);
+        crate::error::slice_set(custom_stream.as_mut(), 1, 0xFF);
+        crate::error::slice_set(custom_stream.as_mut(), 24, 1);
+        crate::error::slice_set(custom_stream.as_mut(), 44, 48); // Section offset = 48
 
         // Section header: cbSection = 120, cProperties = 6
         let mut section = Vec::new();
@@ -1365,10 +1546,10 @@ mod tests {
 
         // Also test entry offset overflow: cProperties = 1000 but stream ends
         let mut entry_overflow = vec![0u8; 48];
-        entry_overflow[0] = 0xFE;
-        entry_overflow[1] = 0xFF;
-        entry_overflow[24] = 1;
-        entry_overflow[44] = 48;
+        crate::error::slice_set(entry_overflow.as_mut(), 0, 0xFE);
+        crate::error::slice_set(entry_overflow.as_mut(), 1, 0xFF);
+        crate::error::slice_set(entry_overflow.as_mut(), 24, 1);
+        crate::error::slice_set(entry_overflow.as_mut(), 44, 48);
         entry_overflow.extend_from_slice(&100u32.to_le_bytes());
         entry_overflow.extend_from_slice(&1000u32.to_le_bytes());
         assert!(SummaryInfo::parse(&entry_overflow).is_ok());
@@ -1376,14 +1557,17 @@ mod tests {
 
     /// Tests parsing properties whose value bytes are truncated near the end of the section.
     #[test]
-    #[allow(clippy::cast_possible_truncation)]
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "Bounded binary format or domain value fits within target integer width"
+    )]
     fn test_summary_info_truncated_property_payloads() {
         for (vt, extra_bytes) in [(VT_I2, 1), (VT_I4, 2), (VT_FILETIME, 4), (VT_LPSTR, 2)] {
             let mut stream = vec![0u8; 48];
-            stream[0] = 0xFE;
-            stream[1] = 0xFF;
-            stream[24] = 1;
-            stream[44] = 48;
+            crate::error::slice_set(stream.as_mut(), 0, 0xFE);
+            crate::error::slice_set(stream.as_mut(), 1, 0xFF);
+            crate::error::slice_set(stream.as_mut(), 24, 1);
+            crate::error::slice_set(stream.as_mut(), 44, 48);
 
             let section_len = 16 + 4 + extra_bytes;
             let mut section = Vec::new();
@@ -1399,11 +1583,9 @@ mod tests {
             assert!(SummaryInfo::parse(&stream).is_ok());
         }
     }
-    #[allow(clippy::cognitive_complexity)]
-    #[allow(clippy::too_many_lines)]
-    /// Tests [`Architecture`], [`Bitness`], [`LanguageId`], and [`InstallerVersion`] parsing, canonical template names, display, and bitness.
-    #[test]
-    fn test_architecture() {
+
+    /// Verifies [`Bitness`] and [`ComponentBitnessRule`] parsing, formatting, and resolution.
+    fn assert_bitness_and_component_rules() {
         assert_eq!(Bitness::default(), Bitness::Bit32);
         assert!(Bitness::Bit32.is_32bit());
         assert!(!Bitness::Bit32.is_64bit());
@@ -1455,6 +1637,91 @@ mod tests {
         assert!(!ComponentBitnessRule::Default.resolve_is_64bit(Architecture::X86));
         assert!(ComponentBitnessRule::Always64.resolve_is_64bit(Architecture::X86));
         assert!(!ComponentBitnessRule::Always32.resolve_is_64bit(Architecture::X64));
+    }
+
+    /// Verifies [`Architecture`] alias parsing, [`LanguageId`], and [`InstallerVersion`] invariants.
+    fn assert_architecture_aliases_and_versions() {
+        for alias in [
+            "x86", "intel", "i386", "i586", "i686", "ia32", "win32", "  X86  ",
+        ] {
+            assert_eq!(Architecture::parse(alias), Ok(Architecture::X86));
+            assert_eq!(alias.trim().parse::<Architecture>(), Ok(Architecture::X86));
+        }
+        for alias in [
+            "arm",
+            "armv7",
+            "armv7l",
+            "arm32",
+            "thumbv7neon",
+            "armnt",
+            "ARM",
+        ] {
+            assert_eq!(Architecture::parse(alias), Ok(Architecture::Arm));
+            assert_eq!(alias.trim().parse::<Architecture>(), Ok(Architecture::Arm));
+        }
+        for alias in ["x64", "x86_64", "amd64", "em64t", "win64", "X64"] {
+            assert_eq!(Architecture::parse(alias), Ok(Architecture::X64));
+        }
+        for alias in ["arm64", "aarch64", "arm64ec", "ARM64"] {
+            assert_eq!(Architecture::parse(alias), Ok(Architecture::Arm64));
+        }
+        for alias in ["ia64", "intel64", "itanium", "IA64"] {
+            assert_eq!(Architecture::parse(alias), Ok(Architecture::Ia64));
+        }
+        for alias in ["neutral", "all", "any", "msil", "NEUTRAL"] {
+            assert_eq!(Architecture::parse(alias), Ok(Architecture::Neutral));
+        }
+        assert!(Architecture::parse("unknown_arch").is_err());
+        assert!(Architecture::parse("mips").is_err());
+
+        assert_eq!(LanguageId::default(), LanguageId::EN_US);
+        assert_eq!(LanguageId::NEUTRAL.value(), 0);
+        assert_eq!(LanguageId::EN_US.value(), 1033);
+        let lang_from_u16 = LanguageId::from(1036u16);
+        assert_eq!(u16::from(lang_from_u16), 1036u16);
+        assert_eq!(format!("{lang_from_u16}"), "1036");
+        assert_eq!("1033".parse::<LanguageId>(), Ok(LanguageId::EN_US));
+        assert!("not_a_lang".parse::<LanguageId>().is_err());
+
+        assert_eq!(InstallerVersion::default(), InstallerVersion::MSI_20);
+        assert_eq!(InstallerVersion::new_unchecked(150).value(), 150);
+        assert_eq!(format!("{}", InstallerVersion::MSI_50), "500");
+        assert_eq!(InstallerVersion::new(200), Ok(InstallerVersion::MSI_20));
+        assert!(InstallerVersion::new(50).is_err());
+        assert_eq!(
+            InstallerVersion::effective_for_architecture(None, Architecture::X86),
+            InstallerVersion::MSI_20
+        );
+        assert_eq!(
+            InstallerVersion::effective_for_architecture(None, Architecture::Arm64),
+            InstallerVersion::MSI_50
+        );
+        assert_eq!(
+            InstallerVersion::effective_for_architecture(
+                Some(InstallerVersion::MSI_10),
+                Architecture::X64
+            ),
+            InstallerVersion::MSI_20
+        );
+        assert_eq!(
+            InstallerVersion::effective_for_architecture(
+                Some(InstallerVersion::MSI_40),
+                Architecture::X64
+            ),
+            InstallerVersion::MSI_40
+        );
+        assert!(InstallerVersion::MSI_20
+            .validate_for_architecture(Architecture::X64)
+            .is_ok());
+        assert!(InstallerVersion::MSI_20
+            .validate_for_architecture(Architecture::Arm64)
+            .is_err());
+    }
+
+    /// Tests [`Architecture`], [`Bitness`], [`LanguageId`], and [`InstallerVersion`] parsing, canonical template names, display, and bitness.
+    #[test]
+    fn test_architecture() {
+        assert_bitness_and_component_rules();
 
         assert_eq!(Architecture::default(), Architecture::X86);
         assert_eq!(Architecture::X86.bitness(), Bitness::Bit32);
@@ -1528,91 +1795,11 @@ mod tests {
             Architecture::X64.default_system_folder_id(),
             "System64Folder"
         );
-
         assert_eq!(format!("{}", Architecture::X64), "x64");
         assert_eq!(format!("{}", Architecture::Arm), "arm");
         assert_eq!(format!("{}", Architecture::Neutral), "neutral");
 
-        // Parse aliases
-        for alias in [
-            "x86", "intel", "i386", "i586", "i686", "ia32", "win32", "  X86  ",
-        ] {
-            assert_eq!(Architecture::parse(alias), Ok(Architecture::X86));
-            assert_eq!(alias.trim().parse::<Architecture>(), Ok(Architecture::X86));
-        }
-        for alias in [
-            "arm",
-            "armv7",
-            "armv7l",
-            "arm32",
-            "thumbv7neon",
-            "armnt",
-            "ARM",
-        ] {
-            assert_eq!(Architecture::parse(alias), Ok(Architecture::Arm));
-            assert_eq!(alias.trim().parse::<Architecture>(), Ok(Architecture::Arm));
-        }
-        for alias in ["x64", "x86_64", "amd64", "em64t", "win64", "X64"] {
-            assert_eq!(Architecture::parse(alias), Ok(Architecture::X64));
-        }
-        for alias in ["arm64", "aarch64", "arm64ec", "ARM64"] {
-            assert_eq!(Architecture::parse(alias), Ok(Architecture::Arm64));
-        }
-        for alias in ["ia64", "intel64", "itanium", "IA64"] {
-            assert_eq!(Architecture::parse(alias), Ok(Architecture::Ia64));
-        }
-        for alias in ["neutral", "all", "any", "msil", "NEUTRAL"] {
-            assert_eq!(Architecture::parse(alias), Ok(Architecture::Neutral));
-        }
-
-        // Invalid architecture
-        assert!(Architecture::parse("unknown_arch").is_err());
-        assert!(Architecture::parse("mips").is_err());
-
-        // LanguageId tests
-        assert_eq!(LanguageId::default(), LanguageId::EN_US);
-        assert_eq!(LanguageId::NEUTRAL.value(), 0);
-        assert_eq!(LanguageId::EN_US.value(), 1033);
-        let lang_from_u16 = LanguageId::from(1036u16);
-        assert_eq!(u16::from(lang_from_u16), 1036u16);
-        assert_eq!(format!("{lang_from_u16}"), "1036");
-        assert_eq!("1033".parse::<LanguageId>(), Ok(LanguageId::EN_US));
-        assert!("not_a_lang".parse::<LanguageId>().is_err());
-
-        // InstallerVersion tests
-        assert_eq!(InstallerVersion::default(), InstallerVersion::MSI_20);
-        assert_eq!(InstallerVersion::new_unchecked(150).value(), 150);
-        assert_eq!(format!("{}", InstallerVersion::MSI_50), "500");
-        assert_eq!(InstallerVersion::new(200), Ok(InstallerVersion::MSI_20));
-        assert!(InstallerVersion::new(50).is_err());
-        assert_eq!(
-            InstallerVersion::effective_for_architecture(None, Architecture::X86),
-            InstallerVersion::MSI_20
-        );
-        assert_eq!(
-            InstallerVersion::effective_for_architecture(None, Architecture::Arm64),
-            InstallerVersion::MSI_50
-        );
-        assert_eq!(
-            InstallerVersion::effective_for_architecture(
-                Some(InstallerVersion::MSI_10),
-                Architecture::X64
-            ),
-            InstallerVersion::MSI_20
-        );
-        assert_eq!(
-            InstallerVersion::effective_for_architecture(
-                Some(InstallerVersion::MSI_40),
-                Architecture::X64
-            ),
-            InstallerVersion::MSI_40
-        );
-        assert!(InstallerVersion::MSI_20
-            .validate_for_architecture(Architecture::X64)
-            .is_ok());
-        assert!(InstallerVersion::MSI_20
-            .validate_for_architecture(Architecture::Arm64)
-            .is_err());
+        assert_architecture_aliases_and_versions();
     }
 
     /// Tests [`SummaryTemplate`] parsing, formatting, and [`SummaryInfo`] integration.
@@ -1699,5 +1886,30 @@ mod tests {
 
         info.template = Some("invalid_template".to_string());
         assert_eq!(info.template_summary(), None);
+
+        // CodePage & SummaryInfo typed accessors
+        let cp_def = CodePage::default();
+        assert_eq!(cp_def, CodePage::WINDOWS_1252);
+        assert!(!cp_def.is_utf8());
+        assert!(CodePage::UTF8.is_utf8());
+        assert_eq!(u16::from(CodePage::from(65001_u16)), 65001);
+        assert_eq!(CodePage::UTF8.to_string(), "65001");
+        assert_eq!("1252".parse::<CodePage>(), Ok(CodePage::WINDOWS_1252));
+        assert!("bad_cp".parse::<CodePage>().is_err());
+
+        assert_eq!(InstallerVersion::from(200_u16), InstallerVersion::MSI_20);
+        assert_eq!(InstallerVersion::from(500_i32), InstallerVersion::MSI_50);
+        assert_eq!(i32::from(InstallerVersion::MSI_50), 500);
+
+        assert_eq!(info.code_page(), None);
+        info.set_code_page(CodePage::UTF8);
+        assert_eq!(info.code_page(), Some(CodePage::UTF8));
+
+        assert_eq!(info.security_flags(), None);
+        info.set_security_flags(crate::database::tables::SummarySecurityFlags::READ_ONLY_ENFORCED);
+        assert_eq!(
+            info.security_flags(),
+            Some(crate::database::tables::SummarySecurityFlags::READ_ONLY_ENFORCED)
+        );
     }
 }

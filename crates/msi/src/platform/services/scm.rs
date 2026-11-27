@@ -197,17 +197,17 @@ mod tests {
             error_control: 1,
             binary_path: "C:/test.exe".into(),
         };
-        assert_eq!(def, def.clone());
-        assert!(format!("{def:?}").contains("TestService"), "format check");
+        crate::check_eq!(def, def.clone());
+        crate::check!(format!("{def:?}").contains("TestService"), "format check");
 
         scm.create_service(&def)?;
-        assert_eq!(
+        crate::check_eq!(
             scm.service_state("TestService"),
             Some(ServiceRunState::Stopped)
         );
 
         scm.start_service("TestService")?;
-        assert_eq!(
+        crate::check_eq!(
             scm.service_state("TestService"),
             Some(ServiceRunState::Running)
         );
@@ -215,7 +215,7 @@ mod tests {
         scm.start_service("UnregisteredSvc")?;
 
         scm.stop_service("TestService")?;
-        assert_eq!(
+        crate::check_eq!(
             scm.service_state("TestService"),
             Some(ServiceRunState::Stopped)
         );
@@ -223,10 +223,10 @@ mod tests {
 
         let cloned_scm = scm.clone();
         let scm_dbg = format!("{cloned_scm:?}");
-        assert!(scm_dbg.contains("NativeScm"));
+        crate::check!(scm_dbg.contains("NativeScm"));
 
         scm.delete_service("TestService")?;
-        assert_eq!(scm.service_state("TestService"), None);
+        crate::check_eq!(scm.service_state("TestService"), None);
 
         // Validation error branches
         let bad_def = ServiceDefinition {
@@ -237,10 +237,15 @@ mod tests {
             error_control: 1,
             binary_path: String::new(),
         };
-        assert!(scm.create_service(&bad_def).is_err());
-        assert!(scm.start_service("").is_err());
-        assert!(scm.stop_service("").is_err());
-        assert!(scm.delete_service("").is_err());
+        crate::check!(scm.create_service(&bad_def).is_err());
+        let empty_bin_def = ServiceDefinition {
+            name: "ValidName".into(),
+            ..bad_def
+        };
+        crate::check!(scm.create_service(&empty_bin_def).is_err());
+        crate::check!(scm.start_service("").is_err());
+        crate::check!(scm.stop_service("").is_err());
+        crate::check!(scm.delete_service("").is_err());
         Ok(())
     }
 }

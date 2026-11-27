@@ -14,7 +14,7 @@ fn verify_export_ordinals_match_wine() {
 
     // 2. Verify Win32 Record API exports (`MsiCreateRecord`, `MsiRecordGetFieldCount`, `MsiRecordDataSize`, `MsiCloseHandle`, `MsiCloseAllHandles`)
     let rec_handle = msi_ffi::win32::record::MsiCreateRecord(3);
-    assert_ne!(rec_handle, 0);
+    assert!(!rec_handle.is_null());
     assert_eq!(
         msi_ffi::win32::record_stream::MsiRecordGetFieldCount(rec_handle),
         3
@@ -28,6 +28,7 @@ fn verify_export_ordinals_match_wine() {
     assert_eq!(msi_ffi::MsiCloseAllHandles(), 0);
 
     // 3. Verify Win32 UI level export (`MsiSetInternalUI`)
-    let prev_ui = msi_ffi::win32::ui::MsiSetInternalUI(2, std::ptr::null_mut());
+    // SAFETY: Passing `NULL` for `phWnd` is explicitly documented to leave the parent window unchanged.
+    let prev_ui = unsafe { msi_ffi::win32::ui::MsiSetInternalUI(2, std::ptr::null_mut()) };
     assert_eq!(prev_ui, 2);
 }

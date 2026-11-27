@@ -73,10 +73,19 @@ mod tests {
         let schema = validation_schema();
         assert_eq!(schema.name.as_str(), "_Validation");
         assert_eq!(schema.columns.len(), 10);
-        assert_eq!(schema.columns[0].name.as_str(), "Table");
-        assert!(schema.columns[0].primary_key);
-        assert_eq!(schema.columns[1].name.as_str(), "Column");
-        assert!(schema.columns[1].primary_key);
-        assert_eq!(schema.columns[2].name.as_str(), "Nullable");
+        assert_eq!(
+            schema.columns.first().map(|v| v.name.as_str()),
+            Some("Table")
+        );
+        assert!(schema.columns.first().is_some_and(|v| v.primary_key));
+        assert_eq!(
+            schema.columns.get(1).map(|v| v.name.as_str()),
+            Some("Column")
+        );
+        assert!(schema.columns.get(1).is_some_and(|v| v.primary_key));
+        assert_eq!(
+            schema.columns.get(2).map(|v| v.name.as_str()),
+            Some("Nullable")
+        );
     }
 }

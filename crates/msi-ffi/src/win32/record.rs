@@ -8,7 +8,7 @@ use std::cell::RefCell;
 use std::panic;
 
 use crate::handles::{
-    alloc_handle, with_handle, with_handle_mut, MsiHandle, MsiObject, MSI_NULL_HANDLE,
+    alloc_handle, with_handle, with_handle_mut, MsiObject, RawMsiHandle, MSI_NULL_HANDLE,
 };
 use crate::types::MsiRecordHandle;
 use crate::win32::strings::{
@@ -64,12 +64,11 @@ fn set_record_field(rec: &mut Record, i_field: Uint, value: FieldValue) {
 ///
 /// # Returns
 ///
-/// A new `MSIHANDLE` for the created record, or `MSI_NULL_HANDLE` (`0`) if `cParams` exceeds `65535`.
+/// A new `RawMsiHandle` for the created record, or `MSI_NULL_HANDLE` (`0`) if `cParams` exceeds `65535`.
 #[cfg_attr(not(test), no_mangle)]
 #[inline(never)]
-#[allow(non_snake_case)]
 #[must_use]
-pub extern "system" fn MsiCreateRecord(cParams: Uint) -> MsiHandle {
+pub extern "system" fn MsiCreateRecord(cParams: Uint) -> RawMsiHandle {
     let result = panic::catch_unwind(|| {
         if cParams > 65535 {
             return MSI_NULL_HANDLE;
@@ -97,9 +96,12 @@ pub extern "system" fn MsiCreateRecord(cParams: Uint) -> MsiHandle {
 /// `ERROR_SUCCESS` on success, or `ERROR_INVALID_HANDLE` if `hRecord` is not a valid record handle.
 #[cfg_attr(not(test), no_mangle)]
 #[inline(never)]
-#[allow(non_snake_case)]
 #[must_use]
-pub extern "system" fn MsiRecordSetInteger(hRecord: MsiHandle, iField: Uint, iValue: i32) -> Uint {
+pub extern "system" fn MsiRecordSetInteger(
+    hRecord: RawMsiHandle,
+    iField: Uint,
+    iValue: i32,
+) -> Uint {
     let result = panic::catch_unwind(|| {
         with_handle_mut(hRecord, |obj| {
             if let MsiObject::Record(rec_handle) = obj {
@@ -121,7 +123,7 @@ pub extern "system" fn MsiRecordSetInteger(hRecord: MsiHandle, iField: Uint, iVa
 }
 
 /// Shared helper setting a string field on `h_record` or clearing it to `Null` if empty.
-fn record_set_string_inner(h_record: MsiHandle, i_field: Uint, val: String) -> Uint {
+fn record_set_string_inner(h_record: RawMsiHandle, i_field: Uint, val: String) -> Uint {
     with_handle_mut(h_record, |obj| {
         if let MsiObject::Record(rec_handle) = obj {
             let field_val = if val.is_empty() {
@@ -151,18 +153,24 @@ fn record_set_string_inner(h_record: MsiHandle, i_field: Uint, val: String) -> U
 /// # Returns
 ///
 /// `ERROR_SUCCESS` on success, or `ERROR_INVALID_HANDLE` if `hRecord` is not a valid record handle.
+///
+/// # Safety
+///
+/// All non-null pointer parameters (`szValue`) must reference valid, properly aligned memory satisfying the Win32 string NUL-termination or output-buffer capacity contract.
 #[cfg_attr(not(test), no_mangle)]
 #[inline(never)]
-#[allow(non_snake_case)]
 #[must_use]
-pub extern "system" fn MsiRecordSetStringW(
-    hRecord: MsiHandle,
+pub unsafe extern "system" fn MsiRecordSetStringW(
+    hRecord: RawMsiHandle,
     iField: Uint,
     szValue: Lpcwstr,
 ) -> Uint {
     panic::catch_unwind(|| {
-        let val = lpcwstr_to_string(szValue).unwrap_or_default();
-        record_set_string_inner(hRecord, iField, val)
+        // SAFETY: Caller upholds the FFI pointer and buffer validity contract; null cases are checked.
+        unsafe {
+            let val = lpcwstr_to_string(szValue).unwrap_or_default();
+            record_set_string_inner(hRecord, iField, val)
+        }
     })
     .unwrap_or(ERROR_INSTALL_FAILURE)
 }
@@ -180,18 +188,24 @@ pub extern "system" fn MsiRecordSetStringW(
 /// # Returns
 ///
 /// `ERROR_SUCCESS` on success, or `ERROR_INVALID_HANDLE` if `hRecord` is not a valid record handle.
+///
+/// # Safety
+///
+/// All non-null pointer parameters (`szValue`) must reference valid, properly aligned memory satisfying the Win32 string NUL-termination or output-buffer capacity contract.
 #[cfg_attr(not(test), no_mangle)]
 #[inline(never)]
-#[allow(non_snake_case)]
 #[must_use]
-pub extern "system" fn MsiRecordSetStringA(
-    hRecord: MsiHandle,
+pub unsafe extern "system" fn MsiRecordSetStringA(
+    hRecord: RawMsiHandle,
     iField: Uint,
     szValue: Lpcstr,
 ) -> Uint {
     panic::catch_unwind(|| {
-        let val = lpcstr_to_string(szValue).unwrap_or_default();
-        record_set_string_inner(hRecord, iField, val)
+        // SAFETY: Caller upholds the FFI pointer and buffer validity contract; null cases are checked.
+        unsafe {
+            let val = lpcstr_to_string(szValue).unwrap_or_default();
+            record_set_string_inner(hRecord, iField, val)
+        }
     })
     .unwrap_or(ERROR_INSTALL_FAILURE)
 }
@@ -211,9 +225,8 @@ pub extern "system" fn MsiRecordSetStringA(
 /// The integer value of the field, `0` for null/out-of-bounds fields, or `MSI_NULL_INTEGER` (`i32::MIN`) if `hRecord` is invalid or a string field is not a valid integer.
 #[cfg_attr(not(test), no_mangle)]
 #[inline(never)]
-#[allow(non_snake_case)]
 #[must_use]
-pub extern "system" fn MsiRecordGetInteger(hRecord: MsiHandle, iField: Uint) -> i32 {
+pub extern "system" fn MsiRecordGetInteger(hRecord: RawMsiHandle, iField: Uint) -> i32 {
     let result = panic::catch_unwind(|| {
         with_handle(hRecord, |obj| {
             if let MsiObject::Record(rec_handle) = obj {
@@ -260,25 +273,31 @@ fn format_record_field_as_string(rec: &Record, i_field: Uint) -> String {
 /// # Returns
 ///
 /// `ERROR_SUCCESS`, `ERROR_MORE_DATA`, `ERROR_INVALID_PARAMETER`, or `ERROR_INVALID_HANDLE`.
+///
+/// # Safety
+///
+/// All non-null pointer parameters (`szValueBuf`, `pcchValueBuf`) must reference valid, properly aligned memory satisfying the Win32 string NUL-termination or output-buffer capacity contract.
 #[cfg_attr(not(test), no_mangle)]
 #[inline(never)]
-#[allow(non_snake_case)]
-pub extern "system" fn MsiRecordGetStringW(
-    hRecord: MsiHandle,
+pub unsafe extern "system" fn MsiRecordGetStringW(
+    hRecord: RawMsiHandle,
     iField: Uint,
     szValueBuf: Lpwstr,
     pcchValueBuf: *mut Dword,
 ) -> Uint {
     let result = panic::catch_unwind(|| {
-        with_handle(hRecord, |obj| {
-            if let MsiObject::Record(rec_handle) = obj {
-                let value = format_record_field_as_string(&rec_handle.inner, iField);
-                string_to_lpwstr(&value, szValueBuf, pcchValueBuf)
-            } else {
-                ERROR_INVALID_HANDLE
-            }
-        })
-        .unwrap_or(ERROR_INVALID_HANDLE)
+        // SAFETY: Caller upholds the FFI pointer and buffer validity contract; null cases are checked.
+        unsafe {
+            with_handle(hRecord, |obj| {
+                if let MsiObject::Record(rec_handle) = obj {
+                    let value = format_record_field_as_string(&rec_handle.inner, iField);
+                    string_to_lpwstr(&value, szValueBuf, pcchValueBuf)
+                } else {
+                    ERROR_INVALID_HANDLE
+                }
+            })
+            .unwrap_or(ERROR_INVALID_HANDLE)
+        }
     });
 
     result.unwrap_or(ERROR_INSTALL_FAILURE)
@@ -298,25 +317,31 @@ pub extern "system" fn MsiRecordGetStringW(
 /// # Returns
 ///
 /// `ERROR_SUCCESS`, `ERROR_MORE_DATA`, `ERROR_INVALID_PARAMETER`, or `ERROR_INVALID_HANDLE`.
+///
+/// # Safety
+///
+/// All non-null pointer parameters (`szValueBuf`, `pcchValueBuf`) must reference valid, properly aligned memory satisfying the Win32 string NUL-termination or output-buffer capacity contract.
 #[cfg_attr(not(test), no_mangle)]
 #[inline(never)]
-#[allow(non_snake_case)]
-pub extern "system" fn MsiRecordGetStringA(
-    hRecord: MsiHandle,
+pub unsafe extern "system" fn MsiRecordGetStringA(
+    hRecord: RawMsiHandle,
     iField: Uint,
     szValueBuf: Lpstr,
     pcchValueBuf: *mut Dword,
 ) -> Uint {
     let result = panic::catch_unwind(|| {
-        with_handle(hRecord, |obj| {
-            if let MsiObject::Record(rec_handle) = obj {
-                let value = format_record_field_as_string(&rec_handle.inner, iField);
-                string_to_lpstr(&value, szValueBuf, pcchValueBuf)
-            } else {
-                ERROR_INVALID_HANDLE
-            }
-        })
-        .unwrap_or(ERROR_INVALID_HANDLE)
+        // SAFETY: Caller upholds the FFI pointer and buffer validity contract; null cases are checked.
+        unsafe {
+            with_handle(hRecord, |obj| {
+                if let MsiObject::Record(rec_handle) = obj {
+                    let value = format_record_field_as_string(&rec_handle.inner, iField);
+                    string_to_lpstr(&value, szValueBuf, pcchValueBuf)
+                } else {
+                    ERROR_INVALID_HANDLE
+                }
+            })
+            .unwrap_or(ERROR_INVALID_HANDLE)
+        }
     });
 
     result.unwrap_or(ERROR_INSTALL_FAILURE)
@@ -340,9 +365,8 @@ pub extern "system" fn MsiRecordGetStringA(
 /// Data size of the specified field, or `0` if null or invalid.
 #[cfg_attr(not(test), no_mangle)]
 #[inline(never)]
-#[allow(non_snake_case)]
 #[must_use]
-pub extern "system" fn MsiRecordDataSize(hRecord: MsiHandle, uiField: Uint) -> Uint {
+pub extern "system" fn MsiRecordDataSize(hRecord: RawMsiHandle, uiField: Uint) -> Uint {
     let result = panic::catch_unwind(|| {
         with_handle(hRecord, |obj| {
             if let MsiObject::Record(rec_handle) = obj {
@@ -380,9 +404,8 @@ pub extern "system" fn MsiRecordDataSize(hRecord: MsiHandle, uiField: Uint) -> U
 /// `ERROR_SUCCESS` on success, or `ERROR_INVALID_HANDLE` if `hRecord` is invalid.
 #[cfg_attr(not(test), no_mangle)]
 #[inline(never)]
-#[allow(non_snake_case)]
 #[must_use]
-pub extern "system" fn MsiRecordClearData(hRecord: MsiHandle) -> Uint {
+pub extern "system" fn MsiRecordClearData(hRecord: RawMsiHandle) -> Uint {
     let result = panic::catch_unwind(|| {
         with_handle_mut(hRecord, |obj| {
             if let MsiObject::Record(rec_handle) = obj {
@@ -402,12 +425,11 @@ pub extern "system" fn MsiRecordClearData(hRecord: MsiHandle) -> Uint {
 ///
 /// # Returns
 ///
-/// Newly allocated `MSIHANDLE` to the error record, or `MSI_NULL_HANDLE` (`0`) if no error record is pending.
+/// Newly allocated `RawMsiHandle` to the error record, or `MSI_NULL_HANDLE` (`0`) if no error record is pending.
 #[cfg_attr(not(test), no_mangle)]
 #[inline(never)]
-#[allow(non_snake_case)]
 #[must_use]
-pub extern "system" fn MsiGetLastErrorRecord() -> MsiHandle {
+pub extern "system" fn MsiGetLastErrorRecord() -> RawMsiHandle {
     let result = panic::catch_unwind(|| {
         let taken = LAST_ERROR_RECORD.with(|cell| cell.borrow_mut().take());
         taken.map_or(MSI_NULL_HANDLE, |rec| {
@@ -419,165 +441,175 @@ pub extern "system" fn MsiGetLastErrorRecord() -> MsiHandle {
 }
 
 #[cfg(test)]
-#[allow(clippy::too_many_lines)]
-#[allow(clippy::cognitive_complexity)]
 mod tests {
     use super::*;
     use crate::win32::ERROR_MORE_DATA;
 
+    /// Exercises integer/string conversions, `MsiRecordDataSize`, and `MsiGetLastErrorRecord` on `h`.
+    fn assert_record_formatting_data_size_and_last_error(h: RawMsiHandle) {
+        // SAFETY: `h` is a valid `MsiRecordHandle` and stack buffers outlive each FFI call.
+        unsafe {
+            assert_eq!(MsiRecordSetInteger(h, 1, 12345), ERROR_SUCCESS);
+            assert_eq!(MsiRecordDataSize(h, 1), 4);
+            assert_eq!(MsiRecordDataSize(h, 99), 0);
+            let mut str_buf_w = [0u16; 16];
+            let mut str_len_w: Dword = 16;
+            assert_eq!(
+                MsiRecordGetStringW(h, 1, str_buf_w.as_mut_ptr(), &raw mut str_len_w),
+                ERROR_SUCCESS
+            );
+            assert_eq!(str_len_w, 5);
+            assert_eq!(String::from_utf16_lossy(&str_buf_w[..5]), "12345");
+
+            let mut str_buf_a = [0i8; 16];
+            let mut str_len_a: Dword = 16;
+            assert_eq!(
+                MsiRecordGetStringA(h, 1, str_buf_a.as_mut_ptr(), &raw mut str_len_a),
+                ERROR_SUCCESS
+            );
+            assert_eq!(str_len_a, 5);
+
+            assert_eq!(
+                MsiRecordSetInteger(h, 1, MSI_NULL_INTEGER_32),
+                ERROR_SUCCESS
+            );
+            assert_eq!(MsiRecordDataSize(h, 1), 0);
+
+            let num_w: Vec<u16> = "-987".encode_utf16().chain(std::iter::once(0)).collect();
+            assert_eq!(MsiRecordSetStringW(h, 1, num_w.as_ptr()), ERROR_SUCCESS);
+            assert_eq!(MsiRecordDataSize(h, 1), 4);
+            assert_eq!(MsiRecordGetInteger(h, 1), -987);
+
+            let non_num_a = b"not_a_number\0";
+            assert_eq!(
+                MsiRecordSetStringA(h, 2, non_num_a.as_ptr().cast()),
+                ERROR_SUCCESS
+            );
+            assert_eq!(MsiRecordDataSize(h, 2), 12);
+            assert_eq!(MsiRecordGetInteger(h, 2), MSI_NULL_INTEGER_32);
+
+            let mut stream_rec = Record::with_fields(vec![FieldValue::Null, FieldValue::Null]);
+            stream_rec.set_stream_bytes(1, vec![1, 2, 3, 4, 5, 6]);
+            let h_stream = alloc_handle(MsiObject::Record(MsiRecordHandle { inner: stream_rec }));
+            assert_eq!(MsiRecordDataSize(h_stream, 1), 6);
+            assert!(crate::handles::close_handle(h_stream));
+
+            clear_last_error_record();
+            assert_eq!(MsiGetLastErrorRecord(), MSI_NULL_HANDLE);
+            set_last_error_record(Record::with_fields(vec![
+                FieldValue::Null,
+                FieldValue::Long(2203),
+            ]));
+            let err_h = MsiGetLastErrorRecord();
+            assert_ne!(err_h, MSI_NULL_HANDLE);
+            assert_eq!(MsiRecordGetInteger(err_h, 1), 2203);
+            assert_eq!(MsiGetLastErrorRecord(), MSI_NULL_HANDLE);
+            assert!(crate::handles::close_handle(err_h));
+        }
+    }
+
+    /// Tests Win32 `MsiCreateRecord` and `MsiRecord*` integer, string, stream, and error FFI exports.
     #[test]
     fn test_record_stubs() {
-        let h = MsiCreateRecord(1);
-        assert_ne!(h, MSI_NULL_HANDLE);
+        // SAFETY: FFI pointers and buffers in this scope satisfy NUL-termination or null/capacity invariants.
+        unsafe {
+            let h = MsiCreateRecord(1);
+            assert_ne!(h, MSI_NULL_HANDLE);
 
-        assert_eq!(MsiRecordSetInteger(0, 1, 1), ERROR_INVALID_HANDLE);
-        assert_eq!(MsiRecordSetInteger(h, 1, 42), ERROR_SUCCESS);
-        assert_eq!(MsiRecordGetInteger(h, 1), 42);
-        assert_eq!(MsiRecordGetInteger(h, 99), 0);
+            assert_eq!(
+                MsiRecordSetInteger(RawMsiHandle::NULL, 1, 1),
+                ERROR_INVALID_HANDLE
+            );
+            assert_eq!(MsiRecordSetInteger(h, 1, 42), ERROR_SUCCESS);
+            assert_eq!(MsiRecordGetInteger(h, 1), 42);
+            assert_eq!(MsiRecordGetInteger(h, 99), 0);
 
-        let mut pcch = 0;
-        assert_eq!(
-            MsiRecordSetStringW(0, 1, std::ptr::null()),
-            ERROR_INVALID_HANDLE
-        );
-        assert_eq!(
-            MsiRecordSetStringA(0, 1, std::ptr::null()),
-            ERROR_INVALID_HANDLE
-        );
-        assert_eq!(MsiRecordSetStringW(h, 1, std::ptr::null()), ERROR_SUCCESS);
-        assert_eq!(MsiRecordSetStringA(h, 1, std::ptr::null()), ERROR_SUCCESS);
+            let mut pcch = 0;
+            assert_eq!(
+                MsiRecordSetStringW(RawMsiHandle::NULL, 1, std::ptr::null()),
+                ERROR_INVALID_HANDLE
+            );
+            assert_eq!(
+                MsiRecordSetStringA(RawMsiHandle::NULL, 1, std::ptr::null()),
+                ERROR_INVALID_HANDLE
+            );
+            assert_eq!(MsiRecordSetStringW(h, 1, std::ptr::null()), ERROR_SUCCESS);
+            assert_eq!(MsiRecordSetStringA(h, 1, std::ptr::null()), ERROR_SUCCESS);
+            assert_eq!(MsiRecordGetInteger(RawMsiHandle::NULL, 1), -2_147_483_648);
+            assert_eq!(MsiRecordGetInteger(h, 1), 0);
 
-        assert_eq!(MsiRecordGetInteger(0, 1), -2_147_483_648);
-        assert_eq!(MsiRecordGetInteger(h, 1), 0);
+            let short_rec = Record::with_fields(vec![FieldValue::Null, FieldValue::Short(7)]);
+            let h_short = alloc_handle(MsiObject::Record(MsiRecordHandle { inner: short_rec }));
+            assert_eq!(MsiRecordGetInteger(h_short, 1), 7);
+            assert_eq!(
+                MsiRecordGetStringW(h_short, 1, std::ptr::null_mut(), &raw mut pcch),
+                ERROR_MORE_DATA
+            );
+            assert_eq!(
+                MsiRecordGetStringA(h_short, 1, std::ptr::null_mut(), &raw mut pcch),
+                ERROR_MORE_DATA
+            );
+            assert!(crate::handles::close_handle(h_short));
 
-        // Also cover FieldValue::Short branch in MsiRecordGetInteger
-        let short_rec = Record::with_fields(vec![FieldValue::Null, FieldValue::Short(7)]);
-        let h_short = alloc_handle(MsiObject::Record(MsiRecordHandle { inner: short_rec }));
-        assert_eq!(MsiRecordGetInteger(h_short, 1), 7);
-        assert_eq!(
-            MsiRecordGetStringW(h_short, 1, std::ptr::null_mut(), &raw mut pcch),
-            ERROR_MORE_DATA
-        );
-        assert_eq!(
-            MsiRecordGetStringA(h_short, 1, std::ptr::null_mut(), &raw mut pcch),
-            ERROR_MORE_DATA
-        );
-        let _ = crate::handles::close_handle(h_short);
+            assert_eq!(
+                MsiRecordGetStringW(
+                    RawMsiHandle::NULL,
+                    1,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut()
+                ),
+                ERROR_INVALID_HANDLE
+            );
+            assert_eq!(
+                MsiRecordGetStringA(
+                    RawMsiHandle::NULL,
+                    1,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut()
+                ),
+                ERROR_INVALID_HANDLE
+            );
+            assert_eq!(
+                MsiRecordGetStringW(h, 1, std::ptr::null_mut(), &raw mut pcch),
+                ERROR_MORE_DATA
+            );
+            assert_eq!(
+                MsiRecordGetStringA(h, 1, std::ptr::null_mut(), &raw mut pcch),
+                ERROR_MORE_DATA
+            );
+            assert_eq!(MsiRecordClearData(RawMsiHandle::NULL), ERROR_INVALID_HANDLE);
+            assert_eq!(MsiRecordClearData(h), ERROR_SUCCESS);
 
-        assert_eq!(
-            MsiRecordGetStringW(0, 1, std::ptr::null_mut(), std::ptr::null_mut()),
-            ERROR_INVALID_HANDLE
-        );
-        assert_eq!(
-            MsiRecordGetStringA(0, 1, std::ptr::null_mut(), std::ptr::null_mut()),
-            ERROR_INVALID_HANDLE
-        );
-        assert_eq!(
-            MsiRecordGetStringW(h, 1, std::ptr::null_mut(), &raw mut pcch),
-            ERROR_MORE_DATA
-        );
-        assert_eq!(
-            MsiRecordGetStringA(h, 1, std::ptr::null_mut(), &raw mut pcch),
-            ERROR_MORE_DATA
-        );
+            let h_db = alloc_handle(MsiObject::Database(crate::types::MsiDatabaseHandle {
+                inner: msi::wix::linker::LinkedDatabase::new().unwrap_or_default(),
+                state: 0,
+            }));
+            assert_eq!(MsiRecordSetInteger(h_db, 1, 1), ERROR_INVALID_HANDLE);
+            assert_eq!(
+                MsiRecordSetStringW(h_db, 1, std::ptr::null()),
+                ERROR_INVALID_HANDLE
+            );
+            assert_eq!(
+                MsiRecordSetStringA(h_db, 1, std::ptr::null()),
+                ERROR_INVALID_HANDLE
+            );
+            assert_eq!(MsiRecordGetInteger(h_db, 1), -2_147_483_648);
+            assert_eq!(
+                MsiRecordGetStringW(h_db, 1, std::ptr::null_mut(), &raw mut pcch),
+                ERROR_INVALID_HANDLE
+            );
+            assert_eq!(
+                MsiRecordGetStringA(h_db, 1, std::ptr::null_mut(), &raw mut pcch),
+                ERROR_INVALID_HANDLE
+            );
+            assert_eq!(MsiRecordClearData(h_db), ERROR_INVALID_HANDLE);
+            assert_eq!(MsiRecordDataSize(h_db, 1), 0);
+            assert_eq!(MsiRecordDataSize(RawMsiHandle::NULL, 1), 0);
+            assert_eq!(MsiCreateRecord(70_000), MSI_NULL_HANDLE);
 
-        assert_eq!(MsiRecordClearData(0), ERROR_INVALID_HANDLE);
-        assert_eq!(MsiRecordClearData(h), ERROR_SUCCESS);
-        let db = msi::wix::linker::LinkedDatabase::new().unwrap_or_default();
-        let h_db = alloc_handle(MsiObject::Database(crate::types::MsiDatabaseHandle {
-            inner: db,
-            state: 0,
-        }));
-        assert_eq!(MsiRecordSetInteger(h_db, 1, 1), ERROR_INVALID_HANDLE);
-        assert_eq!(
-            MsiRecordSetStringW(h_db, 1, std::ptr::null()),
-            ERROR_INVALID_HANDLE
-        );
-        assert_eq!(
-            MsiRecordSetStringA(h_db, 1, std::ptr::null()),
-            ERROR_INVALID_HANDLE
-        );
-        assert_eq!(MsiRecordGetInteger(h_db, 1), -2_147_483_648);
-        assert_eq!(
-            MsiRecordGetStringW(h_db, 1, std::ptr::null_mut(), &raw mut pcch),
-            ERROR_INVALID_HANDLE
-        );
-        assert_eq!(
-            MsiRecordGetStringA(h_db, 1, std::ptr::null_mut(), &raw mut pcch),
-            ERROR_INVALID_HANDLE
-        );
-        assert_eq!(MsiRecordClearData(h_db), ERROR_INVALID_HANDLE);
-        assert_eq!(MsiRecordDataSize(h_db, 1), 0);
-        assert_eq!(MsiRecordDataSize(0, 1), 0);
-        assert_eq!(MsiCreateRecord(70_000), MSI_NULL_HANDLE);
-
-        // Test integer formatting in MsiRecordGetStringW/A and MsiRecordDataSize
-        assert_eq!(MsiRecordSetInteger(h, 1, 12345), ERROR_SUCCESS);
-        assert_eq!(MsiRecordDataSize(h, 1), 4);
-        assert_eq!(MsiRecordDataSize(h, 99), 0);
-        let mut str_buf_w = [0u16; 16];
-        let mut str_len_w: Dword = 16;
-        assert_eq!(
-            MsiRecordGetStringW(h, 1, str_buf_w.as_mut_ptr(), &raw mut str_len_w),
-            ERROR_SUCCESS
-        );
-        assert_eq!(str_len_w, 5);
-        assert_eq!(
-            String::from_utf16_lossy(&str_buf_w[..5]),
-            "12345".to_string()
-        );
-
-        let mut str_buf_a = [0i8; 16];
-        let mut str_len_a: Dword = 16;
-        assert_eq!(
-            MsiRecordGetStringA(h, 1, str_buf_a.as_mut_ptr(), &raw mut str_len_a),
-            ERROR_SUCCESS
-        );
-        assert_eq!(str_len_a, 5);
-
-        // Setting MSI_NULL_INTEGER_32 clears field to Null
-        assert_eq!(
-            MsiRecordSetInteger(h, 1, MSI_NULL_INTEGER_32),
-            ERROR_SUCCESS
-        );
-        assert_eq!(MsiRecordDataSize(h, 1), 0);
-
-        // Setting non-empty string and parsing as integer
-        let num_w: Vec<u16> = "-987".encode_utf16().chain(std::iter::once(0)).collect();
-        assert_eq!(MsiRecordSetStringW(h, 1, num_w.as_ptr()), ERROR_SUCCESS);
-        assert_eq!(MsiRecordDataSize(h, 1), 4);
-        assert_eq!(MsiRecordGetInteger(h, 1), -987);
-
-        let non_num_a = b"not_a_number\0";
-        assert_eq!(
-            MsiRecordSetStringA(h, 2, non_num_a.as_ptr().cast()),
-            ERROR_SUCCESS
-        );
-        assert_eq!(MsiRecordDataSize(h, 2), 12);
-        assert_eq!(MsiRecordGetInteger(h, 2), MSI_NULL_INTEGER_32);
-
-        // Stream data size
-        with_handle_mut(h, |obj| {
-            if let MsiObject::Record(r) = obj {
-                r.inner.set_stream_bytes(1, vec![1, 2, 3, 4, 5, 6]);
-            }
-        });
-        assert_eq!(MsiRecordDataSize(h, 1), 6);
-
-        // MsiGetLastErrorRecord lifecycle
-        clear_last_error_record();
-        assert_eq!(MsiGetLastErrorRecord(), MSI_NULL_HANDLE);
-        set_last_error_record(Record::with_fields(vec![
-            FieldValue::Null,
-            FieldValue::Long(2203),
-        ]));
-        let err_h = MsiGetLastErrorRecord();
-        assert_ne!(err_h, MSI_NULL_HANDLE);
-        assert_eq!(MsiRecordGetInteger(err_h, 1), 2203);
-        assert_eq!(MsiGetLastErrorRecord(), MSI_NULL_HANDLE);
-
-        let _ = crate::handles::close_handle(err_h);
-        let _ = crate::handles::close_handle(h_db);
-        let _ = crate::handles::close_handle(h);
+            assert_record_formatting_data_size_and_last_error(h);
+            assert!(crate::handles::close_handle(h_db));
+            assert!(crate::handles::close_handle(h));
+        }
     }
 }

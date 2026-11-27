@@ -27,15 +27,15 @@ impl ProcessorArchitecture {
     /// Parses an architecture string.
     ///
     /// # Errors
-    /// Returns `MsiError::SxSError` if architecture string is invalid.
+    /// Returns [`MsiError::SxS`] if `arch` is not a recognized processor architecture.
     ///
     /// # Arguments
     ///
-    /// * `arch` - The architecture string to parse.
+    /// * `arch` - Processor architecture token (e.g., `"x86"`, `"amd64"`, `"arm64"`, `"msil"`).
     ///
     /// # Returns
     ///
-    /// The parsed `ProcessorArchitecture`.
+    /// The parsed [`ProcessorArchitecture`].
     pub fn parse(arch: &str) -> Result<Self> {
         match arch.to_lowercase().as_str() {
             "x86" | "intel" | "i386" | "i686" => Ok(Self::X86),
@@ -45,9 +45,10 @@ impl ProcessorArchitecture {
             "ia64" | "intel64" => Ok(Self::Ia64),
             "msil" => Ok(Self::Msil),
             "neutral" | "" => Ok(Self::Neutral),
-            _ => Err(MsiError::SxSError(format!(
-                "Invalid processor architecture: {arch}"
-            ))),
+            _ => Err(MsiError::SxS {
+                assembly: arch.to_string(),
+                reason: format!("Invalid processor architecture: {arch}"),
+            }),
         }
     }
 }

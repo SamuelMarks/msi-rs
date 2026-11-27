@@ -6,7 +6,7 @@
 
 use std::panic;
 
-use crate::handles::{alloc_handle, with_handle, with_handle_mut, MsiHandle, MsiObject};
+use crate::handles::{alloc_handle, with_handle, with_handle_mut, MsiObject, RawMsiHandle};
 use crate::types::MsiSummaryInfoHandle;
 use crate::win32::database::MSIDBSTATE_WRITE;
 use crate::win32::strings::{
@@ -34,12 +34,12 @@ const VT_EMPTY: Uint = 0;
 
 /// Shared implementation for `MsiGetSummaryInformationA` and `MsiGetSummaryInformationW`.
 fn get_summary_information(
-    h_database: MsiHandle,
+    h_database: RawMsiHandle,
     path: Option<String>,
     ui_update_count: Uint,
-    ph_summary_info: *mut MsiHandle,
+    ph_summary_info: *mut RawMsiHandle,
 ) -> Uint {
-    let (summary_info, resolved_path) = if h_database != 0 {
+    let (summary_info, resolved_path) = if h_database != RawMsiHandle::NULL {
         let Some(res) = with_handle(h_database, |obj| {
             if let MsiObject::Database(db_handle) = obj {
                 Ok((
@@ -91,22 +91,27 @@ fn get_summary_information(
 /// # Returns
 ///
 /// `ERROR_SUCCESS`, `ERROR_INVALID_PARAMETER`, or `ERROR_INVALID_HANDLE`.
+///
+/// # Safety
+///
+/// All non-null pointer parameters (`szDatabasePath`, `phSummaryInfo`) must reference valid, properly aligned memory satisfying the Win32 string NUL-termination or output-buffer capacity contract.
 #[cfg_attr(not(test), no_mangle)]
 #[inline(never)]
-#[allow(non_snake_case)]
-#[allow(clippy::not_unsafe_ptr_arg_deref)]
-pub extern "system" fn MsiGetSummaryInformationW(
-    hDatabase: MsiHandle,
+pub unsafe extern "system" fn MsiGetSummaryInformationW(
+    hDatabase: RawMsiHandle,
     szDatabasePath: Lpcwstr,
     uiUpdateCount: Uint,
-    phSummaryInfo: *mut MsiHandle,
+    phSummaryInfo: *mut RawMsiHandle,
 ) -> Uint {
     let result = panic::catch_unwind(|| {
-        if phSummaryInfo.is_null() {
-            return ERROR_INVALID_PARAMETER;
+        // SAFETY: Caller upholds the FFI pointer and buffer validity contract; null cases are checked.
+        unsafe {
+            if phSummaryInfo.is_null() {
+                return ERROR_INVALID_PARAMETER;
+            }
+            let path = lpcwstr_to_string(szDatabasePath);
+            get_summary_information(hDatabase, path, uiUpdateCount, phSummaryInfo)
         }
-        let path = lpcwstr_to_string(szDatabasePath);
-        get_summary_information(hDatabase, path, uiUpdateCount, phSummaryInfo)
     });
 
     result.unwrap_or(ERROR_INSTALL_FAILURE)
@@ -124,22 +129,27 @@ pub extern "system" fn MsiGetSummaryInformationW(
 /// # Returns
 ///
 /// `ERROR_SUCCESS`, `ERROR_INVALID_PARAMETER`, or `ERROR_INVALID_HANDLE`.
+///
+/// # Safety
+///
+/// All non-null pointer parameters (`szDatabasePath`, `phSummaryInfo`) must reference valid, properly aligned memory satisfying the Win32 string NUL-termination or output-buffer capacity contract.
 #[cfg_attr(not(test), no_mangle)]
 #[inline(never)]
-#[allow(non_snake_case)]
-#[allow(clippy::not_unsafe_ptr_arg_deref)]
-pub extern "system" fn MsiGetSummaryInformationA(
-    hDatabase: MsiHandle,
+pub unsafe extern "system" fn MsiGetSummaryInformationA(
+    hDatabase: RawMsiHandle,
     szDatabasePath: Lpcstr,
     uiUpdateCount: Uint,
-    phSummaryInfo: *mut MsiHandle,
+    phSummaryInfo: *mut RawMsiHandle,
 ) -> Uint {
     let result = panic::catch_unwind(|| {
-        if phSummaryInfo.is_null() {
-            return ERROR_INVALID_PARAMETER;
+        // SAFETY: Caller upholds the FFI pointer and buffer validity contract; null cases are checked.
+        unsafe {
+            if phSummaryInfo.is_null() {
+                return ERROR_INVALID_PARAMETER;
+            }
+            let path = lpcstr_to_string(szDatabasePath);
+            get_summary_information(hDatabase, path, uiUpdateCount, phSummaryInfo)
         }
-        let path = lpcstr_to_string(szDatabasePath);
-        get_summary_information(hDatabase, path, uiUpdateCount, phSummaryInfo)
     });
 
     result.unwrap_or(ERROR_INSTALL_FAILURE)
@@ -228,7 +238,6 @@ fn extract_summary_property(info: &SummaryInfo, prop_id: Uint) -> Result<Summary
 }
 
 /// Writes the non-string outputs (`puiDataType`, `piValue`, `pftValue`) for `MsiSummaryInfoGetPropertyA/W`.
-#[allow(clippy::not_unsafe_ptr_arg_deref)]
 fn write_summary_prop_scalars(
     prop: &SummaryPropValue,
     pui_data_type: *mut Uint,
@@ -242,10 +251,12 @@ fn write_summary_prop_scalars(
         SummaryPropValue::FileTime(_) => VT_FILETIME,
         SummaryPropValue::LpStr(_) => VT_LPSTR,
     };
+    // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
     if let Some(dt_out) = unsafe { pui_data_type.as_mut() } {
         *dt_out = vt;
     }
     if let SummaryPropValue::I2(v) | SummaryPropValue::I4(v) = prop {
+        // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
         if let Some(val_out) = unsafe { pi_value.as_mut() } {
             *val_out = *v;
         }
@@ -277,11 +288,14 @@ fn write_summary_prop_scalars(
 /// # Returns
 ///
 /// `ERROR_SUCCESS`, `ERROR_MORE_DATA`, `ERROR_UNKNOWN_PROPERTY`, or `ERROR_INVALID_HANDLE`.
+///
+/// # Safety
+///
+/// All non-null pointer parameters (`puiDataType`, `piValue`, `pftValue`, `szValueBuf`, `pcchValueBuf`) must reference valid, properly aligned memory satisfying the Win32 string NUL-termination or output-buffer capacity contract.
 #[cfg_attr(not(test), no_mangle)]
 #[inline(never)]
-#[allow(non_snake_case)]
-pub extern "system" fn MsiSummaryInfoGetPropertyW(
-    hSummaryInfo: MsiHandle,
+pub unsafe extern "system" fn MsiSummaryInfoGetPropertyW(
+    hSummaryInfo: RawMsiHandle,
     uiProperty: Uint,
     puiDataType: *mut Uint,
     piValue: *mut i32,
@@ -290,28 +304,31 @@ pub extern "system" fn MsiSummaryInfoGetPropertyW(
     pcchValueBuf: *mut Dword,
 ) -> Uint {
     let result = panic::catch_unwind(|| {
-        let Some(res) = with_handle(hSummaryInfo, |obj| {
-            if let MsiObject::SummaryInfo(si_handle) = obj {
-                Ok(extract_summary_property(&si_handle.inner, uiProperty))
-            } else {
-                Err(ERROR_INVALID_HANDLE)
-            }
-        }) else {
-            return ERROR_INVALID_HANDLE;
-        };
+        // SAFETY: Caller upholds the FFI pointer and buffer validity contract; null cases are checked.
+        unsafe {
+            let Some(res) = with_handle(hSummaryInfo, |obj| {
+                if let MsiObject::SummaryInfo(si_handle) = obj {
+                    Ok(extract_summary_property(&si_handle.inner, uiProperty))
+                } else {
+                    Err(ERROR_INVALID_HANDLE)
+                }
+            }) else {
+                return ERROR_INVALID_HANDLE;
+            };
 
-        let prop = match res {
-            Ok(Ok(p)) => p,
-            Ok(Err(code)) | Err(code) => return code,
-        };
+            let prop = match res {
+                Ok(Ok(p)) => p,
+                Ok(Err(code)) | Err(code) => return code,
+            };
 
-        write_summary_prop_scalars(&prop, puiDataType, piValue, pftValue);
-        if let SummaryPropValue::LpStr(ref s) = prop {
-            if !pcchValueBuf.is_null() || !szValueBuf.is_null() {
-                return string_to_lpwstr(s, szValueBuf, pcchValueBuf);
+            write_summary_prop_scalars(&prop, puiDataType, piValue, pftValue);
+            if let SummaryPropValue::LpStr(ref s) = prop {
+                if !pcchValueBuf.is_null() || !szValueBuf.is_null() {
+                    return string_to_lpwstr(s, szValueBuf, pcchValueBuf);
+                }
             }
+            ERROR_SUCCESS
         }
-        ERROR_SUCCESS
     });
 
     result.unwrap_or(ERROR_INSTALL_FAILURE)
@@ -332,11 +349,14 @@ pub extern "system" fn MsiSummaryInfoGetPropertyW(
 /// # Returns
 ///
 /// `ERROR_SUCCESS`, `ERROR_MORE_DATA`, `ERROR_UNKNOWN_PROPERTY`, or `ERROR_INVALID_HANDLE`.
+///
+/// # Safety
+///
+/// All non-null pointer parameters (`puiDataType`, `piValue`, `pftValue`, `szValueBuf`, `pcchValueBuf`) must reference valid, properly aligned memory satisfying the Win32 string NUL-termination or output-buffer capacity contract.
 #[cfg_attr(not(test), no_mangle)]
 #[inline(never)]
-#[allow(non_snake_case)]
-pub extern "system" fn MsiSummaryInfoGetPropertyA(
-    hSummaryInfo: MsiHandle,
+pub unsafe extern "system" fn MsiSummaryInfoGetPropertyA(
+    hSummaryInfo: RawMsiHandle,
     uiProperty: Uint,
     puiDataType: *mut Uint,
     piValue: *mut i32,
@@ -345,37 +365,45 @@ pub extern "system" fn MsiSummaryInfoGetPropertyA(
     pcchValueBuf: *mut Dword,
 ) -> Uint {
     let result = panic::catch_unwind(|| {
-        let Some(res) = with_handle(hSummaryInfo, |obj| {
-            if let MsiObject::SummaryInfo(si_handle) = obj {
-                Ok(extract_summary_property(&si_handle.inner, uiProperty))
-            } else {
-                Err(ERROR_INVALID_HANDLE)
-            }
-        }) else {
-            return ERROR_INVALID_HANDLE;
-        };
+        // SAFETY: Caller upholds the FFI pointer and buffer validity contract; null cases are checked.
+        unsafe {
+            let Some(res) = with_handle(hSummaryInfo, |obj| {
+                if let MsiObject::SummaryInfo(si_handle) = obj {
+                    Ok(extract_summary_property(&si_handle.inner, uiProperty))
+                } else {
+                    Err(ERROR_INVALID_HANDLE)
+                }
+            }) else {
+                return ERROR_INVALID_HANDLE;
+            };
 
-        let prop = match res {
-            Ok(Ok(p)) => p,
-            Ok(Err(code)) | Err(code) => return code,
-        };
+            let prop = match res {
+                Ok(Ok(p)) => p,
+                Ok(Err(code)) | Err(code) => return code,
+            };
 
-        write_summary_prop_scalars(&prop, puiDataType, piValue, pftValue);
-        if let SummaryPropValue::LpStr(ref s) = prop {
-            if !pcchValueBuf.is_null() || !szValueBuf.is_null() {
-                return string_to_lpstr(s, szValueBuf, pcchValueBuf);
+            write_summary_prop_scalars(&prop, puiDataType, piValue, pftValue);
+            if let SummaryPropValue::LpStr(ref s) = prop {
+                if !pcchValueBuf.is_null() || !szValueBuf.is_null() {
+                    return string_to_lpstr(s, szValueBuf, pcchValueBuf);
+                }
             }
+            ERROR_SUCCESS
         }
-        ERROR_SUCCESS
     });
 
     result.unwrap_or(ERROR_INSTALL_FAILURE)
 }
 
 /// Applies a property mutation directly to a [`SummaryInfo`] instance.
-#[allow(clippy::not_unsafe_ptr_arg_deref)]
-#[allow(clippy::cast_sign_loss)]
-#[allow(clippy::cast_possible_truncation)]
+#[allow(
+    clippy::cast_sign_loss,
+    reason = "Bitwise representation or verified non-negative value intentionally reinterpreted as unsigned"
+)]
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "Bounded binary format or domain value fits within target integer width"
+)]
 fn apply_summary_property_mutation(
     info: &mut SummaryInfo,
     ui_property: Uint,
@@ -466,14 +494,14 @@ fn apply_summary_property_mutation(
 
 /// Shared implementation for `MsiSummaryInfoSetPropertyA/W`.
 fn set_summary_property(
-    h_summary_info: MsiHandle,
+    h_summary_info: RawMsiHandle,
     ui_property: Uint,
     ui_data_type: Uint,
     i_value: i32,
     pft_value: *mut std::ffi::c_void,
     str_val: Option<String>,
 ) -> Uint {
-    let mut parent_db_to_sync: Option<(MsiHandle, SummaryInfo)> = None;
+    let mut parent_db_to_sync: Option<(RawMsiHandle, SummaryInfo)> = None;
 
     let status = with_handle_mut(h_summary_info, |obj| {
         let MsiObject::SummaryInfo(si_handle) = obj else {
@@ -496,8 +524,8 @@ fn set_summary_property(
             return res;
         }
 
-        si_handle.update_count -= 1;
-        if si_handle.db_handle != 0 {
+        si_handle.update_count = si_handle.update_count.saturating_sub(1);
+        if si_handle.db_handle != RawMsiHandle::NULL {
             parent_db_to_sync = Some((si_handle.db_handle, si_handle.inner.clone()));
         }
         ERROR_SUCCESS
@@ -505,7 +533,7 @@ fn set_summary_property(
     .unwrap_or(ERROR_INVALID_HANDLE);
 
     if let Some((db_h, updated_si)) = parent_db_to_sync {
-        let _ = with_handle_mut(db_h, |obj| {
+        with_handle_mut(db_h, |obj| {
             if let MsiObject::Database(db) = obj {
                 db.inner.summary_info = updated_si;
             }
@@ -529,11 +557,14 @@ fn set_summary_property(
 /// # Returns
 ///
 /// `ERROR_SUCCESS`, `ERROR_DATATYPE_MISMATCH`, `ERROR_UNKNOWN_PROPERTY`, `ERROR_FUNCTION_FAILED`, or `ERROR_INVALID_HANDLE`.
+///
+/// # Safety
+///
+/// All non-null pointer parameters (`pftValue`, `szValue`) must reference valid, properly aligned memory satisfying the Win32 string NUL-termination or output-buffer capacity contract.
 #[cfg_attr(not(test), no_mangle)]
 #[inline(never)]
-#[allow(non_snake_case)]
-pub extern "system" fn MsiSummaryInfoSetPropertyW(
-    hSummaryInfo: MsiHandle,
+pub unsafe extern "system" fn MsiSummaryInfoSetPropertyW(
+    hSummaryInfo: RawMsiHandle,
     uiProperty: Uint,
     uiDataType: Uint,
     iValue: i32,
@@ -541,15 +572,18 @@ pub extern "system" fn MsiSummaryInfoSetPropertyW(
     szValue: Lpcwstr,
 ) -> Uint {
     let result = panic::catch_unwind(|| {
-        let str_val = lpcwstr_to_string(szValue);
-        set_summary_property(
-            hSummaryInfo,
-            uiProperty,
-            uiDataType,
-            iValue,
-            pftValue,
-            str_val,
-        )
+        // SAFETY: Caller upholds the FFI pointer and buffer validity contract; null cases are checked.
+        unsafe {
+            let str_val = lpcwstr_to_string(szValue);
+            set_summary_property(
+                hSummaryInfo,
+                uiProperty,
+                uiDataType,
+                iValue,
+                pftValue,
+                str_val,
+            )
+        }
     });
 
     result.unwrap_or(ERROR_INSTALL_FAILURE)
@@ -569,11 +603,14 @@ pub extern "system" fn MsiSummaryInfoSetPropertyW(
 /// # Returns
 ///
 /// `ERROR_SUCCESS`, `ERROR_DATATYPE_MISMATCH`, `ERROR_UNKNOWN_PROPERTY`, `ERROR_FUNCTION_FAILED`, or `ERROR_INVALID_HANDLE`.
+///
+/// # Safety
+///
+/// All non-null pointer parameters (`pftValue`, `szValue`) must reference valid, properly aligned memory satisfying the Win32 string NUL-termination or output-buffer capacity contract.
 #[cfg_attr(not(test), no_mangle)]
 #[inline(never)]
-#[allow(non_snake_case)]
-pub extern "system" fn MsiSummaryInfoSetPropertyA(
-    hSummaryInfo: MsiHandle,
+pub unsafe extern "system" fn MsiSummaryInfoSetPropertyA(
+    hSummaryInfo: RawMsiHandle,
     uiProperty: Uint,
     uiDataType: Uint,
     iValue: i32,
@@ -581,15 +618,18 @@ pub extern "system" fn MsiSummaryInfoSetPropertyA(
     szValue: Lpcstr,
 ) -> Uint {
     let result = panic::catch_unwind(|| {
-        let str_val = lpcstr_to_string(szValue);
-        set_summary_property(
-            hSummaryInfo,
-            uiProperty,
-            uiDataType,
-            iValue,
-            pftValue,
-            str_val,
-        )
+        // SAFETY: Caller upholds the FFI pointer and buffer validity contract; null cases are checked.
+        unsafe {
+            let str_val = lpcstr_to_string(szValue);
+            set_summary_property(
+                hSummaryInfo,
+                uiProperty,
+                uiDataType,
+                iValue,
+                pftValue,
+                str_val,
+            )
+        }
     });
 
     result.unwrap_or(ERROR_INSTALL_FAILURE)
@@ -605,12 +645,14 @@ pub extern "system" fn MsiSummaryInfoSetPropertyA(
 /// # Returns
 ///
 /// `ERROR_SUCCESS`, `ERROR_INVALID_PARAMETER`, or `ERROR_INVALID_HANDLE`.
+///
+/// # Safety
+///
+/// All non-null pointer parameters (`puiPropertyCount`) must reference valid, properly aligned memory satisfying the Win32 string NUL-termination or output-buffer capacity contract.
 #[cfg_attr(not(test), no_mangle)]
 #[inline(never)]
-#[allow(non_snake_case)]
-#[allow(clippy::not_unsafe_ptr_arg_deref)]
-pub extern "system" fn MsiSummaryInfoGetPropertyCount(
-    hSummaryInfo: MsiHandle,
+pub unsafe extern "system" fn MsiSummaryInfoGetPropertyCount(
+    hSummaryInfo: RawMsiHandle,
     puiPropertyCount: *mut Uint,
 ) -> Uint {
     let result = panic::catch_unwind(|| {
@@ -646,9 +688,8 @@ pub extern "system" fn MsiSummaryInfoGetPropertyCount(
 /// `ERROR_SUCCESS`, `ERROR_FUNCTION_FAILED`, or `ERROR_INVALID_HANDLE`.
 #[cfg_attr(not(test), no_mangle)]
 #[inline(never)]
-#[allow(non_snake_case)]
 #[must_use]
-pub extern "system" fn MsiSummaryInfoPersist(hSummaryInfo: MsiHandle) -> Uint {
+pub extern "system" fn MsiSummaryInfoPersist(hSummaryInfo: RawMsiHandle) -> Uint {
     let result = panic::catch_unwind(|| {
         let Some(info_snapshot) = with_handle(hSummaryInfo, |obj| {
             if let MsiObject::SummaryInfo(si_handle) = obj {
@@ -667,7 +708,7 @@ pub extern "system" fn MsiSummaryInfoPersist(hSummaryInfo: MsiHandle) -> Uint {
 
         let (summary_info, db_handle, standalone_path) = info_snapshot;
 
-        if db_handle != 0 {
+        if db_handle != RawMsiHandle::NULL {
             let Some(res) = with_handle_mut(db_handle, |obj| {
                 if let MsiObject::Database(db) = obj {
                     db.inner.summary_info = summary_info;
@@ -721,9 +762,8 @@ pub extern "system" fn MsiSummaryInfoPersist(hSummaryInfo: MsiHandle) -> Uint {
 /// `ERROR_SUCCESS`, `ERROR_FUNCTION_FAILED`, or `ERROR_INVALID_HANDLE`.
 #[cfg_attr(not(test), no_mangle)]
 #[inline(never)]
-#[allow(non_snake_case)]
 #[must_use]
-pub extern "system" fn MsiDatabaseCommit(hDatabase: MsiHandle) -> Uint {
+pub extern "system" fn MsiDatabaseCommit(hDatabase: RawMsiHandle) -> Uint {
     let result = panic::catch_unwind(|| {
         with_handle_mut(hDatabase, |obj| {
             if let MsiObject::Database(db_handle) = obj {
@@ -759,492 +799,417 @@ mod tests {
     use crate::win32::ERROR_MORE_DATA;
     use std::ffi::CString;
 
-    #[test]
-    #[allow(clippy::too_many_lines)]
-    #[allow(clippy::cognitive_complexity)]
-    fn test_summary_info_lifecycle_and_persist() {
-        // Invalid handle / parameter checks
-        assert_eq!(
-            MsiGetSummaryInformationW(0, std::ptr::null(), 0, std::ptr::null_mut()),
-            ERROR_INVALID_PARAMETER
-        );
-        assert_eq!(
-            MsiGetSummaryInformationA(0, std::ptr::null(), 0, std::ptr::null_mut()),
-            ERROR_INVALID_PARAMETER
-        );
-        assert_eq!(MsiDatabaseCommit(0), ERROR_INVALID_HANDLE);
-        assert_eq!(MsiSummaryInfoPersist(0), ERROR_INVALID_HANDLE);
-        assert_eq!(
-            MsiSummaryInfoGetPropertyCount(0, std::ptr::null_mut()),
-            ERROR_INVALID_PARAMETER
-        );
+    /// Exercises null-pointer and invalid-handle rejection across `MsiSummaryInfo*`, `MsiGetSummaryInformation*`, and `MsiDatabaseCommit`.
+    fn assert_summary_info_invalid_handles(h_rec: RawMsiHandle) {
         let mut count = 0;
-        assert_eq!(
-            MsiSummaryInfoGetPropertyCount(0, &raw mut count),
-            ERROR_INVALID_HANDLE
-        );
+        let mut h_si = RawMsiHandle::NULL;
 
-        let rec = msi::database::tables::record::Record::new();
-        let h_rec = alloc_handle(MsiObject::Record(crate::types::MsiRecordHandle {
-            inner: rec,
-        }));
-        assert_eq!(MsiDatabaseCommit(h_rec), ERROR_INVALID_HANDLE);
-        assert_eq!(MsiSummaryInfoPersist(h_rec), ERROR_INVALID_HANDLE);
-        assert_eq!(
-            MsiSummaryInfoGetPropertyCount(h_rec, &raw mut count),
-            ERROR_INVALID_HANDLE
-        );
-
-        let mut h_si = 0;
-        assert_eq!(
-            MsiGetSummaryInformationW(999_999, std::ptr::null(), 5, &raw mut h_si),
-            ERROR_INVALID_HANDLE
-        );
-        assert_eq!(
-            MsiGetSummaryInformationW(h_rec, std::ptr::null(), 5, &raw mut h_si),
-            ERROR_INVALID_HANDLE
-        );
-
-        assert_eq!(
-            MsiSummaryInfoGetPropertyW(
-                0,
-                PID_TITLE,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut()
-            ),
-            ERROR_INVALID_HANDLE
-        );
-        assert_eq!(
-            MsiSummaryInfoGetPropertyW(
-                h_rec,
-                PID_TITLE,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut()
-            ),
-            ERROR_INVALID_HANDLE
-        );
-        assert_eq!(
-            MsiSummaryInfoGetPropertyA(
-                0,
-                PID_TITLE,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut()
-            ),
-            ERROR_INVALID_HANDLE
-        );
-        assert_eq!(
-            MsiSummaryInfoGetPropertyA(
-                h_rec,
-                PID_TITLE,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut()
-            ),
-            ERROR_INVALID_HANDLE
-        );
-        assert_eq!(
-            MsiSummaryInfoSetPropertyW(
-                0,
-                PID_TITLE,
-                VT_LPSTR,
-                0,
-                std::ptr::null_mut(),
-                std::ptr::null()
-            ),
-            ERROR_INVALID_HANDLE
-        );
-        assert_eq!(
-            MsiSummaryInfoSetPropertyW(
-                h_rec,
-                PID_TITLE,
-                VT_LPSTR,
-                0,
-                std::ptr::null_mut(),
-                std::ptr::null()
-            ),
-            ERROR_INVALID_HANDLE
-        );
-        assert_eq!(
-            MsiSummaryInfoSetPropertyA(
-                0,
-                PID_TITLE,
-                VT_LPSTR,
-                0,
-                std::ptr::null_mut(),
-                std::ptr::null()
-            ),
-            ERROR_INVALID_HANDLE
-        );
-
-        // Open SummaryInfo without database or path (in-memory) with 30 updates allowed
-        assert_eq!(
-            MsiGetSummaryInformationW(0, std::ptr::null(), 30, &raw mut h_si),
-            ERROR_SUCCESS
-        );
-        assert_ne!(h_si, 0);
-        assert_eq!(
-            MsiSummaryInfoGetPropertyCount(h_si, &raw mut count),
-            ERROR_SUCCESS
-        );
-        assert_eq!(count, 0);
-
-        // Test setting and getting all PID_* properties
-        assert_eq!(
-            MsiSummaryInfoSetPropertyW(
-                h_si,
-                PID_CODEPAGE,
-                VT_I2,
-                1252,
-                std::ptr::null_mut(),
-                std::ptr::null()
-            ),
-            ERROR_SUCCESS
-        );
-        for (pid, text) in [
-            (PID_TITLE, "TestTitle"),
-            (PID_SUBJECT, "TestSubject"),
-            (PID_AUTHOR, "TestAuthor"),
-            (PID_KEYWORDS, "TestKeywords"),
-            (PID_COMMENTS, "TestComments"),
-            (PID_TEMPLATE, "x64;1033"),
-            (PID_LASTAUTHOR, "TestLastAuthor"),
-            (PID_REVNUMBER, "{12345678-1234-1234-1234-1234567890AB}"),
-            (PID_APPNAME, "TestApp"),
-        ] {
-            let cstr = CString::new(text).unwrap_or_default();
+        // SAFETY: Null pointers and `Record` handles are rejected by FFI boundary checks before dereference.
+        unsafe {
             assert_eq!(
-                MsiSummaryInfoSetPropertyA(
-                    h_si,
-                    pid,
-                    VT_LPSTR,
+                MsiGetSummaryInformationW(
+                    RawMsiHandle::NULL,
+                    std::ptr::null(),
                     0,
-                    std::ptr::null_mut(),
-                    cstr.as_ptr()
-                ),
-                ERROR_SUCCESS
-            );
-            // Null string pointer error check
-            assert_eq!(
-                MsiSummaryInfoSetPropertyA(
-                    h_si,
-                    pid,
-                    VT_LPSTR,
-                    0,
-                    std::ptr::null_mut(),
-                    std::ptr::null()
+                    std::ptr::null_mut()
                 ),
                 ERROR_INVALID_PARAMETER
             );
-        }
-
-        let wide_title: Vec<u16> = "WideTitle\0".encode_utf16().collect();
-        assert_eq!(
-            MsiSummaryInfoSetPropertyW(
-                h_si,
-                PID_TITLE,
-                VT_LPSTR,
-                0,
-                std::ptr::null_mut(),
-                wide_title.as_ptr()
-            ),
-            ERROR_SUCCESS
-        );
-
-        for (pid, val) in [
-            (PID_PAGECOUNT, 200),
-            (PID_WORDCOUNT, 2),
-            (PID_CHARCOUNT, 10),
-            (PID_SECURITY, 0),
-        ] {
             assert_eq!(
-                MsiSummaryInfoSetPropertyW(
-                    h_si,
-                    pid,
-                    VT_I4,
-                    val,
+                MsiGetSummaryInformationA(
+                    RawMsiHandle::NULL,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null_mut()
+                ),
+                ERROR_INVALID_PARAMETER
+            );
+            assert_eq!(
+                MsiSummaryInfoGetPropertyCount(RawMsiHandle::NULL, std::ptr::null_mut()),
+                ERROR_INVALID_PARAMETER
+            );
+
+            for bad_h in [RawMsiHandle::NULL, h_rec] {
+                assert_eq!(MsiDatabaseCommit(bad_h), ERROR_INVALID_HANDLE);
+                assert_eq!(MsiSummaryInfoPersist(bad_h), ERROR_INVALID_HANDLE);
+                assert_eq!(
+                    MsiSummaryInfoGetPropertyCount(bad_h, &raw mut count),
+                    ERROR_INVALID_HANDLE
+                );
+                assert_eq!(
+                    MsiSummaryInfoGetPropertyW(
+                        bad_h,
+                        PID_TITLE,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut()
+                    ),
+                    ERROR_INVALID_HANDLE
+                );
+                assert_eq!(
+                    MsiSummaryInfoGetPropertyA(
+                        bad_h,
+                        PID_TITLE,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut()
+                    ),
+                    ERROR_INVALID_HANDLE
+                );
+                assert_eq!(
+                    MsiSummaryInfoSetPropertyW(
+                        bad_h,
+                        PID_TITLE,
+                        VT_LPSTR,
+                        0,
+                        std::ptr::null_mut(),
+                        std::ptr::null()
+                    ),
+                    ERROR_INVALID_HANDLE
+                );
+            }
+            assert_eq!(
+                MsiSummaryInfoSetPropertyA(
+                    RawMsiHandle::NULL,
+                    PID_TITLE,
+                    VT_LPSTR,
+                    0,
                     std::ptr::null_mut(),
                     std::ptr::null()
                 ),
-                ERROR_SUCCESS
+                ERROR_INVALID_HANDLE
+            );
+            assert_eq!(
+                MsiGetSummaryInformationW(
+                    RawMsiHandle::from_raw(999_999),
+                    std::ptr::null(),
+                    5,
+                    &raw mut h_si
+                ),
+                ERROR_INVALID_HANDLE
+            );
+            assert_eq!(
+                MsiGetSummaryInformationW(h_rec, std::ptr::null(), 5, &raw mut h_si),
+                ERROR_INVALID_HANDLE
             );
         }
+    }
 
+    /// Populates `VT_I4` and `VT_FILETIME` summary properties and verifies datatype/unknown-PID errors on `h_si`.
+    fn populate_numeric_and_filetime_summary_properties(h_si: RawMsiHandle) -> u64 {
+        let mut count = 0;
         let mut ft_in: u64 = 0x01D9_0000_1234_5678;
-        for pid in [PID_LASTPRINTED, PID_CREATE_DTM, PID_LASTSAVE_DTM] {
+
+        // SAFETY: `h_si` is a valid `MsiSummaryInfoHandle` with sufficient `update_count` budget.
+        unsafe {
+            for (pid, val) in [
+                (PID_PAGECOUNT, 200),
+                (PID_WORDCOUNT, 2),
+                (PID_CHARCOUNT, 10),
+                (PID_SECURITY, 0),
+            ] {
+                assert_eq!(
+                    MsiSummaryInfoSetPropertyW(
+                        h_si,
+                        pid,
+                        VT_I4,
+                        val,
+                        std::ptr::null_mut(),
+                        std::ptr::null()
+                    ),
+                    ERROR_SUCCESS
+                );
+            }
+            for pid in [PID_LASTPRINTED, PID_CREATE_DTM, PID_LASTSAVE_DTM] {
+                assert_eq!(
+                    MsiSummaryInfoSetPropertyW(
+                        h_si,
+                        pid,
+                        VT_FILETIME,
+                        0,
+                        (&raw mut ft_in).cast::<std::ffi::c_void>(),
+                        std::ptr::null()
+                    ),
+                    ERROR_SUCCESS
+                );
+                assert_eq!(
+                    MsiSummaryInfoSetPropertyW(
+                        h_si,
+                        pid,
+                        VT_FILETIME,
+                        0,
+                        std::ptr::null_mut(),
+                        std::ptr::null()
+                    ),
+                    ERROR_INVALID_PARAMETER
+                );
+            }
             assert_eq!(
                 MsiSummaryInfoSetPropertyW(
                     h_si,
-                    pid,
-                    VT_FILETIME,
-                    0,
-                    (&raw mut ft_in).cast::<std::ffi::c_void>(),
-                    std::ptr::null()
-                ),
-                ERROR_SUCCESS
-            );
-            assert_eq!(
-                MsiSummaryInfoSetPropertyW(
-                    h_si,
-                    pid,
-                    VT_FILETIME,
-                    0,
+                    PID_TITLE,
+                    VT_I4,
+                    1,
                     std::ptr::null_mut(),
                     std::ptr::null()
                 ),
-                ERROR_INVALID_PARAMETER
+                ERROR_DATATYPE_MISMATCH
             );
-        }
-
-        // Datatype mismatch & unknown property
-        assert_eq!(
-            MsiSummaryInfoSetPropertyW(
-                h_si,
-                PID_TITLE,
-                VT_I4,
-                1,
-                std::ptr::null_mut(),
-                std::ptr::null()
-            ),
-            ERROR_DATATYPE_MISMATCH
-        );
-        assert_eq!(
-            MsiSummaryInfoSetPropertyW(h_si, 999, VT_I4, 1, std::ptr::null_mut(), std::ptr::null()),
-            ERROR_UNKNOWN_PROPERTY
-        );
-        assert_eq!(
-            MsiSummaryInfoGetPropertyW(
-                h_si,
-                999,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut()
-            ),
-            ERROR_UNKNOWN_PROPERTY
-        );
-        assert_eq!(
-            MsiSummaryInfoGetPropertyA(
-                h_si,
-                999,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut()
-            ),
-            ERROR_UNKNOWN_PROPERTY
-        );
-
-        assert_eq!(
-            MsiSummaryInfoGetPropertyCount(h_si, &raw mut count),
-            ERROR_SUCCESS
-        );
-        assert_eq!(count, 17);
-
-        // Read back all properties via GetPropertyW / GetPropertyA
-        let mut dt: Uint = 0;
-        let mut ival: i32 = 0;
-        let mut ft_out: u64 = 0;
-        assert_eq!(
-            MsiSummaryInfoGetPropertyW(
-                h_si,
-                PID_CODEPAGE,
-                &raw mut dt,
-                &raw mut ival,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut()
-            ),
-            ERROR_SUCCESS
-        );
-        assert_eq!(dt, VT_I2);
-        assert_eq!(ival, 1252);
-        assert_eq!(
-            MsiSummaryInfoGetPropertyW(
-                h_si,
-                PID_CODEPAGE,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut()
-            ),
-            ERROR_SUCCESS
-        );
-        assert_eq!(
-            MsiSummaryInfoGetPropertyW(
-                h_si,
-                PID_LASTPRINTED,
-                &raw mut dt,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut()
-            ),
-            ERROR_SUCCESS
-        );
-
-        assert_eq!(
-            MsiSummaryInfoGetPropertyA(
-                h_si,
-                PID_PAGECOUNT,
-                &raw mut dt,
-                &raw mut ival,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut()
-            ),
-            ERROR_SUCCESS
-        );
-        assert_eq!(dt, VT_I4);
-        assert_eq!(ival, 200);
-
-        for pid in [
-            PID_WORDCOUNT,
-            PID_CHARCOUNT,
-            PID_SECURITY,
-            PID_LASTPRINTED,
-            PID_CREATE_DTM,
-            PID_LASTSAVE_DTM,
-        ] {
+            assert_eq!(
+                MsiSummaryInfoSetPropertyW(
+                    h_si,
+                    999,
+                    VT_I4,
+                    1,
+                    std::ptr::null_mut(),
+                    std::ptr::null()
+                ),
+                ERROR_UNKNOWN_PROPERTY
+            );
             assert_eq!(
                 MsiSummaryInfoGetPropertyW(
                     h_si,
-                    pid,
-                    &raw mut dt,
-                    &raw mut ival,
-                    (&raw mut ft_out).cast::<std::ffi::c_void>(),
+                    999,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
                     std::ptr::null_mut(),
                     std::ptr::null_mut()
                 ),
-                ERROR_SUCCESS
+                ERROR_UNKNOWN_PROPERTY
             );
-        }
-        assert_eq!(ft_out, ft_in);
-
-        // Read string properties with buffer and without buffer
-        let mut wbuf = [0u16; 64];
-        let mut cch: Dword = 64;
-        assert_eq!(
-            MsiSummaryInfoGetPropertyW(
-                h_si,
-                PID_TITLE,
-                &raw mut dt,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                wbuf.as_mut_ptr(),
-                &raw mut cch
-            ),
-            ERROR_SUCCESS
-        );
-        assert_eq!(dt, VT_LPSTR);
-        assert_eq!(cch, 9);
-
-        let mut abuf = [0i8; 64];
-        for pid in [
-            PID_SUBJECT,
-            PID_AUTHOR,
-            PID_KEYWORDS,
-            PID_COMMENTS,
-            PID_TEMPLATE,
-            PID_LASTAUTHOR,
-            PID_REVNUMBER,
-            PID_APPNAME,
-        ] {
-            let mut acch: Dword = 64;
             assert_eq!(
                 MsiSummaryInfoGetPropertyA(
                     h_si,
-                    pid,
-                    &raw mut dt,
+                    999,
                     std::ptr::null_mut(),
                     std::ptr::null_mut(),
-                    abuf.as_mut_ptr(),
-                    &raw mut acch
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut()
                 ),
+                ERROR_UNKNOWN_PROPERTY
+            );
+            assert_eq!(
+                MsiSummaryInfoGetPropertyCount(h_si, &raw mut count),
                 ERROR_SUCCESS
             );
-            assert_eq!(dt, VT_LPSTR);
+            assert_eq!(count, 17);
         }
+        ft_in
+    }
 
-        // Also test string property query when both szValueBuf and pcchValueBuf are NULL
-        assert_eq!(
-            MsiSummaryInfoGetPropertyW(
-                h_si,
-                PID_TITLE,
-                &raw mut dt,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut()
-            ),
-            ERROR_SUCCESS
-        );
-        assert_eq!(
-            MsiSummaryInfoGetPropertyA(
-                h_si,
-                PID_TITLE,
-                &raw mut dt,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut()
-            ),
-            ERROR_SUCCESS
-        );
-
-        // Clear all properties with VT_EMPTY
-        let mut h_si_clear = 0;
-        assert_eq!(
-            MsiGetSummaryInformationA(0, std::ptr::null(), 25, &raw mut h_si_clear),
-            ERROR_SUCCESS
-        );
-        for pid in [
-            PID_CODEPAGE,
-            PID_TITLE,
-            PID_SUBJECT,
-            PID_AUTHOR,
-            PID_KEYWORDS,
-            PID_COMMENTS,
-            PID_TEMPLATE,
-            PID_LASTAUTHOR,
-            PID_REVNUMBER,
-            PID_LASTPRINTED,
-            PID_CREATE_DTM,
-            PID_LASTSAVE_DTM,
-            PID_PAGECOUNT,
-            PID_WORDCOUNT,
-            PID_CHARCOUNT,
-            PID_APPNAME,
-            PID_SECURITY,
-        ] {
+    /// Populates all 17 `PID_*` properties on `h_si` and verifies datatype/unknown-property errors.
+    fn populate_and_verify_summary_properties(h_si: RawMsiHandle) -> u64 {
+        // SAFETY: `h_si` is a valid `MsiSummaryInfoHandle` with sufficient `update_count` budget.
+        unsafe {
             assert_eq!(
                 MsiSummaryInfoSetPropertyW(
-                    h_si_clear,
-                    pid,
-                    VT_EMPTY,
-                    0,
+                    h_si,
+                    PID_CODEPAGE,
+                    VT_I2,
+                    1252,
                     std::ptr::null_mut(),
                     std::ptr::null()
                 ),
                 ERROR_SUCCESS
             );
+            for (pid, text) in [
+                (PID_TITLE, "TestTitle"),
+                (PID_SUBJECT, "TestSubject"),
+                (PID_AUTHOR, "TestAuthor"),
+                (PID_KEYWORDS, "TestKeywords"),
+                (PID_COMMENTS, "TestComments"),
+                (PID_TEMPLATE, "x64;1033"),
+                (PID_LASTAUTHOR, "TestLastAuthor"),
+                (PID_REVNUMBER, "{12345678-1234-1234-1234-1234567890AB}"),
+                (PID_APPNAME, "TestApp"),
+            ] {
+                let cstr = CString::new(text).unwrap_or_default();
+                assert_eq!(
+                    MsiSummaryInfoSetPropertyA(
+                        h_si,
+                        pid,
+                        VT_LPSTR,
+                        0,
+                        std::ptr::null_mut(),
+                        cstr.as_ptr()
+                    ),
+                    ERROR_SUCCESS
+                );
+                assert_eq!(
+                    MsiSummaryInfoSetPropertyA(
+                        h_si,
+                        pid,
+                        VT_LPSTR,
+                        0,
+                        std::ptr::null_mut(),
+                        std::ptr::null()
+                    ),
+                    ERROR_INVALID_PARAMETER
+                );
+            }
+
+            let wide_title: Vec<u16> = "WideTitle\0".encode_utf16().collect();
+            assert_eq!(
+                MsiSummaryInfoSetPropertyW(
+                    h_si,
+                    PID_TITLE,
+                    VT_LPSTR,
+                    0,
+                    std::ptr::null_mut(),
+                    wide_title.as_ptr()
+                ),
+                ERROR_SUCCESS
+            );
+        }
+        populate_numeric_and_filetime_summary_properties(h_si)
+    }
+
+    /// Exercises `VT_EMPTY` property clearing across all 17 `PID_*` IDs and read-only `update_count == 0` rejection.
+    fn assert_summary_clear_and_readonly_handles() {
+        let mut dt: Uint = 0;
+        let mut h_si_clear = RawMsiHandle::NULL;
+        let mut h_si_ro = RawMsiHandle::NULL;
+
+        // SAFETY: Valid `SummaryInfo` handles created and closed within this scope.
+        unsafe {
+            assert_eq!(
+                MsiGetSummaryInformationA(
+                    RawMsiHandle::NULL,
+                    std::ptr::null(),
+                    25,
+                    &raw mut h_si_clear
+                ),
+                ERROR_SUCCESS
+            );
+            for pid in [
+                PID_CODEPAGE,
+                PID_TITLE,
+                PID_SUBJECT,
+                PID_AUTHOR,
+                PID_KEYWORDS,
+                PID_COMMENTS,
+                PID_TEMPLATE,
+                PID_LASTAUTHOR,
+                PID_REVNUMBER,
+                PID_LASTPRINTED,
+                PID_CREATE_DTM,
+                PID_LASTSAVE_DTM,
+                PID_PAGECOUNT,
+                PID_WORDCOUNT,
+                PID_CHARCOUNT,
+                PID_APPNAME,
+                PID_SECURITY,
+            ] {
+                assert_eq!(
+                    MsiSummaryInfoSetPropertyW(
+                        h_si_clear,
+                        pid,
+                        VT_EMPTY,
+                        0,
+                        std::ptr::null_mut(),
+                        std::ptr::null()
+                    ),
+                    ERROR_SUCCESS
+                );
+                assert_eq!(
+                    MsiSummaryInfoGetPropertyW(
+                        h_si_clear,
+                        pid,
+                        &raw mut dt,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut()
+                    ),
+                    ERROR_SUCCESS
+                );
+                assert_eq!(dt, VT_EMPTY);
+            }
+            assert_eq!(MsiSummaryInfoPersist(h_si_clear), ERROR_SUCCESS);
+            assert!(close_handle(h_si_clear));
+
+            assert_eq!(
+                MsiGetSummaryInformationW(
+                    RawMsiHandle::NULL,
+                    std::ptr::null(),
+                    0,
+                    &raw mut h_si_ro
+                ),
+                ERROR_SUCCESS
+            );
+            assert_eq!(
+                MsiSummaryInfoSetPropertyW(
+                    h_si_ro,
+                    PID_PAGECOUNT,
+                    VT_I4,
+                    100,
+                    std::ptr::null_mut(),
+                    std::ptr::null()
+                ),
+                ERROR_FUNCTION_FAILED
+            );
+            assert!(close_handle(h_si_ro));
+        }
+    }
+
+    /// Reads back `VT_LPSTR` string properties from `h_si` via `MsiSummaryInfoGetPropertyW`/`A`.
+    fn assert_summary_string_properties_readback(h_si: RawMsiHandle) {
+        let mut dt: Uint = 0;
+        let mut wbuf = [0u16; 64];
+        let mut cch: Dword = 64;
+        let mut abuf = [0i8; 64];
+
+        // SAFETY: `h_si` is a valid `MsiSummaryInfoHandle` and stack buffers outlive each FFI call.
+        unsafe {
             assert_eq!(
                 MsiSummaryInfoGetPropertyW(
-                    h_si_clear,
-                    pid,
+                    h_si,
+                    PID_TITLE,
+                    &raw mut dt,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    wbuf.as_mut_ptr(),
+                    &raw mut cch
+                ),
+                ERROR_SUCCESS
+            );
+            assert_eq!((dt, cch), (VT_LPSTR, 9));
+
+            for pid in [
+                PID_SUBJECT,
+                PID_AUTHOR,
+                PID_KEYWORDS,
+                PID_COMMENTS,
+                PID_TEMPLATE,
+                PID_LASTAUTHOR,
+                PID_REVNUMBER,
+                PID_APPNAME,
+            ] {
+                let mut acch: Dword = 64;
+                assert_eq!(
+                    MsiSummaryInfoGetPropertyA(
+                        h_si,
+                        pid,
+                        &raw mut dt,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        abuf.as_mut_ptr(),
+                        &raw mut acch
+                    ),
+                    ERROR_SUCCESS
+                );
+                assert_eq!(dt, VT_LPSTR);
+            }
+            assert_eq!(
+                MsiSummaryInfoGetPropertyW(
+                    h_si,
+                    PID_TITLE,
                     &raw mut dt,
                     std::ptr::null_mut(),
                     std::ptr::null_mut(),
@@ -1253,140 +1218,109 @@ mod tests {
                 ),
                 ERROR_SUCCESS
             );
-            assert_eq!(dt, VT_EMPTY);
+            assert_eq!(
+                MsiSummaryInfoGetPropertyA(
+                    h_si,
+                    PID_TITLE,
+                    &raw mut dt,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut()
+                ),
+                ERROR_SUCCESS
+            );
         }
-        assert_eq!(MsiSummaryInfoPersist(h_si_clear), ERROR_SUCCESS);
+    }
 
-        // Test update_count == 0 failure
-        let mut h_si_ro = 0;
-        assert_eq!(
-            MsiGetSummaryInformationW(0, std::ptr::null(), 0, &raw mut h_si_ro),
-            ERROR_SUCCESS
-        );
-        assert_eq!(
-            MsiSummaryInfoSetPropertyW(
-                h_si_ro,
-                PID_PAGECOUNT,
-                VT_I4,
-                100,
-                std::ptr::null_mut(),
-                std::ptr::null()
-            ),
-            ERROR_FUNCTION_FAILED
-        );
+    /// Reads back all `PID_*` properties from `h_si` and exercises `VT_EMPTY` clearing and `update_count == 0`.
+    fn assert_summary_properties_readback_and_clear(h_si: RawMsiHandle, ft_in: u64) {
+        let mut dt: Uint = 0;
+        let mut ival: i32 = 0;
+        let mut ft_out: u64 = 0;
 
-        // Test MsiOpenDatabaseW (MSIDBOPEN_CREATE), MsiSummaryInfoPersist, MsiDatabaseCommit, and re-opening from disk
-        let tmp_msi = std::env::temp_dir().join("test_summary_persist_commit.msi");
-        let _ = std::fs::remove_file(&tmp_msi);
-        let tmp_msi_str = tmp_msi.to_string_lossy().to_string();
-        let tmp_msi_w: Vec<u16> = tmp_msi_str
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-        let tmp_msi_a = CString::new(tmp_msi_str).unwrap_or_default();
+        // SAFETY: `h_si` is a valid `MsiSummaryInfoHandle` and stack buffers outlive each FFI call.
+        unsafe {
+            assert_eq!(
+                MsiSummaryInfoGetPropertyW(
+                    h_si,
+                    PID_CODEPAGE,
+                    &raw mut dt,
+                    &raw mut ival,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut()
+                ),
+                ERROR_SUCCESS
+            );
+            assert_eq!((dt, ival), (VT_I2, 1252));
+            assert_eq!(
+                MsiSummaryInfoGetPropertyW(
+                    h_si,
+                    PID_CODEPAGE,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut()
+                ),
+                ERROR_SUCCESS
+            );
+            assert_eq!(
+                MsiSummaryInfoGetPropertyW(
+                    h_si,
+                    PID_LASTPRINTED,
+                    &raw mut dt,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut()
+                ),
+                ERROR_SUCCESS
+            );
+            assert_eq!(
+                MsiSummaryInfoGetPropertyA(
+                    h_si,
+                    PID_PAGECOUNT,
+                    &raw mut dt,
+                    &raw mut ival,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut()
+                ),
+                ERROR_SUCCESS
+            );
+            assert_eq!((dt, ival), (VT_I4, 200));
 
-        let mut h_db_write = 0;
-        assert_eq!(
-            MsiOpenDatabaseW(tmp_msi_w.as_ptr(), MSIDBOPEN_CREATE, &raw mut h_db_write),
-            ERROR_SUCCESS
-        );
-        let mut h_si_db = 0;
-        assert_eq!(
-            MsiGetSummaryInformationW(h_db_write, std::ptr::null(), 5, &raw mut h_si_db),
-            ERROR_SUCCESS
-        );
-        let persisted_title = CString::new("Persisted MSI Title").unwrap_or_default();
-        assert_eq!(
-            MsiSummaryInfoSetPropertyA(
-                h_si_db,
-                PID_TITLE,
-                VT_LPSTR,
-                0,
-                std::ptr::null_mut(),
-                persisted_title.as_ptr()
-            ),
-            ERROR_SUCCESS
-        );
-        assert_eq!(MsiSummaryInfoPersist(h_si_db), ERROR_SUCCESS);
-        assert_eq!(MsiDatabaseCommit(h_db_write), ERROR_SUCCESS);
-        assert!(tmp_msi.exists());
+            for pid in [
+                PID_WORDCOUNT,
+                PID_CHARCOUNT,
+                PID_SECURITY,
+                PID_LASTPRINTED,
+                PID_CREATE_DTM,
+                PID_LASTSAVE_DTM,
+            ] {
+                assert_eq!(
+                    MsiSummaryInfoGetPropertyW(
+                        h_si,
+                        pid,
+                        &raw mut dt,
+                        &raw mut ival,
+                        (&raw mut ft_out).cast::<std::ffi::c_void>(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut()
+                    ),
+                    ERROR_SUCCESS
+                );
+            }
+            assert_eq!(ft_out, ft_in);
+        }
+        assert_summary_string_properties_readback(h_si);
+        assert_summary_clear_and_readonly_handles();
+    }
 
-        // Re-open SummaryInfo directly via szDatabasePath (hDatabase = 0) and verify persisted title
-        let mut h_si_disk = 0;
-        assert_eq!(
-            MsiGetSummaryInformationA(0, tmp_msi_a.as_ptr(), 5, &raw mut h_si_disk),
-            ERROR_SUCCESS
-        );
-        let mut probe_cch: Dword = 0;
-        assert_eq!(
-            MsiSummaryInfoGetPropertyA(
-                h_si_disk,
-                PID_TITLE,
-                &raw mut dt,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                &raw mut probe_cch
-            ),
-            ERROR_MORE_DATA
-        );
-        assert_eq!(probe_cch, 19);
-
-        // Update via standalone path handle and persist directly to disk
-        let updated_subject = CString::new("Standalone Subject").unwrap_or_default();
-        assert_eq!(
-            MsiSummaryInfoSetPropertyA(
-                h_si_disk,
-                PID_SUBJECT,
-                VT_LPSTR,
-                0,
-                std::ptr::null_mut(),
-                updated_subject.as_ptr()
-            ),
-            ERROR_SUCCESS
-        );
-        assert_eq!(MsiSummaryInfoPersist(h_si_disk), ERROR_SUCCESS);
-
-        // Open database in TRANSACT mode via MsiOpenDatabaseA and verify both Title and Subject loaded
-        let mut h_db_reopen = 0;
-        assert_eq!(
-            MsiOpenDatabaseA(
-                tmp_msi_a.as_ptr(),
-                MSIDBOPEN_TRANSACT.cast::<i8>(),
-                &raw mut h_db_reopen
-            ),
-            ERROR_SUCCESS
-        );
-        let mut h_si_reopen = 0;
-        assert_eq!(
-            MsiGetSummaryInformationA(h_db_reopen, std::ptr::null(), 1, &raw mut h_si_reopen),
-            ERROR_SUCCESS
-        );
-        assert_eq!(
-            MsiSummaryInfoGetPropertyCount(h_si_reopen, &raw mut count),
-            ERROR_SUCCESS
-        );
-        assert!(count >= 2);
-
-        // Test read-only database handle persist (updates in-memory only)
-        let mut h_db_ro = 0;
-        assert_eq!(
-            MsiOpenDatabaseW(tmp_msi_w.as_ptr(), MSIDBOPEN_READONLY, &raw mut h_db_ro),
-            ERROR_SUCCESS
-        );
-        let mut h_si_ro_db = 0;
-        assert_eq!(
-            MsiGetSummaryInformationW(h_db_ro, std::ptr::null(), 1, &raw mut h_si_ro_db),
-            ERROR_SUCCESS
-        );
-        assert_eq!(MsiSummaryInfoPersist(h_si_ro_db), ERROR_SUCCESS);
-        assert_eq!(MsiDatabaseCommit(h_db_ro), ERROR_SUCCESS);
-
-        // Test error paths when parent db_handle is closed or invalid path
-        let _ = close_handle(h_db_ro);
-        assert_eq!(MsiSummaryInfoPersist(h_si_ro_db), ERROR_INVALID_HANDLE);
-
-        // Invalid directory path for commit_to_path failure
+    /// Exercises `MsiSummaryInfoPersist` and `MsiDatabaseCommit` failure paths on closed, invalid-path, and wrong-parent handles.
+    fn assert_summary_persist_and_commit_errors(h_rec: RawMsiHandle) {
         let bad_dir_path = "/nonexistent_dir_xyz_987654/bad.msi".to_string();
         let bad_db = msi::wix::linker::LinkedDatabase {
             backing_path: Some(bad_dir_path.clone()),
@@ -1396,53 +1330,251 @@ mod tests {
             inner: bad_db,
             state: MSIDBSTATE_WRITE,
         }));
-        assert_eq!(MsiDatabaseCommit(h_bad_db), ERROR_FUNCTION_FAILED);
-
-        let mut h_si_bad_db = 0;
-        assert_eq!(
-            MsiGetSummaryInformationW(h_bad_db, std::ptr::null(), 1, &raw mut h_si_bad_db),
-            ERROR_SUCCESS
-        );
-        assert_eq!(MsiSummaryInfoPersist(h_si_bad_db), ERROR_FUNCTION_FAILED);
-
-        // Standalone SummaryInfo with invalid path
-        let bad_path_c = CString::new(bad_dir_path).unwrap_or_default();
-        let mut h_si_bad_standalone = 0;
-        assert_eq!(
-            MsiGetSummaryInformationA(0, bad_path_c.as_ptr(), 1, &raw mut h_si_bad_standalone),
-            ERROR_SUCCESS
-        );
-        assert_eq!(
-            MsiSummaryInfoPersist(h_si_bad_standalone),
-            ERROR_FUNCTION_FAILED
-        );
-
-        // Non-database handle as parent db_handle in MsiSummaryInfoHandle
         let h_si_wrong_parent = alloc_handle(MsiObject::SummaryInfo(MsiSummaryInfoHandle {
             inner: SummaryInfo::default(),
             db_handle: h_rec,
             path: None,
             update_count: 1,
         }));
-        assert_eq!(
-            MsiSummaryInfoPersist(h_si_wrong_parent),
-            ERROR_INVALID_HANDLE
-        );
+        let bad_path_c = CString::new(bad_dir_path).unwrap_or_default();
+        let wrong_title = CString::new("Title").unwrap_or_default();
 
-        let _ = std::fs::remove_file(&tmp_msi);
-        let _ = close_handle(h_rec);
-        let _ = close_handle(h_si);
-        let _ = close_handle(h_si_clear);
-        let _ = close_handle(h_si_ro);
-        let _ = close_handle(h_db_write);
-        let _ = close_handle(h_si_db);
-        let _ = close_handle(h_si_disk);
-        let _ = close_handle(h_db_reopen);
-        let _ = close_handle(h_si_reopen);
-        let _ = close_handle(h_si_ro_db);
-        let _ = close_handle(h_bad_db);
-        let _ = close_handle(h_si_bad_db);
-        let _ = close_handle(h_si_bad_standalone);
-        let _ = close_handle(h_si_wrong_parent);
+        // SAFETY: Valid handles and stack buffers passed to `MsiSummaryInfo*` and `MsiDatabaseCommit`.
+        unsafe {
+            assert_eq!(MsiDatabaseCommit(h_bad_db), ERROR_FUNCTION_FAILED);
+
+            let mut h_si_bad_db = RawMsiHandle::NULL;
+            assert_eq!(
+                MsiGetSummaryInformationW(h_bad_db, std::ptr::null(), 1, &raw mut h_si_bad_db),
+                ERROR_SUCCESS
+            );
+            assert_eq!(MsiSummaryInfoPersist(h_si_bad_db), ERROR_FUNCTION_FAILED);
+
+            let mut h_si_bad_standalone = RawMsiHandle::NULL;
+            assert_eq!(
+                MsiGetSummaryInformationA(
+                    RawMsiHandle::NULL,
+                    bad_path_c.as_ptr(),
+                    1,
+                    &raw mut h_si_bad_standalone
+                ),
+                ERROR_SUCCESS
+            );
+            assert_eq!(
+                MsiSummaryInfoPersist(h_si_bad_standalone),
+                ERROR_FUNCTION_FAILED
+            );
+
+            assert_eq!(
+                MsiSummaryInfoSetPropertyA(
+                    h_si_wrong_parent,
+                    PID_TITLE,
+                    VT_LPSTR,
+                    0,
+                    std::ptr::null_mut(),
+                    wrong_title.as_ptr()
+                ),
+                ERROR_SUCCESS
+            );
+            assert_eq!(
+                MsiSummaryInfoPersist(h_si_wrong_parent),
+                ERROR_INVALID_HANDLE
+            );
+
+            let mut str_buf_w = [0_u16; 16];
+            let mut str_buf_a = [0_i8; 16];
+            assert_eq!(
+                MsiSummaryInfoGetPropertyW(
+                    h_si_wrong_parent,
+                    PID_TITLE,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    str_buf_w.as_mut_ptr(),
+                    std::ptr::null_mut()
+                ),
+                ERROR_INVALID_PARAMETER
+            );
+            assert_eq!(
+                MsiSummaryInfoGetPropertyA(
+                    h_si_wrong_parent,
+                    PID_TITLE,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    str_buf_a.as_mut_ptr(),
+                    std::ptr::null_mut()
+                ),
+                ERROR_INVALID_PARAMETER
+            );
+
+            for h in [
+                h_bad_db,
+                h_si_bad_db,
+                h_si_bad_standalone,
+                h_si_wrong_parent,
+            ] {
+                assert!(close_handle(h));
+            }
+        }
+    }
+
+    /// Exercises reopening persisted `SummaryInfo` in `TRANSACT` and `READONLY` modes on `tmp_msi`.
+    fn assert_summary_reopen_and_readonly_persist(tmp_msi_w: &[u16], tmp_msi_a: &std::ffi::CStr) {
+        let mut count = 0;
+        let mut h_db_reopen = RawMsiHandle::NULL;
+        let mut h_si_reopen = RawMsiHandle::NULL;
+        let mut h_db_ro = RawMsiHandle::NULL;
+        let mut h_si_ro_db = RawMsiHandle::NULL;
+
+        // SAFETY: Valid NUL-terminated UTF-16/ANSI paths passed to `MsiOpenDatabase*` and `MsiGetSummaryInformation*`.
+        unsafe {
+            assert_eq!(
+                MsiOpenDatabaseA(
+                    tmp_msi_a.as_ptr(),
+                    MSIDBOPEN_TRANSACT.cast::<i8>(),
+                    &raw mut h_db_reopen
+                ),
+                ERROR_SUCCESS
+            );
+            assert_eq!(
+                MsiGetSummaryInformationA(h_db_reopen, std::ptr::null(), 1, &raw mut h_si_reopen),
+                ERROR_SUCCESS
+            );
+            assert_eq!(
+                MsiSummaryInfoGetPropertyCount(h_si_reopen, &raw mut count),
+                ERROR_SUCCESS
+            );
+            assert!(count >= 2);
+
+            assert_eq!(
+                MsiOpenDatabaseW(tmp_msi_w.as_ptr(), MSIDBOPEN_READONLY, &raw mut h_db_ro),
+                ERROR_SUCCESS
+            );
+            assert_eq!(
+                MsiGetSummaryInformationW(h_db_ro, std::ptr::null(), 1, &raw mut h_si_ro_db),
+                ERROR_SUCCESS
+            );
+            assert_eq!(MsiSummaryInfoPersist(h_si_ro_db), ERROR_SUCCESS);
+            assert_eq!(MsiDatabaseCommit(h_db_ro), ERROR_SUCCESS);
+            assert!(close_handle(h_db_ro));
+            assert_eq!(MsiSummaryInfoPersist(h_si_ro_db), ERROR_INVALID_HANDLE);
+
+            for h in [h_db_reopen, h_si_reopen, h_si_ro_db] {
+                assert!(close_handle(h));
+            }
+        }
+    }
+
+    /// Tests `SummaryInfo` FFI lifecycle, all 17 `PID_*` properties, disk persistence, and commit errors.
+    #[test]
+    fn test_summary_info_lifecycle_and_persist() {
+        let h_rec = alloc_handle(MsiObject::Record(crate::types::MsiRecordHandle {
+            inner: msi::database::tables::record::Record::new(),
+        }));
+        assert_summary_info_invalid_handles(h_rec);
+
+        let mut h_si = RawMsiHandle::NULL;
+        let mut count = 0;
+        let mut dt: Uint = 0;
+
+        // SAFETY: Valid NUL-terminated paths and handles passed to `MsiOpenDatabase*`, `MsiGetSummaryInformation*`, and `MsiSummaryInfo*`.
+        unsafe {
+            assert_eq!(
+                MsiGetSummaryInformationW(RawMsiHandle::NULL, std::ptr::null(), 30, &raw mut h_si),
+                ERROR_SUCCESS
+            );
+            assert!(!h_si.is_null());
+            assert_eq!(
+                MsiSummaryInfoGetPropertyCount(h_si, &raw mut count),
+                ERROR_SUCCESS
+            );
+            assert_eq!(count, 0);
+
+            let ft_in = populate_and_verify_summary_properties(h_si);
+            assert_summary_properties_readback_and_clear(h_si, ft_in);
+
+            let tmp_msi = std::env::temp_dir().join("test_summary_persist_commit.msi");
+            drop(std::fs::remove_file(&tmp_msi));
+            let tmp_msi_str = tmp_msi.to_string_lossy().to_string();
+            let tmp_msi_w: Vec<u16> = tmp_msi_str
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let tmp_msi_a = CString::new(tmp_msi_str).unwrap_or_default();
+
+            let mut h_db_write = RawMsiHandle::NULL;
+            assert_eq!(
+                MsiOpenDatabaseW(tmp_msi_w.as_ptr(), MSIDBOPEN_CREATE, &raw mut h_db_write),
+                ERROR_SUCCESS
+            );
+            let mut h_si_db = RawMsiHandle::NULL;
+            assert_eq!(
+                MsiGetSummaryInformationW(h_db_write, std::ptr::null(), 5, &raw mut h_si_db),
+                ERROR_SUCCESS
+            );
+            let persisted_title = CString::new("Persisted MSI Title").unwrap_or_default();
+            assert_eq!(
+                MsiSummaryInfoSetPropertyA(
+                    h_si_db,
+                    PID_TITLE,
+                    VT_LPSTR,
+                    0,
+                    std::ptr::null_mut(),
+                    persisted_title.as_ptr()
+                ),
+                ERROR_SUCCESS
+            );
+            assert_eq!(MsiSummaryInfoPersist(h_si_db), ERROR_SUCCESS);
+            assert_eq!(MsiDatabaseCommit(h_db_write), ERROR_SUCCESS);
+            assert!(tmp_msi.exists());
+
+            let mut h_si_disk = RawMsiHandle::NULL;
+            assert_eq!(
+                MsiGetSummaryInformationA(
+                    RawMsiHandle::NULL,
+                    tmp_msi_a.as_ptr(),
+                    5,
+                    &raw mut h_si_disk
+                ),
+                ERROR_SUCCESS
+            );
+            let mut probe_cch: Dword = 0;
+            assert_eq!(
+                MsiSummaryInfoGetPropertyA(
+                    h_si_disk,
+                    PID_TITLE,
+                    &raw mut dt,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    &raw mut probe_cch
+                ),
+                ERROR_MORE_DATA
+            );
+            assert_eq!(probe_cch, 19);
+
+            let updated_subject = CString::new("Standalone Subject").unwrap_or_default();
+            assert_eq!(
+                MsiSummaryInfoSetPropertyA(
+                    h_si_disk,
+                    PID_SUBJECT,
+                    VT_LPSTR,
+                    0,
+                    std::ptr::null_mut(),
+                    updated_subject.as_ptr()
+                ),
+                ERROR_SUCCESS
+            );
+            assert_eq!(MsiSummaryInfoPersist(h_si_disk), ERROR_SUCCESS);
+
+            assert_summary_reopen_and_readonly_persist(&tmp_msi_w, &tmp_msi_a);
+            assert_summary_persist_and_commit_errors(h_rec);
+
+            assert!(std::fs::remove_file(&tmp_msi).is_ok());
+            for h in [h_rec, h_si, h_db_write, h_si_db, h_si_disk] {
+                assert!(close_handle(h));
+            }
+        }
     }
 }

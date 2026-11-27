@@ -330,7 +330,10 @@ impl PyPackageBuilder {
     /// # Returns
     ///
     /// `Ok(())` when the `Feature` row is added.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Python keyword-argument Feature table row signature mirrors MSI Feature table columns"
+    )]
     #[pyo3(signature = (feat_id, parent_id = None, title = None, description = None, display = None, level = None, dir_id = None, attributes = None))]
     pub fn add_feature(
         &mut self,
@@ -410,7 +413,10 @@ impl PyPackageBuilder {
     /// # Returns
     ///
     /// `Ok(())` when the `File` row is added.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Python keyword-argument File table row signature mirrors MSI File table columns"
+    )]
     #[pyo3(signature = (file_id, comp_id, file_name, file_size, version = None, language = None, attributes = None, sequence = None))]
     pub fn add_file(
         &mut self,
@@ -425,23 +431,9 @@ impl PyPackageBuilder {
     ) -> PyResult<()> {
         let file = FileKey::new(file_id).map_err(|e| to_py_err(&e))?;
         let component = ComponentName::new(comp_id).map_err(|e| to_py_err(&e))?;
-
-        let seq = sequence.unwrap_or(self.next_sequence);
-        if seq >= self.next_sequence {
-            self.next_sequence = seq.saturating_add(1);
-        }
-
-        let row = FileRow {
-            file,
-            component,
-            file_name,
-            file_size: i32::try_from(file_size).unwrap_or(i32::MAX),
-            version,
-            language,
-            attributes,
-            sequence: seq,
-        };
-        self.inner = std::mem::take(&mut self.inner).add_file(row);
+        self.push_file_row(
+            file, component, file_name, file_size, version, language, attributes, sequence,
+        );
         Ok(())
     }
 
@@ -513,11 +505,7 @@ impl PyPackageBuilder {
         file_id: Option<String>,
     ) -> PyResult<String> {
         let path = Path::new(source_path);
-        let data = fs::read(path).map_err(|e| {
-            to_py_err(&msi::MsiError::Io(msi::error::IoContext::from_string(
-                e.to_string(),
-            )))
-        })?;
+        let data = fs::read(path).map_err(|e| to_py_err(&msi::MsiError::from(e)))?;
 
         let file_name_os = path
             .file_name()
@@ -527,6 +515,7 @@ impl PyPackageBuilder {
         let file_id = file_id.unwrap_or_else(|| format!("f_{}", sanitize_id(file_name_os)));
         let comp_id = component_id.unwrap_or_else(|| format!("c_{}", sanitize_id(file_name_os)));
         let file_key = FileKey::new(file_id.clone()).map_err(|e| to_py_err(&e))?;
+        let comp_key = ComponentName::new(comp_id.clone()).map_err(|e| to_py_err(&e))?;
 
         self.add_component(
             comp_id.clone(),
@@ -536,12 +525,12 @@ impl PyPackageBuilder {
             None,
             Some(file_id.clone()),
         )?;
-        self.add_feature_component(feature_id, comp_id.clone())?;
+        self.add_feature_component(feature_id, comp_id)?;
 
         let size = u32::try_from(data.len()).unwrap_or(u32::MAX);
-        let _ = self.add_file(
-            file_id.clone(),
-            comp_id,
+        self.push_file_row(
+            file_key.clone(),
+            comp_key,
             file_name_os.to_string(),
             size,
             None,
@@ -657,7 +646,10 @@ impl PyPackageBuilder {
     /// # Returns
     ///
     /// `false` so any raised exception propagates normally.
-    #[allow(clippy::unused_self)]
+    #[allow(
+        clippy::unused_self,
+        reason = "PyO3 context-manager __exit__ protocol requires an instance receiver"
+    )]
     #[pyo3(signature = (_exc_type=None, _exc_val=None, _exc_tb=None))]
     const fn __exit__(
         &self,
@@ -669,8 +661,55 @@ impl PyPackageBuilder {
     }
 }
 
-#[allow(clippy::multiple_inherent_impl)]
+#[allow(
+    clippy::multiple_inherent_impl,
+    reason = "PyO3 #[pymethods] impl block must remain separate from internal Rust-only helper methods"
+)]
 impl PyPackageBuilder {
+    /// Appends a pre-validated [`FileRow`] to the underlying [`PackageBuilder`] while advancing sequence numbering.
+    ///
+    /// # Arguments
+    ///
+    /// * `file` - Validated [`FileKey`] primary key.
+    /// * `component` - Validated owning [`ComponentName`].
+    /// * `file_name` - Short/long MSI file name string.
+    /// * `file_size` - Uncompressed file size in bytes.
+    /// * `version` - Optional file version string.
+    /// * `language` - Optional LCID language string.
+    /// * `attributes` - Optional MSI file attributes bitmask.
+    /// * `sequence` - Optional explicit media sequence number.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Internal FileRow builder receives all 8 MSI File table column values directly"
+    )]
+    fn push_file_row(
+        &mut self,
+        file: FileKey,
+        component: ComponentName,
+        file_name: String,
+        file_size: u32,
+        version: Option<String>,
+        language: Option<String>,
+        attributes: Option<i16>,
+        sequence: Option<i16>,
+    ) {
+        let seq = sequence.unwrap_or(self.next_sequence);
+        if seq >= self.next_sequence {
+            self.next_sequence = seq.saturating_add(1);
+        }
+        let row = FileRow {
+            file,
+            component,
+            file_name,
+            file_size: i32::try_from(file_size).unwrap_or(i32::MAX),
+            version,
+            language,
+            attributes,
+            sequence: seq,
+        };
+        self.inner = std::mem::take(&mut self.inner).add_file(row);
+    }
+
     /// Finalizes staged file packaging into an embedded cabinet archive.
     ///
     /// # Returns
@@ -687,7 +726,7 @@ impl PyPackageBuilder {
             for (fid, data) in &self.staged_files {
                 cab_writer.add_file(fid, data)?;
             }
-            let cab_bytes = cab_writer.build().unwrap_or_default();
+            let cab_bytes = cab_writer.build()?;
             builder = builder.add_embedded_cabinet("#cab1.cab", cab_bytes);
         }
         Ok(builder)
@@ -733,7 +772,7 @@ mod tests {
     use super::*;
     use msi::database::tables::record::Record;
     use msi::database::FieldValue;
-    use pyo3::types::{PyDict, PyString, PyTuple};
+    use pyo3::types::{PyDict, PyString};
     use std::fs;
 
     /// Helper checking constructor, setters, and derives on a `PackageBuilder` Result.
@@ -751,7 +790,7 @@ mod tests {
                 // Test Debug, Clone, and Default derives
                 let debug_repr = format!("{b:?}");
                 assert!(debug_repr.contains("PyPackageBuilder"));
-                let _ = b.clone();
+                assert_eq!(b.clone().next_sequence, b.next_sequence);
                 let def = PyPackageBuilder::default();
                 assert_eq!(def.next_sequence, 0);
 
@@ -805,7 +844,215 @@ mod tests {
         });
     }
 
-    /// Helper checking `add_directory`, `add_component`, `add_feature`, and `add_file`.
+    /// Helper checking directory and component additions on a [`PyPackageBuilder`].
+    ///
+    /// # Arguments
+    ///
+    /// * `b` - Mutable [`PyPackageBuilder`] under test.
+    fn check_builder_dirs_and_comps(b: &mut PyPackageBuilder) {
+        assert!(b
+            .add_directory("TARGETDIR".to_string(), None, "SourceDir".to_string())
+            .is_ok());
+        assert!(b
+            .add_directory(
+                "INSTALLDIR".to_string(),
+                Some("TARGETDIR".to_string()),
+                "PFiles|Program Files".to_string()
+            )
+            .is_ok());
+        assert!(b
+            .add_directory(String::new(), None, ".".to_string())
+            .is_err());
+        assert!(b
+            .add_directory("DIR2".to_string(), Some(String::new()), ".".to_string())
+            .is_err());
+
+        assert!(b
+            .add_component(
+                "Comp1".to_string(),
+                "INSTALLDIR".to_string(),
+                Some("{12345678-1234-1234-1234-123456789012}".to_string()),
+                Some(0),
+                Some("1".to_string()),
+                Some("Key1".to_string()),
+            )
+            .is_ok());
+        assert!(b
+            .add_component(
+                "Comp2".to_string(),
+                "INSTALLDIR".to_string(),
+                None,
+                None,
+                None,
+                None
+            )
+            .is_ok());
+        assert!(b
+            .add_component(
+                String::new(),
+                "INSTALLDIR".to_string(),
+                None,
+                None,
+                None,
+                None
+            )
+            .is_err());
+        assert!(b
+            .add_component("Comp3".to_string(), String::new(), None, None, None, None)
+            .is_err());
+        assert!(b
+            .add_component(
+                "Comp4".to_string(),
+                "INSTALLDIR".to_string(),
+                Some("invalid_guid".to_string()),
+                None,
+                None,
+                None
+            )
+            .is_err());
+    }
+
+    /// Helper checking feature and feature-component additions on a [`PyPackageBuilder`].
+    ///
+    /// # Arguments
+    ///
+    /// * `b` - Mutable [`PyPackageBuilder`] under test.
+    fn check_builder_features(b: &mut PyPackageBuilder) {
+        assert!(b
+            .add_feature(
+                "RootFeat".to_string(),
+                None,
+                Some("Title".to_string()),
+                Some("Desc".to_string()),
+                Some(1),
+                Some(1),
+                Some("INSTALLDIR".to_string()),
+                Some(0),
+            )
+            .is_ok());
+        assert!(b
+            .add_feature(
+                "SubFeat".to_string(),
+                Some("RootFeat".to_string()),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .is_ok());
+        assert!(b
+            .add_feature(String::new(), None, None, None, None, None, None, None)
+            .is_err());
+        assert!(b
+            .add_feature(
+                "Feat2".to_string(),
+                Some(String::new()),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None
+            )
+            .is_err());
+        assert!(b
+            .add_feature(
+                "Feat3".to_string(),
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(String::new()),
+                None
+            )
+            .is_err());
+
+        assert!(b
+            .add_feature_component("RootFeat".to_string(), "Comp1".to_string())
+            .is_ok());
+        assert!(b
+            .add_feature_component(String::new(), "Comp1".to_string())
+            .is_err());
+        assert!(b
+            .add_feature_component("RootFeat".to_string(), String::new())
+            .is_err());
+    }
+
+    /// Helper checking `add_file` sequence numbering and validation branches on a [`PyPackageBuilder`].
+    ///
+    /// # Arguments
+    ///
+    /// * `b` - Mutable [`PyPackageBuilder`] under test.
+    fn check_builder_files(b: &mut PyPackageBuilder) {
+        assert!(b
+            .add_file(
+                "File1".to_string(),
+                "Comp1".to_string(),
+                "test1.txt".to_string(),
+                100,
+                Some("1.0".to_string()),
+                Some("1033".to_string()),
+                Some(0),
+                Some(5),
+            )
+            .is_ok());
+        assert_eq!(b.next_sequence, 6);
+        assert!(b
+            .add_file(
+                "File2".to_string(),
+                "Comp1".to_string(),
+                "test2.txt".to_string(),
+                200,
+                None,
+                None,
+                None,
+                Some(2)
+            )
+            .is_ok());
+        assert_eq!(b.next_sequence, 6);
+        assert!(b
+            .add_file(
+                "File3".to_string(),
+                "Comp1".to_string(),
+                "test3.txt".to_string(),
+                300,
+                None,
+                None,
+                None,
+                None
+            )
+            .is_ok());
+        assert_eq!(b.next_sequence, 7);
+        assert!(b
+            .add_file(
+                String::new(),
+                "Comp1".to_string(),
+                "f.txt".to_string(),
+                10,
+                None,
+                None,
+                None,
+                None
+            )
+            .is_err());
+        assert!(b
+            .add_file(
+                "File4".to_string(),
+                String::new(),
+                "f.txt".to_string(),
+                10,
+                None,
+                None,
+                None,
+                None
+            )
+            .is_err());
+    }
+
+    /// Helper checking directory, component, feature, and file operations on a newly built [`PyPackageBuilder`].
     ///
     /// # Arguments
     ///
@@ -814,208 +1061,11 @@ mod tests {
     /// # Returns
     ///
     /// `true` if `res` is `Ok` and all component/directory/feature assertions pass, `false` otherwise.
-    #[allow(clippy::too_many_lines)]
-    #[allow(clippy::cognitive_complexity)]
     fn check_builder_components(res: PyResult<PyPackageBuilder>) -> bool {
         res.is_ok_and(|mut b| {
-            // Directories: with parent and without parent
-            assert!(b
-                .add_directory("TARGETDIR".to_string(), None, "SourceDir".to_string())
-                .is_ok());
-            assert!(b
-                .add_directory(
-                    "INSTALLDIR".to_string(),
-                    Some("TARGETDIR".to_string()),
-                    "PFiles|Program Files".to_string()
-                )
-                .is_ok());
-            assert!(b
-                .add_directory(String::new(), None, ".".to_string())
-                .is_err());
-            assert!(b
-                .add_directory("DIR2".to_string(), Some(String::new()), ".".to_string())
-                .is_err());
-
-            // Components: with guid and without guid
-            assert!(b
-                .add_component(
-                    "Comp1".to_string(),
-                    "INSTALLDIR".to_string(),
-                    Some("{12345678-1234-1234-1234-123456789012}".to_string()),
-                    Some(0),
-                    Some("1".to_string()),
-                    Some("Key1".to_string()),
-                )
-                .is_ok());
-            assert!(b
-                .add_component(
-                    "Comp2".to_string(),
-                    "INSTALLDIR".to_string(),
-                    None,
-                    None,
-                    None,
-                    None,
-                )
-                .is_ok());
-            assert!(b
-                .add_component(
-                    String::new(),
-                    "INSTALLDIR".to_string(),
-                    None,
-                    None,
-                    None,
-                    None
-                )
-                .is_err());
-            assert!(b
-                .add_component("Comp3".to_string(), String::new(), None, None, None, None)
-                .is_err());
-            assert!(b
-                .add_component(
-                    "Comp4".to_string(),
-                    "INSTALLDIR".to_string(),
-                    Some("invalid_guid".to_string()),
-                    None,
-                    None,
-                    None
-                )
-                .is_err());
-
-            // Features: with parent/dir and without parent/dir
-            assert!(b
-                .add_feature(
-                    "RootFeat".to_string(),
-                    None,
-                    Some("Title".to_string()),
-                    Some("Desc".to_string()),
-                    Some(1),
-                    Some(1),
-                    Some("INSTALLDIR".to_string()),
-                    Some(0),
-                )
-                .is_ok());
-            assert!(b
-                .add_feature(
-                    "SubFeat".to_string(),
-                    Some("RootFeat".to_string()),
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                )
-                .is_ok());
-            assert!(b
-                .add_feature(String::new(), None, None, None, None, None, None, None)
-                .is_err());
-            assert!(b
-                .add_feature(
-                    "Feat2".to_string(),
-                    Some(String::new()),
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None
-                )
-                .is_err());
-            assert!(b
-                .add_feature(
-                    "Feat3".to_string(),
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    Some(String::new()),
-                    None
-                )
-                .is_err());
-
-            // FeatureComponents: valid and invalid
-            assert!(b
-                .add_feature_component("RootFeat".to_string(), "Comp1".to_string())
-                .is_ok());
-            assert!(b
-                .add_feature_component(String::new(), "Comp1".to_string())
-                .is_err());
-            assert!(b
-                .add_feature_component("RootFeat".to_string(), String::new())
-                .is_err());
-
-            // Files and sequence branches:
-            // 1. Explicit sequence >= next_sequence
-            assert!(b
-                .add_file(
-                    "File1".to_string(),
-                    "Comp1".to_string(),
-                    "test1.txt".to_string(),
-                    100,
-                    Some("1.0".to_string()),
-                    Some("1033".to_string()),
-                    Some(0),
-                    Some(5),
-                )
-                .is_ok());
-            assert_eq!(b.next_sequence, 6);
-
-            // 2. Explicit sequence < next_sequence
-            assert!(b
-                .add_file(
-                    "File2".to_string(),
-                    "Comp1".to_string(),
-                    "test2.txt".to_string(),
-                    200,
-                    None,
-                    None,
-                    None,
-                    Some(2),
-                )
-                .is_ok());
-            assert_eq!(b.next_sequence, 6);
-
-            // 3. Sequence None (defaults to next_sequence)
-            assert!(b
-                .add_file(
-                    "File3".to_string(),
-                    "Comp1".to_string(),
-                    "test3.txt".to_string(),
-                    300,
-                    None,
-                    None,
-                    None,
-                    None,
-                )
-                .is_ok());
-            assert_eq!(b.next_sequence, 7);
-
-            // Invalid file identifier or component identifier
-            assert!(b
-                .add_file(
-                    String::new(),
-                    "Comp1".to_string(),
-                    "f.txt".to_string(),
-                    10,
-                    None,
-                    None,
-                    None,
-                    None
-                )
-                .is_err());
-            assert!(b
-                .add_file(
-                    "File4".to_string(),
-                    String::new(),
-                    "f.txt".to_string(),
-                    10,
-                    None,
-                    None,
-                    None,
-                    None
-                )
-                .is_err());
+            check_builder_dirs_and_comps(&mut b);
+            check_builder_features(&mut b);
+            check_builder_files(&mut b);
             true
         })
     }
@@ -1078,7 +1128,7 @@ mod tests {
                 .is_ok());
 
             let temp_src = std::env::temp_dir().join("msi_test_builder_source.txt");
-            let _ = fs::write(&temp_src, b"Content for disk file staging");
+            assert!(fs::write(&temp_src, b"Content for disk file staging").is_ok());
             let temp_src_str = temp_src.to_str().unwrap_or("");
 
             // 1. Add file with auto component ID
@@ -1101,7 +1151,7 @@ mod tests {
             );
             assert!(fid2.is_ok());
 
-            // 2b. Empty file ID triggers FileKey validation error
+            // 2b. Empty file ID or empty component ID triggers validation error
             let fid_err = b.add_file_from_disk(
                 temp_src_str,
                 "TARGETDIR".to_string(),
@@ -1110,6 +1160,15 @@ mod tests {
                 Some(String::new()),
             );
             assert!(fid_err.is_err());
+
+            let cid_err = b.add_file_from_disk(
+                temp_src_str,
+                "TARGETDIR".to_string(),
+                "MainFeat".to_string(),
+                Some(String::new()),
+                Some("ValidFileId".to_string()),
+            );
+            assert!(cid_err.is_err());
 
             // 3. Non-existent file path -> IoError
             assert!(b
@@ -1125,7 +1184,7 @@ mod tests {
             // 4. File whose name exceeds 72 characters is deterministically hashed and succeeds
             let long_name = format!("{}.txt", "a".repeat(80));
             let long_file = std::env::temp_dir().join(long_name);
-            let _ = fs::write(&long_file, b"long filename test");
+            assert!(fs::write(&long_file, b"long filename test").is_ok());
             assert!(b
                 .add_file_from_disk(
                     long_file.to_str().unwrap_or(""),
@@ -1135,7 +1194,7 @@ mod tests {
                     None,
                 )
                 .is_ok());
-            let _ = fs::remove_file(&long_file);
+            drop(fs::remove_file(&long_file));
 
             // 5. Empty feature name triggers error branch
             assert!(b
@@ -1159,7 +1218,7 @@ mod tests {
                 )
                 .is_err());
 
-            let _ = fs::remove_file(&temp_src);
+            drop(fs::remove_file(&temp_src));
             true
         })
     }
@@ -1212,7 +1271,7 @@ mod tests {
                     .is_ok());
 
                 let temp_src = std::env::temp_dir().join("msi_test_build_variant.txt");
-                let _ = fs::write(&temp_src, b"Payload inside cabinet");
+                assert!(fs::write(&temp_src, b"Payload inside cabinet").is_ok());
                 assert!(b
                     .add_file_from_disk(
                         temp_src.to_str().unwrap_or(""),
@@ -1222,7 +1281,7 @@ mod tests {
                         None,
                     )
                     .is_ok());
-                let _ = fs::remove_file(&temp_src);
+                drop(fs::remove_file(&temp_src));
 
                 // 1. build -> PyPackage with embedded cabinet
                 assert!(b.build(py).is_ok_and(|py_pkg| {
@@ -1231,11 +1290,11 @@ mod tests {
                         Some("BuildApp".to_string())
                     );
                     let extract_dir = std::env::temp_dir().join("msi_test_build_extract");
-                    let _ = fs::create_dir_all(&extract_dir);
+                    assert!(fs::create_dir_all(&extract_dir).is_ok());
                     let ok_ext = py_pkg
-                        .extract_cabinet(py, "#cab1.cab", extract_dir.to_str().unwrap_or(""))
+                        .extract_cabinet(py, "#cab1.cab", extract_dir.clone())
                         .is_ok();
-                    let _ = fs::remove_dir_all(&extract_dir);
+                    drop(fs::remove_dir_all(&extract_dir));
                     ok_ext
                 }));
 
@@ -1247,7 +1306,7 @@ mod tests {
                 let temp_out_str = temp_out.to_str().unwrap_or("");
                 assert!(b.build_to_file(py, temp_out_str.to_string()).is_ok());
                 assert!(temp_out.exists());
-                let _ = fs::remove_file(&temp_out);
+                drop(fs::remove_file(&temp_out));
 
                 // 4. build_to_file with invalid path -> IoError
                 assert!(b
@@ -1322,45 +1381,40 @@ mod tests {
             let py = m.py();
             assert!(m.add_class::<PyPackageBuilder>().is_ok());
 
-            // Direct Rust invocation of __enter__, __exit__, and PyO3 pymethod error branches
             let ver_str = PyString::new(py, "1.0.0");
-            let bad_obj = PyDict::new(py);
-            let empty_args = PyTuple::empty(py);
-            assert!(PyPackageBuilder::new("App".into(), "Vendor".into(), ver_str.as_any(), None, None)
-                .is_ok_and(|b| {
-                    assert!(Py::new(py, b.clone()).is_ok_and(|inst| {
-                        let _ = PyPackageBuilder::__enter__(inst.borrow(py));
-                        let _mut_borrow = inst.borrow_mut(py);
-                        // SAFETY: inst is a valid PyPackageBuilder pointer (currently mutably borrowed) and bad_obj is a valid PyDict pointer with GIL held.
-                        unsafe {
-                            let _ = PyPackageBuilder::__pymethod_build__(py, inst.as_ptr());
-                            let _ = PyPackageBuilder::__pymethod_build_to_bytes__(py, inst.as_ptr());
-                            let _ = PyPackageBuilder::__pymethod___enter____(py, inst.as_ptr());
-                            let _ = PyPackageBuilder::__pymethod___exit____(
-                                py,
-                                inst.as_ptr(),
-                                empty_args.as_ptr(),
-                                std::ptr::null_mut(),
-                            );
-                            let mut h_ref = pyo3::impl_::extract_argument::FunctionArgumentHolder::INIT;
-                            let _ = <&PyPackageBuilder as pyo3::impl_::extract_argument::PyFunctionArgument<'_, '_, '_, false>>::extract(bad_obj.as_any().as_borrowed(), &mut h_ref);
-                            let mut h_mut = pyo3::impl_::extract_argument::FunctionArgumentHolder::INIT;
-                            let _ = <&mut PyPackageBuilder as pyo3::impl_::extract_argument::PyFunctionArgument<'_, '_, '_, false>>::extract(bad_obj.as_any().as_borrowed(), &mut h_mut);
-                        }
+            assert!(
+                PyPackageBuilder::new("App".into(), "Vendor".into(), ver_str.as_any(), None, None)
+                    .is_ok_and(|b| {
+                        assert!(Py::new(py, b.clone()).is_ok_and(|inst| {
+                            {
+                                let entered = PyPackageBuilder::__enter__(inst.borrow(py));
+                                assert_eq!(entered.as_ptr(), inst.as_ptr());
+                            }
+                            let _mut_guard = inst.borrow_mut(py);
+                            let bound = inst.bind(py);
+                            assert!(bound.call_method0("build").is_err());
+                            assert!(bound.call_method0("build_to_bytes").is_err());
+                            assert!(bound.call_method1("build_to_file", ("out.msi",)).is_err());
+                            assert!(bound.call_method0("__enter__").is_err());
+                            assert!(bound
+                                .call_method1("__exit__", (py.None(), py.None(), py.None()))
+                                .is_err());
+                            assert!(bound.call_method1("set_product_name", ("X",)).is_err());
+                            true
+                        }));
+                        assert!(!b.__exit__(None, None, None));
+                        let exc = pyo3::exceptions::PyRuntimeError::new_err("sample err");
+                        let bound_exc = exc.into_value(py).into_bound(py).into_any();
+                        assert!(!b.__exit__(Some(&bound_exc), Some(&bound_exc), Some(&bound_exc)));
                         true
-                    }));
-                    assert!(!b.__exit__(None, None, None));
-                    let exc = pyo3::exceptions::PyRuntimeError::new_err("sample err");
-                    let bound_exc = exc.into_value(py).into_bound(py).into_any();
-                    assert!(!b.__exit__(Some(&bound_exc), Some(&bound_exc), Some(&bound_exc)));
-                    true
-                }));
-            let _ = PyPackageBuilder::default().into_pyobject(py);
+                    })
+            );
+            assert!(PyPackageBuilder::default().into_pyobject(py).is_ok());
 
             let temp_dir = std::env::temp_dir().join("msi_py_bld_ctx_test");
-            let _ = fs::create_dir_all(&temp_dir);
+            assert!(fs::create_dir_all(&temp_dir).is_ok());
             let sample_src = temp_dir.join("sample.txt");
-            let _ = fs::write(&sample_src, b"sample content");
+            assert!(fs::write(&sample_src, b"sample content").is_ok());
             let out_msi = temp_dir.join("out.msi");
 
             let globals = PyDict::new(py);
@@ -1406,9 +1460,18 @@ with m.PackageBuilder(\"ContextApp\", \"ContextVendor\", \"1.2.3\") as b:
     raw_bytes = b.build_to_bytes()
     assert len(raw_bytes) > 0
     b.build_to_file(out_msi)
+
+for fn_call in (
+    lambda: m.PackageBuilder.build(\"wrong\"),
+    lambda: m.PackageBuilder.set_product_name(\"wrong\", \"x\"),
+):
+    raised = False
+    try: fn_call()
+    except TypeError: raised = True
+    assert raised
 ";
             let ok = py.run(script, Some(&globals), None).is_ok();
-            let _ = fs::remove_dir_all(&temp_dir);
+            drop(fs::remove_dir_all(&temp_dir));
             ok
         })
     }

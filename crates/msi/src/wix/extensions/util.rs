@@ -304,13 +304,14 @@ impl WixExtension for UtilExtension {
     }
 
     fn link_database(&self, db: &mut LinkedDatabase) -> Result<()> {
-        let Some(user_tbl) = db.tables.get("_util:User").cloned() else {
+        let Some(user_tbl) = db
+            .tables
+            .get("_util:User")
+            .filter(|t| !t.is_empty())
+            .cloned()
+        else {
             return Ok(()); // No users to process
         };
-
-        if user_tbl.is_empty() {
-            return Ok(());
-        }
 
         // We have users to process. For msi-rs drop-in compatibility, we emit
         // a custom action into the CustomAction table and schedule it.
@@ -339,7 +340,7 @@ impl WixExtension for UtilExtension {
 
         // Also we emit a functional User table (WixUtilUser) mimicking WiX
         for rec in user_tbl {
-            let _ = db.add_or_merge_record("WixUtilUser", rec);
+            drop(db.add_or_merge_record("WixUtilUser", rec));
         }
 
         Ok(())
@@ -375,19 +376,37 @@ mod tests {
             .unwrap_or_default();
 
         assert!(tables.contains_key("_util:User"));
-        let table = &tables["_util:User"];
+        let table = tables.get("_util:User").cloned().unwrap_or_default();
         assert_eq!(table.records.len(), 1);
 
-        let fields = table.records[0].fields();
-        assert_eq!(fields[0], FieldValue::String("usr1".to_string()));
-        assert_eq!(fields[1], FieldValue::String("cmp1".to_string())); // parent_id
-        assert_eq!(fields[2], FieldValue::String("admin".to_string()));
-        assert_eq!(fields[3], FieldValue::String("WORKGROUP".to_string())); // domain
-        assert_eq!(fields[4], FieldValue::String(String::new())); // password
+        let fields = table.records.first().map_or(&[][..], |r| r.fields());
+        assert_eq!(
+            fields.first().cloned().unwrap_or_default(),
+            FieldValue::String("usr1".to_string())
+        );
+        assert_eq!(
+            fields.get(1).cloned().unwrap_or_default(),
+            FieldValue::String("cmp1".to_string())
+        ); // parent_id
+        assert_eq!(
+            fields.get(2).cloned().unwrap_or_default(),
+            FieldValue::String("admin".to_string())
+        );
+        assert_eq!(
+            fields.get(3).cloned().unwrap_or_default(),
+            FieldValue::String("WORKGROUP".to_string())
+        ); // domain
+        assert_eq!(
+            fields.get(4).cloned().unwrap_or_default(),
+            FieldValue::String(String::new())
+        ); // password
 
         // update_if_exists=yes (1), fail_if_exists=no(0), create_user=yes (4), remove_on_uninstall=no(0), password_never_expires=no(0)
         // flags = 1 | 0 | 4 | 0 | 0 = 5
-        assert_eq!(fields[5], FieldValue::Long(5));
+        assert_eq!(
+            fields.get(5).cloned().unwrap_or_default(),
+            FieldValue::Long(5)
+        );
     }
 
     #[test]
@@ -445,11 +464,26 @@ mod tests {
         ext.compile_node(&node, Some("cmp1"), &mut section, &mut tables)
             .unwrap_or_default();
 
-        let fields = tables["_util:Group"].records[0].fields();
-        assert_eq!(fields[0], FieldValue::String("grp1".to_string()));
-        assert_eq!(fields[1], FieldValue::String("cmp1".to_string()));
-        assert_eq!(fields[2], FieldValue::String("Admins".to_string()));
-        assert_eq!(fields[3], FieldValue::String("WORKGROUP".to_string()));
+        let fields = tables
+            .get("_util:Group")
+            .and_then(|t| t.records.first())
+            .map_or(&[][..], |r| r.fields());
+        assert_eq!(
+            fields.first().cloned().unwrap_or_default(),
+            FieldValue::String("grp1".to_string())
+        );
+        assert_eq!(
+            fields.get(1).cloned().unwrap_or_default(),
+            FieldValue::String("cmp1".to_string())
+        );
+        assert_eq!(
+            fields.get(2).cloned().unwrap_or_default(),
+            FieldValue::String("Admins".to_string())
+        );
+        assert_eq!(
+            fields.get(3).cloned().unwrap_or_default(),
+            FieldValue::String("WORKGROUP".to_string())
+        );
     }
 
     #[test]
@@ -491,11 +525,26 @@ mod tests {
         ext.compile_node(&node, Some("cmp1"), &mut section, &mut tables)
             .unwrap_or_default();
 
-        let fields = tables["_util:FileShare"].records[0].fields();
-        assert_eq!(fields[0], FieldValue::String("fs1".to_string()));
-        assert_eq!(fields[1], FieldValue::String("Share".to_string()));
-        assert_eq!(fields[2], FieldValue::String("Desc".to_string()));
-        assert_eq!(fields[3], FieldValue::String("cmp1".to_string()));
+        let fields = tables
+            .get("_util:FileShare")
+            .and_then(|t| t.records.first())
+            .map_or(&[][..], |r| r.fields());
+        assert_eq!(
+            fields.first().cloned().unwrap_or_default(),
+            FieldValue::String("fs1".to_string())
+        );
+        assert_eq!(
+            fields.get(1).cloned().unwrap_or_default(),
+            FieldValue::String("Share".to_string())
+        );
+        assert_eq!(
+            fields.get(2).cloned().unwrap_or_default(),
+            FieldValue::String("Desc".to_string())
+        );
+        assert_eq!(
+            fields.get(3).cloned().unwrap_or_default(),
+            FieldValue::String("cmp1".to_string())
+        );
     }
 
     #[test]
@@ -540,12 +589,30 @@ mod tests {
         ext.compile_node(&node, Some("cmp1"), &mut section, &mut tables)
             .unwrap_or_default();
 
-        let fields = tables["_util:XmlFile"].records[0].fields();
-        assert_eq!(fields[0], FieldValue::String("x1".to_string()));
-        assert_eq!(fields[1], FieldValue::String("app.config".to_string()));
-        assert_eq!(fields[2], FieldValue::String("//appSettings".to_string()));
-        assert_eq!(fields[3], FieldValue::String("val".to_string()));
-        assert_eq!(fields[4], FieldValue::String("cmp1".to_string()));
+        let fields = tables
+            .get("_util:XmlFile")
+            .and_then(|t| t.records.first())
+            .map_or(&[][..], |r| r.fields());
+        assert_eq!(
+            fields.first().cloned().unwrap_or_default(),
+            FieldValue::String("x1".to_string())
+        );
+        assert_eq!(
+            fields.get(1).cloned().unwrap_or_default(),
+            FieldValue::String("app.config".to_string())
+        );
+        assert_eq!(
+            fields.get(2).cloned().unwrap_or_default(),
+            FieldValue::String("//appSettings".to_string())
+        );
+        assert_eq!(
+            fields.get(3).cloned().unwrap_or_default(),
+            FieldValue::String("val".to_string())
+        );
+        assert_eq!(
+            fields.get(4).cloned().unwrap_or_default(),
+            FieldValue::String("cmp1".to_string())
+        );
     }
 
     #[test]
@@ -622,22 +689,28 @@ mod tests {
 
         // Verify WixUtilUser table was created
         assert!(db.tables.contains_key("WixUtilUser"));
-        let util_user_tbl = &db.tables["WixUtilUser"];
+        let util_user_tbl = db.tables.get("WixUtilUser").cloned().unwrap_or_default();
         assert_eq!(util_user_tbl.len(), 1);
 
         // Verify CustomAction was injected
         assert!(db.tables.contains_key("CustomAction"));
-        let ca_tbl = &db.tables["CustomAction"];
+        let ca_tbl = db.tables.get("CustomAction").cloned().unwrap_or_default();
         assert!(ca_tbl
             .iter()
-            .any(|r| r.fields()[0] == FieldValue::String("WixUtilExecUsers".to_string())));
+            .any(|r| r.fields().first().cloned().unwrap_or_default()
+                == FieldValue::String("WixUtilExecUsers".to_string())));
 
         // Verify InstallExecuteSequence was injected
         assert!(db.tables.contains_key("InstallExecuteSequence"));
-        let ies_tbl = &db.tables["InstallExecuteSequence"];
+        let ies_tbl = db
+            .tables
+            .get("InstallExecuteSequence")
+            .cloned()
+            .unwrap_or_default();
         assert!(ies_tbl
             .iter()
-            .any(|r| r.fields()[0] == FieldValue::String("WixUtilExecUsers".to_string())));
+            .any(|r| r.fields().first().cloned().unwrap_or_default()
+                == FieldValue::String("WixUtilExecUsers".to_string())));
     }
 
     #[test]
@@ -674,6 +747,12 @@ mod tests {
     #[test]
     fn test_link_database_duplicate_sequence_failure() {
         let ext = UtilExtension::new();
+        let mut empty_user_db = LinkedDatabase::new().unwrap_or_default();
+        empty_user_db
+            .tables
+            .insert("_util:User".to_string(), Vec::new());
+        assert!(ext.link_database(&mut empty_user_db).is_ok());
+
         let mut db = LinkedDatabase::new().unwrap_or_default();
 
         let row = Record::with_fields(vec![

@@ -26,7 +26,6 @@ pub const IID_IENUMSTATSTG: super::GUID = super::GUID::new(
 /// Virtual table for `IEnumSTATSTG`.
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
-#[allow(non_snake_case)]
 pub struct IEnumSTATSTGVtbl {
     /// Base `IUnknown` methods.
     pub parent: IUnknownVtbl,
@@ -51,7 +50,6 @@ pub struct IEnumSTATSTGVtbl {
 /// COM `IEnumSTATSTG` interface.
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
-#[allow(non_snake_case)]
 pub struct IEnumSTATSTG {
     /// Pointer to the virtual table.
     pub lpVtbl: *const IEnumSTATSTGVtbl,
@@ -60,7 +58,6 @@ pub struct IEnumSTATSTG {
 /// Virtual table for `IStorage`.
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
-#[allow(non_snake_case)]
 pub struct IStorageVtbl {
     /// Base `IUnknown` methods.
     pub parent: IUnknownVtbl,
@@ -163,7 +160,6 @@ pub struct IStorageVtbl {
 /// COM `IStorage` interface.
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
-#[allow(non_snake_case)]
 pub struct IStorage {
     /// Pointer to the virtual table.
     pub lpVtbl: *const IStorageVtbl,

@@ -13,8 +13,10 @@ pub mod idt;
 pub mod md5;
 pub mod memory;
 pub mod merge;
+pub mod msm;
 pub mod physical;
 pub mod sql;
+pub mod standard_defs;
 pub mod string_pool;
 pub mod summary_info;
 pub mod tables;
@@ -29,14 +31,21 @@ pub use column::{
     MSIDB_NULLABLE, MSIDB_PRIMARY_KEY, MSIDB_SHORT, MSIDB_STREAM, MSIDB_STRING, MSIDB_VALID_FLAGS,
 };
 pub use md5::{compute_md5, format_msi_md5_quads};
-pub use memory::{LinkedDatabase, ModifyMode};
+pub use memory::{Database, LinkedDatabase, ModifyMode, PrimaryKey, RowId};
 pub use merge::*;
+pub use msm::{modularize_identifier, MergeModule};
+pub use sql::ast::{ColumnName, TableName};
+pub use standard_defs::{
+    StandardActionOrder, StandardDirectory, STANDARD_DIRECTORIES, STANDARD_INSTALL_EXECUTE_ACTIONS,
+    STANDARD_INSTALL_UI_ACTIONS,
+};
 pub use string_pool::{StringPool, CODEPAGE_ANSI_1252, CODEPAGE_UTF8};
 pub use summary_info::{
-    Architecture, Bitness, ComponentBitnessRule, InstallerVersion, LanguageId, SummaryInfo,
-    SummaryTemplate, TemplateSummary, FMTID_SUMMARY_INFORMATION, OLEPS_BYTE_ORDER, PID_APPNAME,
-    PID_AUTHOR, PID_CHARCOUNT, PID_CODEPAGE, PID_COMMENTS, PID_CREATE_DTM, PID_KEYWORDS,
-    PID_LASTAUTHOR, PID_LASTPRINTED, PID_LASTSAVE_DTM, PID_PAGECOUNT, PID_REVNUMBER, PID_SECURITY,
-    PID_SUBJECT, PID_TEMPLATE, PID_TITLE, PID_WORDCOUNT, VT_FILETIME, VT_I2, VT_I4, VT_LPSTR,
+    Architecture, Bitness, CodePage, ComponentBitnessRule, InstallerVersion, LanguageId,
+    SummaryInfo, SummaryTemplate, TemplateSummary, FMTID_SUMMARY_INFORMATION, OLEPS_BYTE_ORDER,
+    PID_APPNAME, PID_AUTHOR, PID_CHARCOUNT, PID_CODEPAGE, PID_COMMENTS, PID_CREATE_DTM,
+    PID_KEYWORDS, PID_LASTAUTHOR, PID_LASTPRINTED, PID_LASTSAVE_DTM, PID_PAGECOUNT, PID_REVNUMBER,
+    PID_SECURITY, PID_SUBJECT, PID_TEMPLATE, PID_TITLE, PID_WORDCOUNT, VT_FILETIME, VT_I2, VT_I4,
+    VT_LPSTR,
 };
 pub use tables::*;

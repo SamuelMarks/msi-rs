@@ -58,10 +58,7 @@ impl MultiPlatformMatrixTest {
     ///
     /// # Returns
     ///
-    /// Installed files map, service definition, and registry store.
-    ///
-    /// # Arguments
-    ///
+    /// Installed files map, service definition, and committed registry store.
     #[must_use]
     pub fn simulate_install(
         &self,
@@ -206,8 +203,14 @@ mod tests {
 
         // 1. Install checks
         assert_eq!(files.len(), 2);
-        assert_eq!(files[0].1.as_octal(), MODE_EXECUTABLE);
-        assert_eq!(files[1].1.as_octal(), MODE_PRIVATE_FILE);
+        assert_eq!(
+            files.first().map(|(_, m)| m.as_octal()),
+            Some(MODE_EXECUTABLE)
+        );
+        assert_eq!(
+            files.get(1).map(|(_, m)| m.as_octal()),
+            Some(MODE_PRIVATE_FILE)
+        );
 
         let unit = svc.generate_systemd_unit();
         assert!(unit.contains("Description=linux-app daemon"));

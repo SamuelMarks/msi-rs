@@ -76,13 +76,16 @@ impl FromStr for WixUiDialogSet {
 ///
 /// Valid `.bmp` binary data.
 #[must_use]
-#[allow(clippy::cast_possible_wrap)]
+#[allow(
+    clippy::cast_possible_wrap,
+    reason = "Unsigned protocol or binary format width intentionally reinterpreted as signed integer"
+)]
 pub fn generate_placeholder_bmp(width: u32, height: u32, red: u8, green: u8, blue: u8) -> Vec<u8> {
-    let row_bytes = width * 3;
-    let padding_bytes = (4 - (row_bytes % 4)) % 4;
-    let stride = row_bytes + padding_bytes;
-    let image_size = stride * height;
-    let file_size = 54 + image_size;
+    let row_bytes = width.saturating_mul(3);
+    let padding_bytes = 4_u32.saturating_sub(row_bytes % 4) % 4;
+    let stride = row_bytes.saturating_add(padding_bytes);
+    let image_size = stride.saturating_mul(height);
+    let file_size = image_size.saturating_add(54);
 
     let mut buf = Vec::with_capacity(file_size as usize);
 
@@ -132,14 +135,20 @@ pub fn generate_placeholder_bmp(width: u32, height: u32, red: u8, green: u8, blu
 ///
 /// Valid `.ico` binary data.
 #[must_use]
-#[allow(clippy::cast_possible_truncation)]
-#[allow(clippy::cast_possible_wrap)]
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "Bounded binary format or domain value fits within target integer width"
+)]
+#[allow(
+    clippy::cast_possible_wrap,
+    reason = "Unsigned protocol or binary format width intentionally reinterpreted as signed integer"
+)]
 pub fn generate_placeholder_ico(width: u32, height: u32, red: u8, green: u8, blue: u8) -> Vec<u8> {
-    let xor_bytes = width * height * 4;
-    let and_mask_stride = width.div_ceil(32) * 4;
-    let and_bytes = and_mask_stride * height;
-    let image_size = 40 + xor_bytes + and_bytes;
-    let total_file_size = 6 + 16 + image_size;
+    let xor_bytes = width.saturating_mul(height).saturating_mul(4);
+    let and_mask_stride = width.div_ceil(32).saturating_mul(4);
+    let and_bytes = and_mask_stride.saturating_mul(height);
+    let image_size = xor_bytes.saturating_add(40).saturating_add(and_bytes);
+    let total_file_size = 22_u32.saturating_add(image_size);
 
     let mut buf = Vec::with_capacity(total_file_size as usize);
 
@@ -161,11 +170,11 @@ pub fn generate_placeholder_ico(width: u32, height: u32, red: u8, green: u8, blu
     // BITMAPINFOHEADER (height is doubled in ICO header for XOR + AND masks)
     buf.extend_from_slice(&40u32.to_le_bytes()); // header size
     buf.extend_from_slice(&(width as i32).to_le_bytes());
-    buf.extend_from_slice(&((height * 2) as i32).to_le_bytes());
+    buf.extend_from_slice(&(height.saturating_mul(2) as i32).to_le_bytes());
     buf.extend_from_slice(&1u16.to_le_bytes()); // planes
     buf.extend_from_slice(&32u16.to_le_bytes()); // bpp
     buf.extend_from_slice(&0u32.to_le_bytes()); // compression
-    buf.extend_from_slice(&(xor_bytes + and_bytes).to_le_bytes());
+    buf.extend_from_slice(&xor_bytes.saturating_add(and_bytes).to_le_bytes());
     buf.extend_from_slice(&0u32.to_le_bytes());
     buf.extend_from_slice(&0u32.to_le_bytes());
     buf.extend_from_slice(&0u32.to_le_bytes());
@@ -197,22 +206,767 @@ pub fn generate_placeholder_ico(width: u32, height: u32, red: u8, green: u8, blu
 /// * `custom_dialog_bmp` - Optional custom dialog watermark bitmap (493x312).
 /// * `custom_product_icon` - Optional product icon binary data.
 ///
-/// # Returns
+/// Static `Dialog` table row tuple `(name, width, height, attributes, title, first, default, cancel)`.
+type UiDialogSpec = (
+    &'static str,
+    i16,
+    i16,
+    i32,
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+);
+
+/// Static `Control` table row tuple `(dialog, id, type, x, y, width, height, attributes, property, text)`.
+type UiControlSpec = (
+    &'static str,
+    &'static str,
+    &'static str,
+    i16,
+    i16,
+    i16,
+    i16,
+    i32,
+    Option<&'static str>,
+    Option<&'static str>,
+);
+
+/// Static `ControlEvent` table row tuple `(dialog, control, event, argument, condition, ordering)`.
+type UiEventSpec = (
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    i16,
+);
+
+/// Standard `WixUIExtension` dialog specifications.
+const STANDARD_UI_DIALOGS: &[UiDialogSpec] = &[
+    (
+        "WelcomeDlg",
+        370,
+        270,
+        3,
+        "Welcome to the [ProductName] Setup Wizard",
+        "Next",
+        "Next",
+        "Cancel",
+    ),
+    (
+        "LicenseAgreementDlg",
+        370,
+        270,
+        3,
+        "License Agreement",
+        "Buttons",
+        "Next",
+        "Cancel",
+    ),
+    (
+        "InstallDirDlg",
+        370,
+        270,
+        3,
+        "Destination Folder",
+        "Folder",
+        "Next",
+        "Cancel",
+    ),
+    (
+        "BrowseDlg",
+        370,
+        270,
+        19,
+        "Change Destination Folder",
+        "OK",
+        "OK",
+        "Cancel",
+    ),
+    (
+        "CustomizeDlg",
+        370,
+        270,
+        3,
+        "Custom Setup",
+        "Tree",
+        "Next",
+        "Cancel",
+    ),
+    (
+        "VerifyReadyDlg",
+        370,
+        270,
+        3,
+        "Ready to Install",
+        "Install",
+        "Install",
+        "Cancel",
+    ),
+    (
+        "ProgressDlg",
+        370,
+        270,
+        1,
+        "Installing [ProductName]",
+        "ProgressBar",
+        "Cancel",
+        "Cancel",
+    ),
+    (
+        "ExitDialog",
+        370,
+        270,
+        3,
+        "Completed the [ProductName] Setup Wizard",
+        "Finish",
+        "Finish",
+        "Finish",
+    ),
+    (
+        "MaintenanceWelcomeDlg",
+        370,
+        270,
+        3,
+        "Welcome to the [ProductName] Maintenance Wizard",
+        "Next",
+        "Next",
+        "Cancel",
+    ),
+    (
+        "MaintenanceTypeDlg",
+        370,
+        270,
+        3,
+        "Modify, repair, or remove installation",
+        "Repair",
+        "Repair",
+        "Cancel",
+    ),
+    (
+        "ResumeDlg",
+        370,
+        270,
+        3,
+        "Resuming the [ProductName] Setup Wizard",
+        "Install",
+        "Install",
+        "Cancel",
+    ),
+    (
+        "UserExitDlg",
+        370,
+        270,
+        19,
+        "Installation Interrupted",
+        "Finish",
+        "Finish",
+        "Finish",
+    ),
+    (
+        "FatalError",
+        370,
+        270,
+        19,
+        "Installation Ended Prematurely",
+        "Finish",
+        "Finish",
+        "Finish",
+    ),
+    (
+        "SetupTypeDlg",
+        370,
+        270,
+        3,
+        "Choose Setup Type",
+        "TypicalButton",
+        "TypicalButton",
+        "Cancel",
+    ),
+    (
+        "InstallScopeDlg",
+        370,
+        270,
+        3,
+        "Installation Scope",
+        "Next",
+        "Next",
+        "Cancel",
+    ),
+    (
+        "FilesInUse",
+        370,
+        270,
+        19,
+        "Files in Use",
+        "Retry",
+        "Retry",
+        "Exit",
+    ),
+    (
+        "MsiRMFilesInUse",
+        370,
+        270,
+        19,
+        "Files in Use",
+        "Retry",
+        "Retry",
+        "Exit",
+    ),
+    (
+        "DiskCostDlg",
+        370,
+        270,
+        19,
+        "Disk Space Requirements",
+        "OK",
+        "OK",
+        "OK",
+    ),
+    (
+        "OutOfDiskDlg",
+        370,
+        270,
+        19,
+        "Out of Disk Space",
+        "Resume",
+        "Resume",
+        "Cancel",
+    ),
+    (
+        "WaitForCostingDlg",
+        260,
+        85,
+        19,
+        "Please wait...",
+        "Return",
+        "Return",
+        "Return",
+    ),
+];
+
+/// Standard `Control` rows across all `WixUIExtension` dialogs.
+const STANDARD_UI_CONTROLS: &[UiControlSpec] = &[
+    ("WelcomeDlg", "Bitmap", "Bitmap", 0, 0, 493, 312, 1, Some("WixUI_Bmp_Dialog"), None),
+    ("WelcomeDlg", "Title", "Text", 135, 20, 220, 60, 65539, None, Some(r"{\WixUI_Font_Bigger}Welcome to the [ProductName] Setup Wizard")),
+    ("WelcomeDlg", "Description", "Text", 135, 70, 220, 40, 65539, None, Some("The Setup Wizard will install [ProductName] on your computer. Click Next to continue or Cancel to exit.")),
+    ("WelcomeDlg", "Next", "PushButton", 236, 243, 56, 17, 3, None, Some("&Next")),
+    ("WelcomeDlg", "Cancel", "PushButton", 304, 243, 56, 17, 3, None, Some("Cancel")),
+    ("WelcomeDlg", "BottomLine", "Line", 0, 234, 370, 0, 1, None, None),
+    ("LicenseAgreementDlg", "BannerBitmap", "Bitmap", 0, 0, 493, 58, 1, Some("WixUI_Bmp_Banner"), None),
+    ("LicenseAgreementDlg", "Title", "Text", 15, 6, 200, 15, 65539, None, Some(r"{\WixUI_Font_Title}End-User License Agreement")),
+    ("LicenseAgreementDlg", "Description", "Text", 25, 23, 280, 15, 65539, None, Some("Please read the following license agreement carefully")),
+    ("LicenseAgreementDlg", "LicenseText", "ScrollableText", 20, 60, 330, 140, 7, Some("WixUILicenseRtf"), None),
+    ("LicenseAgreementDlg", "Buttons", "RadioButtonGroup", 20, 205, 330, 25, 3, Some("LicenseAccepted"), None),
+    ("LicenseAgreementDlg", "Back", "PushButton", 180, 243, 56, 17, 3, None, Some("< &Back")),
+    ("LicenseAgreementDlg", "Next", "PushButton", 236, 243, 56, 17, 3, None, Some("I &agree")),
+    ("LicenseAgreementDlg", "Cancel", "PushButton", 304, 243, 56, 17, 3, None, Some("Cancel")),
+    ("LicenseAgreementDlg", "BottomLine", "Line", 0, 234, 370, 0, 1, None, None),
+    ("InstallDirDlg", "BannerBitmap", "Bitmap", 0, 0, 493, 58, 1, Some("WixUI_Bmp_Banner"), None),
+    ("InstallDirDlg", "Title", "Text", 15, 6, 200, 15, 65539, None, Some(r"{\WixUI_Font_Title}Destination Folder")),
+    ("InstallDirDlg", "Description", "Text", 25, 23, 280, 15, 65539, None, Some("Click Next to install to the default folder or click Change to choose another.")),
+    ("InstallDirDlg", "FolderLabel", "Text", 20, 60, 290, 30, 3, None, Some("Install [ProductName] to:")),
+    ("InstallDirDlg", "Folder", "PathEdit", 20, 100, 320, 18, 3, Some("WIXUI_INSTALLDIR"), None),
+    ("InstallDirDlg", "ChangeFolder", "PushButton", 20, 125, 56, 17, 3, None, Some("&Change...")),
+    ("InstallDirDlg", "Back", "PushButton", 180, 243, 56, 17, 3, None, Some("< &Back")),
+    ("InstallDirDlg", "Next", "PushButton", 236, 243, 56, 17, 3, None, Some("&Next")),
+    ("InstallDirDlg", "Cancel", "PushButton", 304, 243, 56, 17, 3, None, Some("Cancel")),
+    ("InstallDirDlg", "BottomLine", "Line", 0, 234, 370, 0, 1, None, None),
+    ("CustomizeDlg", "BannerBitmap", "Bitmap", 0, 0, 493, 58, 1, Some("WixUI_Bmp_Banner"), None),
+    ("CustomizeDlg", "Title", "Text", 15, 6, 200, 15, 65539, None, Some(r"{\WixUI_Font_Title}Custom Setup")),
+    ("CustomizeDlg", "Description", "Text", 25, 23, 280, 15, 65539, None, Some("Select the way you want features to be installed.")),
+    ("CustomizeDlg", "Tree", "SelectionTree", 25, 85, 175, 115, 7, Some("_BrowseProperty"), None),
+    ("CustomizeDlg", "Box", "GroupBox", 210, 85, 140, 115, 1, None, Some("Feature Description")),
+    ("CustomizeDlg", "ItemDescription", "Text", 215, 105, 130, 50, 3, None, Some("[SelectionDescription]")),
+    ("CustomizeDlg", "ItemSize", "Text", 215, 160, 130, 25, 3, None, Some("[SelectionSize]")),
+    ("CustomizeDlg", "Back", "PushButton", 180, 243, 56, 17, 3, None, Some("< &Back")),
+    ("CustomizeDlg", "Next", "PushButton", 236, 243, 56, 17, 3, None, Some("&Next")),
+    ("CustomizeDlg", "Cancel", "PushButton", 304, 243, 56, 17, 3, None, Some("Cancel")),
+    ("CustomizeDlg", "BottomLine", "Line", 0, 234, 370, 0, 1, None, None),
+    ("VerifyReadyDlg", "BannerBitmap", "Bitmap", 0, 0, 493, 58, 1, Some("WixUI_Bmp_Banner"), None),
+    ("VerifyReadyDlg", "Title", "Text", 15, 6, 200, 15, 65539, None, Some(r"{\WixUI_Font_Title}Ready to Install")),
+    ("VerifyReadyDlg", "Description", "Text", 25, 23, 280, 15, 65539, None, Some("Click Install to begin the installation.")),
+    ("VerifyReadyDlg", "Back", "PushButton", 180, 243, 56, 17, 3, None, Some("< &Back")),
+    ("VerifyReadyDlg", "Install", "PushButton", 236, 243, 56, 17, 3, None, Some("&Install")),
+    ("VerifyReadyDlg", "Cancel", "PushButton", 304, 243, 56, 17, 3, None, Some("Cancel")),
+    ("VerifyReadyDlg", "BottomLine", "Line", 0, 234, 370, 0, 1, None, None),
+    ("ProgressDlg", "BannerBitmap", "Bitmap", 0, 0, 493, 58, 1, Some("WixUI_Bmp_Banner"), None),
+    ("ProgressDlg", "Title", "Text", 20, 15, 200, 15, 65539, None, Some(r"{\WixUI_Font_Title}Installing [ProductName]")),
+    ("ProgressDlg", "ActionText", "Text", 70, 100, 265, 10, 3, None, Some("Processing...")),
+    ("ProgressDlg", "ProgressBar", "ProgressBar", 35, 115, 300, 10, 65537, None, None),
+    ("ProgressDlg", "Cancel", "PushButton", 304, 243, 56, 17, 3, None, Some("Cancel")),
+    ("ProgressDlg", "BottomLine", "Line", 0, 234, 370, 0, 1, None, None),
+    ("ExitDialog", "Bitmap", "Bitmap", 0, 0, 493, 312, 1, Some("WixUI_Bmp_Dialog"), None),
+    ("ExitDialog", "Title", "Text", 135, 20, 220, 60, 65539, None, Some(r"{\WixUI_Font_Bigger}Completed the [ProductName] Setup Wizard")),
+    ("ExitDialog", "Description", "Text", 135, 70, 220, 40, 65539, None, Some("Click the Finish button to exit the Setup Wizard.")),
+    ("ExitDialog", "LaunchCheckBox", "CheckBox", 135, 190, 220, 20, 3, Some("WIXUI_EXITDIALOGOPTIONALCHECKBOX"), Some("Launch application when setup exits")),
+    ("ExitDialog", "Finish", "PushButton", 304, 243, 56, 17, 3, None, Some("&Finish")),
+    ("ExitDialog", "BottomLine", "Line", 0, 234, 370, 0, 1, None, None),
+    ("SetupTypeDlg", "BannerBitmap", "Bitmap", 0, 0, 493, 58, 1, Some("WixUI_Bmp_Banner"), None),
+    ("SetupTypeDlg", "Title", "Text", 15, 6, 200, 15, 65539, None, Some(r"{\WixUI_Font_Title}Choose Setup Type")),
+    ("SetupTypeDlg", "Description", "Text", 25, 23, 280, 15, 65539, None, Some("Choose the setup type that best suits your needs.")),
+    ("SetupTypeDlg", "TypicalButton", "PushButton", 30, 70, 56, 17, 3, None, Some("&Typical")),
+    ("SetupTypeDlg", "TypicalText", "Text", 95, 70, 240, 20, 3, None, Some("Installs the most common program features.")),
+    ("SetupTypeDlg", "CustomButton", "PushButton", 30, 110, 56, 17, 3, None, Some("&Custom")),
+    ("SetupTypeDlg", "CustomText", "Text", 95, 110, 240, 20, 3, None, Some("Allows users to choose which program features will be installed.")),
+    ("SetupTypeDlg", "CompleteButton", "PushButton", 30, 150, 56, 17, 3, None, Some("C&omplete")),
+    ("SetupTypeDlg", "CompleteText", "Text", 95, 150, 240, 20, 3, None, Some("All program features will be installed.")),
+    ("SetupTypeDlg", "Back", "PushButton", 180, 243, 56, 17, 3, None, Some("< &Back")),
+    ("SetupTypeDlg", "Cancel", "PushButton", 304, 243, 56, 17, 3, None, Some("Cancel")),
+    ("SetupTypeDlg", "BottomLine", "Line", 0, 234, 370, 0, 1, None, None),
+    ("InstallScopeDlg", "BannerBitmap", "Bitmap", 0, 0, 493, 58, 1, Some("WixUI_Bmp_Banner"), None),
+    ("InstallScopeDlg", "Title", "Text", 15, 6, 200, 15, 65539, None, Some(r"{\WixUI_Font_Title}Installation Scope")),
+    ("InstallScopeDlg", "Description", "Text", 25, 23, 280, 15, 65539, None, Some("Choose the installation scope.")),
+    ("InstallScopeDlg", "ScopeButtons", "RadioButtonGroup", 30, 70, 300, 60, 3, Some("WixAppFolder"), None),
+    ("InstallScopeDlg", "Back", "PushButton", 180, 243, 56, 17, 3, None, Some("< &Back")),
+    ("InstallScopeDlg", "Next", "PushButton", 236, 243, 56, 17, 3, None, Some("&Next")),
+    ("InstallScopeDlg", "Cancel", "PushButton", 304, 243, 56, 17, 3, None, Some("Cancel")),
+    ("InstallScopeDlg", "BottomLine", "Line", 0, 234, 370, 0, 1, None, None),
+    ("BrowseDlg", "Combo", "DirectoryCombo", 20, 20, 280, 80, 3, Some("_BrowseProperty"), None),
+    ("BrowseDlg", "Up", "PushButton", 310, 20, 18, 18, 1, None, Some("WixUI_Bmp_Up")),
+    ("BrowseDlg", "NewFolder", "PushButton", 335, 20, 18, 18, 1, None, Some("WixUI_Bmp_New")),
+    ("BrowseDlg", "List", "DirectoryList", 20, 50, 330, 130, 7, Some("_BrowseProperty"), None),
+    ("BrowseDlg", "PathEdit", "PathEdit", 20, 190, 330, 18, 3, Some("_BrowseProperty"), None),
+    ("BrowseDlg", "OK", "PushButton", 236, 243, 56, 17, 3, None, Some("OK")),
+    ("BrowseDlg", "Cancel", "PushButton", 304, 243, 56, 17, 3, None, Some("Cancel")),
+    ("BrowseDlg", "BottomLine", "Line", 0, 234, 370, 0, 1, None, None),
+    ("DiskCostDlg", "Title", "Text", 15, 10, 340, 20, 65539, None, Some(r"{\WixUI_Font_Title}Disk Space Requirements")),
+    ("DiskCostDlg", "VolumeList", "VolumeCostList", 15, 35, 340, 180, 7, None, None),
+    ("DiskCostDlg", "OK", "PushButton", 304, 243, 56, 17, 3, None, Some("OK")),
+    ("DiskCostDlg", "BottomLine", "Line", 0, 234, 370, 0, 1, None, None),
+    ("OutOfDiskDlg", "Title", "Text", 15, 10, 340, 20, 65539, None, Some(r"{\WixUI_Font_Title}Out of Disk Space")),
+    ("OutOfDiskDlg", "VolumeList", "VolumeCostList", 15, 35, 340, 180, 7, None, None),
+    ("OutOfDiskDlg", "Resume", "PushButton", 236, 243, 56, 17, 3, None, Some("&Resume")),
+    ("OutOfDiskDlg", "Cancel", "PushButton", 304, 243, 56, 17, 3, None, Some("Cancel")),
+    ("OutOfDiskDlg", "BottomLine", "Line", 0, 234, 370, 0, 1, None, None),
+    ("WaitForCostingDlg", "CostingText", "Text", 20, 20, 220, 30, 3, None, Some("Please wait while setup computes available disk space...")),
+    ("WaitForCostingDlg", "Return", "PushButton", 100, 55, 56, 17, 3, None, Some("Return")),
+    ("FilesInUse", "Title", "Text", 15, 10, 340, 20, 65539, None, Some(r"{\WixUI_Font_Title}Files in Use")),
+    ("FilesInUse", "FileListBox", "ListBox", 15, 40, 340, 170, 7, Some("FileInUseProcess"), None),
+    ("FilesInUse", "Retry", "PushButton", 180, 243, 56, 17, 3, None, Some("&Retry")),
+    ("FilesInUse", "Ignore", "PushButton", 242, 243, 56, 17, 3, None, Some("&Ignore")),
+    ("FilesInUse", "Exit", "PushButton", 304, 243, 56, 17, 3, None, Some("E&xit")),
+    ("FilesInUse", "BottomLine", "Line", 0, 234, 370, 0, 1, None, None),
+    ("MsiRMFilesInUse", "Title", "Text", 15, 10, 340, 20, 65539, None, Some(r"{\WixUI_Font_Title}Files in Use")),
+    ("MsiRMFilesInUse", "FileListBox", "ListBox", 15, 40, 340, 170, 7, Some("FileInUseProcess"), None),
+    ("MsiRMFilesInUse", "Retry", "PushButton", 180, 243, 56, 17, 3, None, Some("&Retry")),
+    ("MsiRMFilesInUse", "Ignore", "PushButton", 242, 243, 56, 17, 3, None, Some("&Ignore")),
+    ("MsiRMFilesInUse", "Exit", "PushButton", 304, 243, 56, 17, 3, None, Some("E&xit")),
+    ("MsiRMFilesInUse", "BottomLine", "Line", 0, 234, 370, 0, 1, None, None),
+    ("MaintenanceWelcomeDlg", "Bitmap", "Bitmap", 0, 0, 493, 312, 1, Some("WixUI_Bmp_Dialog"), None),
+    ("MaintenanceWelcomeDlg", "Title", "Text", 135, 20, 220, 60, 65539, None, Some(r"{\WixUI_Font_Bigger}Welcome to the [ProductName] Maintenance Wizard")),
+    ("MaintenanceWelcomeDlg", "Description", "Text", 135, 70, 220, 40, 65539, None, Some("The Setup Wizard allows you to change, repair, or remove [ProductName]. Click Next to continue.")),
+    ("MaintenanceWelcomeDlg", "Next", "PushButton", 236, 243, 56, 17, 3, None, Some("&Next")),
+    ("MaintenanceWelcomeDlg", "Cancel", "PushButton", 304, 243, 56, 17, 3, None, Some("Cancel")),
+    ("MaintenanceWelcomeDlg", "BottomLine", "Line", 0, 234, 370, 0, 1, None, None),
+    ("MaintenanceTypeDlg", "BannerBitmap", "Bitmap", 0, 0, 493, 58, 1, Some("WixUI_Bmp_Banner"), None),
+    ("MaintenanceTypeDlg", "Title", "Text", 15, 6, 200, 15, 65539, None, Some(r"{\WixUI_Font_Title}Change, repair, or remove installation")),
+    ("MaintenanceTypeDlg", "ChangeButton", "PushButton", 30, 70, 56, 17, 3, None, Some("&Change")),
+    ("MaintenanceTypeDlg", "RepairButton", "PushButton", 30, 110, 56, 17, 3, None, Some("&Repair")),
+    ("MaintenanceTypeDlg", "RemoveButton", "PushButton", 30, 150, 56, 17, 3, None, Some("Re&move")),
+    ("MaintenanceTypeDlg", "Back", "PushButton", 180, 243, 56, 17, 3, None, Some("< &Back")),
+    ("MaintenanceTypeDlg", "Cancel", "PushButton", 304, 243, 56, 17, 3, None, Some("Cancel")),
+    ("MaintenanceTypeDlg", "BottomLine", "Line", 0, 234, 370, 0, 1, None, None),
+];
+
+/// Wizard transitions for `WixUI_Mondo`.
+const MONDO_UI_EVENTS: &[UiEventSpec] = &[
+    (
+        "WelcomeDlg",
+        "Next",
+        "NewDialog",
+        "LicenseAgreementDlg",
+        "1",
+        1,
+    ),
+    (
+        "LicenseAgreementDlg",
+        "Back",
+        "NewDialog",
+        "WelcomeDlg",
+        "1",
+        1,
+    ),
+    (
+        "LicenseAgreementDlg",
+        "Next",
+        "NewDialog",
+        "SetupTypeDlg",
+        "LicenseAccepted = \"1\"",
+        1,
+    ),
+    (
+        "SetupTypeDlg",
+        "Back",
+        "NewDialog",
+        "LicenseAgreementDlg",
+        "1",
+        1,
+    ),
+    (
+        "SetupTypeDlg",
+        "TypicalButton",
+        "NewDialog",
+        "VerifyReadyDlg",
+        "1",
+        1,
+    ),
+    (
+        "SetupTypeDlg",
+        "CustomButton",
+        "NewDialog",
+        "CustomizeDlg",
+        "1",
+        1,
+    ),
+    (
+        "SetupTypeDlg",
+        "CompleteButton",
+        "NewDialog",
+        "VerifyReadyDlg",
+        "1",
+        1,
+    ),
+    ("CustomizeDlg", "Back", "NewDialog", "SetupTypeDlg", "1", 1),
+    (
+        "CustomizeDlg",
+        "Next",
+        "NewDialog",
+        "VerifyReadyDlg",
+        "1",
+        1,
+    ),
+    (
+        "VerifyReadyDlg",
+        "Back",
+        "NewDialog",
+        "SetupTypeDlg",
+        "1",
+        1,
+    ),
+    ("VerifyReadyDlg", "Install", "EndDialog", "Return", "1", 1),
+    ("ExitDialog", "Finish", "EndDialog", "Exit", "1", 1),
+    ("WelcomeDlg", "Cancel", "EndDialog", "Exit", "1", 1),
+    ("LicenseAgreementDlg", "Cancel", "EndDialog", "Exit", "1", 1),
+    ("SetupTypeDlg", "Cancel", "EndDialog", "Exit", "1", 1),
+    ("CustomizeDlg", "Cancel", "EndDialog", "Exit", "1", 1),
+    ("VerifyReadyDlg", "Cancel", "EndDialog", "Exit", "1", 1),
+    ("ProgressDlg", "Cancel", "EndDialog", "Exit", "1", 1),
+];
+
+/// Wizard transitions for `WixUI_Advanced`.
+const ADVANCED_UI_EVENTS: &[UiEventSpec] = &[
+    (
+        "WelcomeDlg",
+        "Next",
+        "NewDialog",
+        "LicenseAgreementDlg",
+        "1",
+        1,
+    ),
+    (
+        "LicenseAgreementDlg",
+        "Back",
+        "NewDialog",
+        "WelcomeDlg",
+        "1",
+        1,
+    ),
+    (
+        "LicenseAgreementDlg",
+        "Next",
+        "NewDialog",
+        "InstallScopeDlg",
+        "LicenseAccepted = \"1\"",
+        1,
+    ),
+    (
+        "InstallScopeDlg",
+        "Back",
+        "NewDialog",
+        "LicenseAgreementDlg",
+        "1",
+        1,
+    ),
+    (
+        "InstallScopeDlg",
+        "Next",
+        "NewDialog",
+        "InstallDirDlg",
+        "1",
+        1,
+    ),
+    (
+        "InstallDirDlg",
+        "Back",
+        "NewDialog",
+        "InstallScopeDlg",
+        "1",
+        1,
+    ),
+    (
+        "InstallDirDlg",
+        "Next",
+        "NewDialog",
+        "VerifyReadyDlg",
+        "1",
+        1,
+    ),
+    (
+        "VerifyReadyDlg",
+        "Back",
+        "NewDialog",
+        "InstallDirDlg",
+        "1",
+        1,
+    ),
+    ("VerifyReadyDlg", "Install", "EndDialog", "Return", "1", 1),
+    ("ExitDialog", "Finish", "EndDialog", "Exit", "1", 1),
+    ("WelcomeDlg", "Cancel", "EndDialog", "Exit", "1", 1),
+    ("LicenseAgreementDlg", "Cancel", "EndDialog", "Exit", "1", 1),
+    ("InstallScopeDlg", "Cancel", "EndDialog", "Exit", "1", 1),
+    ("InstallDirDlg", "Cancel", "EndDialog", "Exit", "1", 1),
+    ("VerifyReadyDlg", "Cancel", "EndDialog", "Exit", "1", 1),
+    ("ProgressDlg", "Cancel", "EndDialog", "Exit", "1", 1),
+];
+
+/// Wizard transitions for `WixUI_FeatureTree`.
+const FEATURE_TREE_UI_EVENTS: &[UiEventSpec] = &[
+    (
+        "WelcomeDlg",
+        "Next",
+        "NewDialog",
+        "LicenseAgreementDlg",
+        "1",
+        1,
+    ),
+    (
+        "LicenseAgreementDlg",
+        "Back",
+        "NewDialog",
+        "WelcomeDlg",
+        "1",
+        1,
+    ),
+    (
+        "LicenseAgreementDlg",
+        "Next",
+        "NewDialog",
+        "CustomizeDlg",
+        "LicenseAccepted = \"1\"",
+        1,
+    ),
+    (
+        "CustomizeDlg",
+        "Back",
+        "NewDialog",
+        "LicenseAgreementDlg",
+        "1",
+        1,
+    ),
+    (
+        "CustomizeDlg",
+        "Next",
+        "NewDialog",
+        "VerifyReadyDlg",
+        "1",
+        1,
+    ),
+    (
+        "VerifyReadyDlg",
+        "Back",
+        "NewDialog",
+        "CustomizeDlg",
+        "1",
+        1,
+    ),
+    ("VerifyReadyDlg", "Install", "EndDialog", "Return", "1", 1),
+    ("ExitDialog", "Finish", "EndDialog", "Exit", "1", 1),
+    ("WelcomeDlg", "Cancel", "EndDialog", "Exit", "1", 1),
+    ("LicenseAgreementDlg", "Cancel", "EndDialog", "Exit", "1", 1),
+    ("CustomizeDlg", "Cancel", "EndDialog", "Exit", "1", 1),
+    ("VerifyReadyDlg", "Cancel", "EndDialog", "Exit", "1", 1),
+    ("ProgressDlg", "Cancel", "EndDialog", "Exit", "1", 1),
+];
+
+/// Wizard transitions for `WixUI_Minimal`.
+const MINIMAL_UI_EVENTS: &[UiEventSpec] = &[
+    ("WelcomeDlg", "Next", "NewDialog", "VerifyReadyDlg", "1", 1),
+    ("VerifyReadyDlg", "Back", "NewDialog", "WelcomeDlg", "1", 1),
+    ("VerifyReadyDlg", "Install", "EndDialog", "Return", "1", 1),
+    ("ExitDialog", "Finish", "EndDialog", "Exit", "1", 1),
+    ("WelcomeDlg", "Cancel", "EndDialog", "Exit", "1", 1),
+    ("VerifyReadyDlg", "Cancel", "EndDialog", "Exit", "1", 1),
+    ("ProgressDlg", "Cancel", "EndDialog", "Exit", "1", 1),
+];
+
+/// Wizard transitions for `WixUI_InstallDir`.
+const INSTALL_DIR_UI_EVENTS: &[UiEventSpec] = &[
+    (
+        "WelcomeDlg",
+        "Next",
+        "NewDialog",
+        "LicenseAgreementDlg",
+        "1",
+        1,
+    ),
+    (
+        "LicenseAgreementDlg",
+        "Back",
+        "NewDialog",
+        "WelcomeDlg",
+        "1",
+        1,
+    ),
+    (
+        "LicenseAgreementDlg",
+        "Next",
+        "NewDialog",
+        "InstallDirDlg",
+        "LicenseAccepted = \"1\"",
+        1,
+    ),
+    (
+        "InstallDirDlg",
+        "Back",
+        "NewDialog",
+        "LicenseAgreementDlg",
+        "1",
+        1,
+    ),
+    (
+        "InstallDirDlg",
+        "Next",
+        "NewDialog",
+        "VerifyReadyDlg",
+        "1",
+        1,
+    ),
+    (
+        "InstallDirDlg",
+        "ChangeFolder",
+        "SpawnDialog",
+        "BrowseDlg",
+        "1",
+        1,
+    ),
+    (
+        "VerifyReadyDlg",
+        "Back",
+        "NewDialog",
+        "InstallDirDlg",
+        "1",
+        1,
+    ),
+    ("VerifyReadyDlg", "Install", "EndDialog", "Return", "1", 1),
+    ("ExitDialog", "Finish", "EndDialog", "Exit", "1", 1),
+    ("WelcomeDlg", "Cancel", "EndDialog", "Exit", "1", 1),
+    ("LicenseAgreementDlg", "Cancel", "EndDialog", "Exit", "1", 1),
+    ("InstallDirDlg", "Cancel", "EndDialog", "Exit", "1", 1),
+    ("VerifyReadyDlg", "Cancel", "EndDialog", "Exit", "1", 1),
+    ("ProgressDlg", "Cancel", "EndDialog", "Exit", "1", 1),
+];
+
+/// Shared maintenance and modal dialog transitions across all `WixUI` dialog sets.
+const COMMON_AUX_UI_EVENTS: &[UiEventSpec] = &[
+    (
+        "MaintenanceWelcomeDlg",
+        "Next",
+        "NewDialog",
+        "MaintenanceTypeDlg",
+        "1",
+        1,
+    ),
+    (
+        "MaintenanceWelcomeDlg",
+        "Cancel",
+        "EndDialog",
+        "Exit",
+        "1",
+        1,
+    ),
+    (
+        "MaintenanceTypeDlg",
+        "Back",
+        "NewDialog",
+        "MaintenanceWelcomeDlg",
+        "1",
+        1,
+    ),
+    (
+        "MaintenanceTypeDlg",
+        "RepairButton",
+        "NewDialog",
+        "VerifyReadyDlg",
+        "1",
+        1,
+    ),
+    (
+        "MaintenanceTypeDlg",
+        "ChangeButton",
+        "NewDialog",
+        "CustomizeDlg",
+        "1",
+        1,
+    ),
+    (
+        "MaintenanceTypeDlg",
+        "RemoveButton",
+        "NewDialog",
+        "VerifyReadyDlg",
+        "1",
+        1,
+    ),
+    ("MaintenanceTypeDlg", "Cancel", "EndDialog", "Exit", "1", 1),
+    (
+        "BrowseDlg",
+        "OK",
+        "SetTargetPath",
+        "_BrowseProperty",
+        "1",
+        1,
+    ),
+    ("BrowseDlg", "OK", "EndDialog", "Return", "1", 2),
+    ("BrowseDlg", "Cancel", "Reset", "", "1", 1),
+    ("BrowseDlg", "Cancel", "EndDialog", "Return", "1", 2),
+    (
+        "BrowseDlg",
+        "Combo",
+        "SetTargetPath",
+        "_BrowseProperty",
+        "1",
+        1,
+    ),
+    ("DiskCostDlg", "OK", "EndDialog", "Return", "1", 1),
+    ("OutOfDiskDlg", "Resume", "EndDialog", "Return", "1", 1),
+    ("OutOfDiskDlg", "Cancel", "EndDialog", "Exit", "1", 1),
+    ("WaitForCostingDlg", "Return", "EndDialog", "Return", "1", 1),
+    ("FilesInUse", "Retry", "EndDialog", "Retry", "1", 1),
+    ("FilesInUse", "Ignore", "EndDialog", "Ignore", "1", 1),
+    ("FilesInUse", "Exit", "EndDialog", "Exit", "1", 1),
+    ("MsiRMFilesInUse", "Retry", "EndDialog", "Retry", "1", 1),
+    ("MsiRMFilesInUse", "Ignore", "EndDialog", "Ignore", "1", 1),
+    ("MsiRMFilesInUse", "Exit", "EndDialog", "Exit", "1", 1),
+    ("UserExitDlg", "Finish", "EndDialog", "Exit", "1", 1),
+    ("FatalError", "Finish", "EndDialog", "Exit", "1", 1),
+    (
+        "CustomizeDlg",
+        "Tree",
+        "DoAction",
+        "SelectionBrowse",
+        "1",
+        1,
+    ),
+    ("CustomizeDlg", "Tree", "Reset", "", "1", 2),
+];
+
+/// Populates `TextStyle`, `Dialog`, and `Control` rows in `db`.
 ///
-/// `Ok(())` on success.
+/// # Arguments
 ///
-/// # Errors
-///
-/// Returns [`crate::error::MsiError`] on database record construction failure.
-#[allow(clippy::too_many_lines)]
-pub fn inject_ui_library(
-    db: &mut LinkedDatabase,
-    dialog_set: WixUiDialogSet,
-    custom_banner_bmp: Option<&[u8]>,
-    custom_dialog_bmp: Option<&[u8]>,
-    custom_product_icon: Option<&[u8]>,
-) -> Result<()> {
-    // 1. Inject TextStyle definitions
+/// * `db` - Target database receiving UI layout tables.
+fn inject_styles_dialogs_and_controls(db: &mut LinkedDatabase) {
     let text_styles = [
         ("WixUI_Font_Normal", "Tahoma", 8, 0, 0),
         ("WixUI_Font_Bigger", "Tahoma", 12, 0, 1),
@@ -231,217 +985,13 @@ pub fn inject_ui_library(
         );
     }
 
-    // 2. Inject Dialog definitions
-    let dialogs = [
-        (
-            "WelcomeDlg",
-            370,
-            270,
-            3,
-            "Welcome to the [ProductName] Setup Wizard",
-            "Next",
-            "Next",
-            "Cancel",
-        ),
-        (
-            "LicenseAgreementDlg",
-            370,
-            270,
-            3,
-            "License Agreement",
-            "Buttons",
-            "Next",
-            "Cancel",
-        ),
-        (
-            "InstallDirDlg",
-            370,
-            270,
-            3,
-            "Destination Folder",
-            "Folder",
-            "Next",
-            "Cancel",
-        ),
-        (
-            "BrowseDlg",
-            370,
-            270,
-            19,
-            "Change Destination Folder",
-            "OK",
-            "OK",
-            "Cancel",
-        ),
-        (
-            "CustomizeDlg",
-            370,
-            270,
-            3,
-            "Custom Setup",
-            "Tree",
-            "Next",
-            "Cancel",
-        ),
-        (
-            "VerifyReadyDlg",
-            370,
-            270,
-            3,
-            "Ready to Install",
-            "Install",
-            "Install",
-            "Cancel",
-        ),
-        (
-            "ProgressDlg",
-            370,
-            270,
-            1,
-            "Installing [ProductName]",
-            "ProgressBar",
-            "Cancel",
-            "Cancel",
-        ),
-        (
-            "ExitDialog",
-            370,
-            270,
-            3,
-            "Completed the [ProductName] Setup Wizard",
-            "Finish",
-            "Finish",
-            "Finish",
-        ),
-        (
-            "MaintenanceWelcomeDlg",
-            370,
-            270,
-            3,
-            "Welcome to the [ProductName] Maintenance Wizard",
-            "Next",
-            "Next",
-            "Cancel",
-        ),
-        (
-            "MaintenanceTypeDlg",
-            370,
-            270,
-            3,
-            "Modify, repair, or remove installation",
-            "Repair",
-            "Repair",
-            "Cancel",
-        ),
-        (
-            "ResumeDlg",
-            370,
-            270,
-            3,
-            "Resuming the [ProductName] Setup Wizard",
-            "Install",
-            "Install",
-            "Cancel",
-        ),
-        (
-            "UserExitDlg",
-            370,
-            270,
-            19,
-            "Installation Interrupted",
-            "Finish",
-            "Finish",
-            "Finish",
-        ),
-        (
-            "FatalError",
-            370,
-            270,
-            19,
-            "Installation Ended Prematurely",
-            "Finish",
-            "Finish",
-            "Finish",
-        ),
-        (
-            "SetupTypeDlg",
-            370,
-            270,
-            3,
-            "Choose Setup Type",
-            "TypicalButton",
-            "TypicalButton",
-            "Cancel",
-        ),
-        (
-            "InstallScopeDlg",
-            370,
-            270,
-            3,
-            "Installation Scope",
-            "Next",
-            "Next",
-            "Cancel",
-        ),
-        (
-            "FilesInUse",
-            370,
-            270,
-            19,
-            "Files in Use",
-            "Retry",
-            "Retry",
-            "Exit",
-        ),
-        (
-            "MsiRMFilesInUse",
-            370,
-            270,
-            19,
-            "Files in Use",
-            "Retry",
-            "Retry",
-            "Exit",
-        ),
-        (
-            "DiskCostDlg",
-            370,
-            270,
-            19,
-            "Disk Space Requirements",
-            "OK",
-            "OK",
-            "OK",
-        ),
-        (
-            "OutOfDiskDlg",
-            370,
-            270,
-            19,
-            "Out of Disk Space",
-            "Resume",
-            "Resume",
-            "Cancel",
-        ),
-        (
-            "WaitForCostingDlg",
-            260,
-            85,
-            19,
-            "Please wait...",
-            "Return",
-            "Return",
-            "Return",
-        ),
-    ];
-
-    for (dlg, w, h, attr, title, first, default_ctrl, cancel) in dialogs {
+    for &(dlg, w, h, attr, title, first, default_ctrl, cancel) in STANDARD_UI_DIALOGS {
         db.add_record(
             "Dialog",
             Record::with_fields(vec![
                 FieldValue::String(dlg.to_string()),
-                FieldValue::Short(50), // HCentering
-                FieldValue::Short(50), // VCentering
+                FieldValue::Short(50),
+                FieldValue::Short(50),
                 FieldValue::Short(w),
                 FieldValue::Short(h),
                 FieldValue::Long(attr),
@@ -453,162 +1003,7 @@ pub fn inject_ui_library(
         );
     }
 
-    // 3. Inject standard Controls for each dialog
-    let controls = [
-        // WelcomeDlg
-        ("WelcomeDlg", "Bitmap", "Bitmap", 0, 0, 493, 312, 1, Some("WixUI_Bmp_Dialog"), None),
-        ("WelcomeDlg", "Title", "Text", 135, 20, 220, 60, 65539, None, Some(r"{\WixUI_Font_Bigger}Welcome to the [ProductName] Setup Wizard")),
-        ("WelcomeDlg", "Description", "Text", 135, 70, 220, 40, 65539, None, Some("The Setup Wizard will install [ProductName] on your computer. Click Next to continue or Cancel to exit.")),
-        ("WelcomeDlg", "Next", "PushButton", 236, 243, 56, 17, 3, None, Some("&Next")),
-        ("WelcomeDlg", "Cancel", "PushButton", 304, 243, 56, 17, 3, None, Some("Cancel")),
-        ("WelcomeDlg", "BottomLine", "Line", 0, 234, 370, 0, 1, None, None),
-
-        // LicenseAgreementDlg
-        ("LicenseAgreementDlg", "BannerBitmap", "Bitmap", 0, 0, 493, 58, 1, Some("WixUI_Bmp_Banner"), None),
-        ("LicenseAgreementDlg", "Title", "Text", 15, 6, 200, 15, 65539, None, Some(r"{\WixUI_Font_Title}End-User License Agreement")),
-        ("LicenseAgreementDlg", "Description", "Text", 25, 23, 280, 15, 65539, None, Some("Please read the following license agreement carefully")),
-        ("LicenseAgreementDlg", "LicenseText", "ScrollableText", 20, 60, 330, 140, 7, Some("WixUILicenseRtf"), None),
-        ("LicenseAgreementDlg", "Buttons", "RadioButtonGroup", 20, 205, 330, 25, 3, Some("LicenseAccepted"), None),
-        ("LicenseAgreementDlg", "Back", "PushButton", 180, 243, 56, 17, 3, None, Some("< &Back")),
-        ("LicenseAgreementDlg", "Next", "PushButton", 236, 243, 56, 17, 3, None, Some("I &agree")),
-        ("LicenseAgreementDlg", "Cancel", "PushButton", 304, 243, 56, 17, 3, None, Some("Cancel")),
-        ("LicenseAgreementDlg", "BottomLine", "Line", 0, 234, 370, 0, 1, None, None),
-
-        // InstallDirDlg
-        ("InstallDirDlg", "BannerBitmap", "Bitmap", 0, 0, 493, 58, 1, Some("WixUI_Bmp_Banner"), None),
-        ("InstallDirDlg", "Title", "Text", 15, 6, 200, 15, 65539, None, Some(r"{\WixUI_Font_Title}Destination Folder")),
-        ("InstallDirDlg", "Description", "Text", 25, 23, 280, 15, 65539, None, Some("Click Next to install to the default folder or click Change to choose another.")),
-        ("InstallDirDlg", "FolderLabel", "Text", 20, 60, 290, 30, 3, None, Some("Install [ProductName] to:")),
-        ("InstallDirDlg", "Folder", "PathEdit", 20, 100, 320, 18, 3, Some("WIXUI_INSTALLDIR"), None),
-        ("InstallDirDlg", "ChangeFolder", "PushButton", 20, 125, 56, 17, 3, None, Some("&Change...")),
-        ("InstallDirDlg", "Back", "PushButton", 180, 243, 56, 17, 3, None, Some("< &Back")),
-        ("InstallDirDlg", "Next", "PushButton", 236, 243, 56, 17, 3, None, Some("&Next")),
-        ("InstallDirDlg", "Cancel", "PushButton", 304, 243, 56, 17, 3, None, Some("Cancel")),
-        ("InstallDirDlg", "BottomLine", "Line", 0, 234, 370, 0, 1, None, None),
-
-        // CustomizeDlg
-        ("CustomizeDlg", "BannerBitmap", "Bitmap", 0, 0, 493, 58, 1, Some("WixUI_Bmp_Banner"), None),
-        ("CustomizeDlg", "Title", "Text", 15, 6, 200, 15, 65539, None, Some(r"{\WixUI_Font_Title}Custom Setup")),
-        ("CustomizeDlg", "Description", "Text", 25, 23, 280, 15, 65539, None, Some("Select the way you want features to be installed.")),
-        ("CustomizeDlg", "Tree", "SelectionTree", 25, 85, 175, 115, 7, Some("_BrowseProperty"), None),
-        ("CustomizeDlg", "Box", "GroupBox", 210, 85, 140, 115, 1, None, Some("Feature Description")),
-        ("CustomizeDlg", "ItemDescription", "Text", 215, 105, 130, 50, 3, None, Some("[SelectionDescription]")),
-        ("CustomizeDlg", "ItemSize", "Text", 215, 160, 130, 25, 3, None, Some("[SelectionSize]")),
-        ("CustomizeDlg", "Back", "PushButton", 180, 243, 56, 17, 3, None, Some("< &Back")),
-        ("CustomizeDlg", "Next", "PushButton", 236, 243, 56, 17, 3, None, Some("&Next")),
-        ("CustomizeDlg", "Cancel", "PushButton", 304, 243, 56, 17, 3, None, Some("Cancel")),
-        ("CustomizeDlg", "BottomLine", "Line", 0, 234, 370, 0, 1, None, None),
-
-        // VerifyReadyDlg
-        ("VerifyReadyDlg", "BannerBitmap", "Bitmap", 0, 0, 493, 58, 1, Some("WixUI_Bmp_Banner"), None),
-        ("VerifyReadyDlg", "Title", "Text", 15, 6, 200, 15, 65539, None, Some(r"{\WixUI_Font_Title}Ready to Install")),
-        ("VerifyReadyDlg", "Description", "Text", 25, 23, 280, 15, 65539, None, Some("Click Install to begin the installation.")),
-        ("VerifyReadyDlg", "Back", "PushButton", 180, 243, 56, 17, 3, None, Some("< &Back")),
-        ("VerifyReadyDlg", "Install", "PushButton", 236, 243, 56, 17, 3, None, Some("&Install")),
-        ("VerifyReadyDlg", "Cancel", "PushButton", 304, 243, 56, 17, 3, None, Some("Cancel")),
-        ("VerifyReadyDlg", "BottomLine", "Line", 0, 234, 370, 0, 1, None, None),
-
-        // ProgressDlg
-        ("ProgressDlg", "BannerBitmap", "Bitmap", 0, 0, 493, 58, 1, Some("WixUI_Bmp_Banner"), None),
-        ("ProgressDlg", "Title", "Text", 20, 15, 200, 15, 65539, None, Some(r"{\WixUI_Font_Title}Installing [ProductName]")),
-        ("ProgressDlg", "ActionText", "Text", 70, 100, 265, 10, 3, None, Some("Processing...")),
-        ("ProgressDlg", "ProgressBar", "ProgressBar", 35, 115, 300, 10, 65537, None, None),
-        ("ProgressDlg", "Cancel", "PushButton", 304, 243, 56, 17, 3, None, Some("Cancel")),
-        ("ProgressDlg", "BottomLine", "Line", 0, 234, 370, 0, 1, None, None),
-
-        // ExitDialog
-        ("ExitDialog", "Bitmap", "Bitmap", 0, 0, 493, 312, 1, Some("WixUI_Bmp_Dialog"), None),
-        ("ExitDialog", "Title", "Text", 135, 20, 220, 60, 65539, None, Some(r"{\WixUI_Font_Bigger}Completed the [ProductName] Setup Wizard")),
-        ("ExitDialog", "Description", "Text", 135, 70, 220, 40, 65539, None, Some("Click the Finish button to exit the Setup Wizard.")),
-        ("ExitDialog", "LaunchCheckBox", "CheckBox", 135, 190, 220, 20, 3, Some("WIXUI_EXITDIALOGOPTIONALCHECKBOX"), Some("Launch application when setup exits")),
-        ("ExitDialog", "Finish", "PushButton", 304, 243, 56, 17, 3, None, Some("&Finish")),
-        ("ExitDialog", "BottomLine", "Line", 0, 234, 370, 0, 1, None, None),
-
-        // SetupTypeDlg
-        ("SetupTypeDlg", "BannerBitmap", "Bitmap", 0, 0, 493, 58, 1, Some("WixUI_Bmp_Banner"), None),
-        ("SetupTypeDlg", "Title", "Text", 15, 6, 200, 15, 65539, None, Some(r"{\WixUI_Font_Title}Choose Setup Type")),
-        ("SetupTypeDlg", "Description", "Text", 25, 23, 280, 15, 65539, None, Some("Choose the setup type that best suits your needs.")),
-        ("SetupTypeDlg", "TypicalButton", "PushButton", 30, 70, 56, 17, 3, None, Some("&Typical")),
-        ("SetupTypeDlg", "TypicalText", "Text", 95, 70, 240, 20, 3, None, Some("Installs the most common program features.")),
-        ("SetupTypeDlg", "CustomButton", "PushButton", 30, 110, 56, 17, 3, None, Some("&Custom")),
-        ("SetupTypeDlg", "CustomText", "Text", 95, 110, 240, 20, 3, None, Some("Allows users to choose which program features will be installed.")),
-        ("SetupTypeDlg", "CompleteButton", "PushButton", 30, 150, 56, 17, 3, None, Some("C&omplete")),
-        ("SetupTypeDlg", "CompleteText", "Text", 95, 150, 240, 20, 3, None, Some("All program features will be installed.")),
-        ("SetupTypeDlg", "Back", "PushButton", 180, 243, 56, 17, 3, None, Some("< &Back")),
-        ("SetupTypeDlg", "Cancel", "PushButton", 304, 243, 56, 17, 3, None, Some("Cancel")),
-        ("SetupTypeDlg", "BottomLine", "Line", 0, 234, 370, 0, 1, None, None),
-
-        // InstallScopeDlg
-        ("InstallScopeDlg", "BannerBitmap", "Bitmap", 0, 0, 493, 58, 1, Some("WixUI_Bmp_Banner"), None),
-        ("InstallScopeDlg", "Title", "Text", 15, 6, 200, 15, 65539, None, Some(r"{\WixUI_Font_Title}Installation Scope")),
-        ("InstallScopeDlg", "Description", "Text", 25, 23, 280, 15, 65539, None, Some("Choose the installation scope.")),
-        ("InstallScopeDlg", "ScopeButtons", "RadioButtonGroup", 30, 70, 300, 60, 3, Some("WixAppFolder"), None),
-        ("InstallScopeDlg", "Back", "PushButton", 180, 243, 56, 17, 3, None, Some("< &Back")),
-        ("InstallScopeDlg", "Next", "PushButton", 236, 243, 56, 17, 3, None, Some("&Next")),
-        ("InstallScopeDlg", "Cancel", "PushButton", 304, 243, 56, 17, 3, None, Some("Cancel")),
-        ("InstallScopeDlg", "BottomLine", "Line", 0, 234, 370, 0, 1, None, None),
-
-        // BrowseDlg
-        ("BrowseDlg", "Combo", "DirectoryCombo", 20, 20, 280, 80, 3, Some("_BrowseProperty"), None),
-        ("BrowseDlg", "Up", "PushButton", 310, 20, 18, 18, 1, None, Some("WixUI_Bmp_Up")),
-        ("BrowseDlg", "NewFolder", "PushButton", 335, 20, 18, 18, 1, None, Some("WixUI_Bmp_New")),
-        ("BrowseDlg", "List", "DirectoryList", 20, 50, 330, 130, 7, Some("_BrowseProperty"), None),
-        ("BrowseDlg", "PathEdit", "PathEdit", 20, 190, 330, 18, 3, Some("_BrowseProperty"), None),
-        ("BrowseDlg", "OK", "PushButton", 236, 243, 56, 17, 3, None, Some("OK")),
-        ("BrowseDlg", "Cancel", "PushButton", 304, 243, 56, 17, 3, None, Some("Cancel")),
-        ("BrowseDlg", "BottomLine", "Line", 0, 234, 370, 0, 1, None, None),
-
-        // DiskCostDlg
-        ("DiskCostDlg", "Title", "Text", 15, 10, 340, 20, 65539, None, Some(r"{\WixUI_Font_Title}Disk Space Requirements")),
-        ("DiskCostDlg", "VolumeList", "VolumeCostList", 15, 35, 340, 180, 7, None, None),
-        ("DiskCostDlg", "OK", "PushButton", 304, 243, 56, 17, 3, None, Some("OK")),
-        ("DiskCostDlg", "BottomLine", "Line", 0, 234, 370, 0, 1, None, None),
-
-        // OutOfDiskDlg
-        ("OutOfDiskDlg", "Title", "Text", 15, 10, 340, 20, 65539, None, Some(r"{\WixUI_Font_Title}Out of Disk Space")),
-        ("OutOfDiskDlg", "VolumeList", "VolumeCostList", 15, 35, 340, 180, 7, None, None),
-        ("OutOfDiskDlg", "Resume", "PushButton", 236, 243, 56, 17, 3, None, Some("&Resume")),
-        ("OutOfDiskDlg", "Cancel", "PushButton", 304, 243, 56, 17, 3, None, Some("Cancel")),
-        ("OutOfDiskDlg", "BottomLine", "Line", 0, 234, 370, 0, 1, None, None),
-
-        // WaitForCostingDlg
-        ("WaitForCostingDlg", "CostingText", "Text", 20, 20, 220, 30, 3, None, Some("Please wait while setup computes available disk space...")),
-        ("WaitForCostingDlg", "Return", "PushButton", 100, 55, 56, 17, 3, None, Some("Return")),
-
-        // FilesInUse & MsiRMFilesInUse
-        ("FilesInUse", "Title", "Text", 15, 10, 340, 20, 65539, None, Some(r"{\WixUI_Font_Title}Files in Use")),
-        ("FilesInUse", "FileListBox", "ListBox", 15, 40, 340, 170, 7, Some("FileInUseProcess"), None),
-        ("FilesInUse", "Retry", "PushButton", 180, 243, 56, 17, 3, None, Some("&Retry")),
-        ("FilesInUse", "Ignore", "PushButton", 242, 243, 56, 17, 3, None, Some("&Ignore")),
-        ("FilesInUse", "Exit", "PushButton", 304, 243, 56, 17, 3, None, Some("E&xit")),
-        ("FilesInUse", "BottomLine", "Line", 0, 234, 370, 0, 1, None, None),
-
-        ("MsiRMFilesInUse", "Title", "Text", 15, 10, 340, 20, 65539, None, Some(r"{\WixUI_Font_Title}Files in Use")),
-        ("MsiRMFilesInUse", "FileListBox", "ListBox", 15, 40, 340, 170, 7, Some("FileInUseProcess"), None),
-        ("MsiRMFilesInUse", "Retry", "PushButton", 180, 243, 56, 17, 3, None, Some("&Retry")),
-        ("MsiRMFilesInUse", "Ignore", "PushButton", 242, 243, 56, 17, 3, None, Some("&Ignore")),
-        ("MsiRMFilesInUse", "Exit", "PushButton", 304, 243, 56, 17, 3, None, Some("E&xit")),
-        ("MsiRMFilesInUse", "BottomLine", "Line", 0, 234, 370, 0, 1, None, None),
-
-        // MaintenanceWelcomeDlg & MaintenanceTypeDlg
-        ("MaintenanceWelcomeDlg", "Bitmap", "Bitmap", 0, 0, 493, 312, 1, Some("WixUI_Bmp_Dialog"), None),
-        ("MaintenanceWelcomeDlg", "Title", "Text", 135, 20, 220, 60, 65539, None, Some(r"{\WixUI_Font_Bigger}Welcome to the [ProductName] Maintenance Wizard")),
-        ("MaintenanceWelcomeDlg", "Description", "Text", 135, 70, 220, 40, 65539, None, Some("The Setup Wizard allows you to change, repair, or remove [ProductName]. Click Next to continue.")),
-        ("MaintenanceWelcomeDlg", "Next", "PushButton", 236, 243, 56, 17, 3, None, Some("&Next")),
-        ("MaintenanceWelcomeDlg", "Cancel", "PushButton", 304, 243, 56, 17, 3, None, Some("Cancel")),
-        ("MaintenanceWelcomeDlg", "BottomLine", "Line", 0, 234, 370, 0, 1, None, None),
-
-        ("MaintenanceTypeDlg", "BannerBitmap", "Bitmap", 0, 0, 493, 58, 1, Some("WixUI_Bmp_Banner"), None),
-        ("MaintenanceTypeDlg", "Title", "Text", 15, 6, 200, 15, 65539, None, Some(r"{\WixUI_Font_Title}Change, repair, or remove installation")),
-        ("MaintenanceTypeDlg", "ChangeButton", "PushButton", 30, 70, 56, 17, 3, None, Some("&Change")),
-        ("MaintenanceTypeDlg", "RepairButton", "PushButton", 30, 110, 56, 17, 3, None, Some("&Repair")),
-        ("MaintenanceTypeDlg", "RemoveButton", "PushButton", 30, 150, 56, 17, 3, None, Some("Re&move")),
-        ("MaintenanceTypeDlg", "Back", "PushButton", 180, 243, 56, 17, 3, None, Some("< &Back")),
-        ("MaintenanceTypeDlg", "Cancel", "PushButton", 304, 243, 56, 17, 3, None, Some("Cancel")),
-        ("MaintenanceTypeDlg", "BottomLine", "Line", 0, 234, 370, 0, 1, None, None),
-    ];
-
-    for (dlg, ctrl, ctype, x, y, w, h, attr, prop, text) in controls {
+    for &(dlg, ctrl, ctype, x, y, w, h, attr, prop, text) in STANDARD_UI_CONTROLS {
         db.add_record(
             "Control",
             Record::with_fields(vec![
@@ -622,400 +1017,82 @@ pub fn inject_ui_library(
                 FieldValue::Long(attr),
                 prop.map_or(FieldValue::Null, |p| FieldValue::String(p.to_string())),
                 text.map_or(FieldValue::Null, |t| FieldValue::String(t.to_string())),
-                FieldValue::Null, // Control_Next
-                FieldValue::Null, // Help
+                FieldValue::Null,
+                FieldValue::Null,
+            ]),
+        );
+    }
+}
+
+/// Injects `EventMapping` and `InstallUISequence` rows into `db`.
+///
+/// # Arguments
+///
+/// * `db` - Target database receiving UI event mappings and default sequence rows.
+fn inject_ui_mappings_and_sequences(db: &mut LinkedDatabase) {
+    let mappings = [
+        (
+            "ProgressDlg",
+            "ProgressBar",
+            "SetProgress",
+            "ProgressCode_SetProgress",
+        ),
+        ("ProgressDlg", "ActionText", "ActionText", "ActionText"),
+        ("ProgressDlg", "ActionText", "ActionData", "ActionData"),
+        (
+            "CustomizeDlg",
+            "Tree",
+            "SelectionDescription",
+            "SelectionDescription",
+        ),
+        ("CustomizeDlg", "Tree", "SelectionSize", "SelectionSize"),
+    ];
+    for (dlg, ctrl, evt, attr) in mappings {
+        db.add_record(
+            "EventMapping",
+            Record::with_fields(vec![
+                FieldValue::String(dlg.to_string()),
+                FieldValue::String(ctrl.to_string()),
+                FieldValue::String(evt.to_string()),
+                FieldValue::String(attr.to_string()),
             ]),
         );
     }
 
-    // 4. Inject dialog transitions in ControlEvent table
-    let mut events = match dialog_set {
-        WixUiDialogSet::Mondo => vec![
-            (
-                "WelcomeDlg",
-                "Next",
-                "NewDialog",
-                "LicenseAgreementDlg",
-                "1",
-                1,
-            ),
-            (
-                "LicenseAgreementDlg",
-                "Back",
-                "NewDialog",
-                "WelcomeDlg",
-                "1",
-                1,
-            ),
-            (
-                "LicenseAgreementDlg",
-                "Next",
-                "NewDialog",
-                "SetupTypeDlg",
-                "LicenseAccepted = \"1\"",
-                1,
-            ),
-            (
-                "SetupTypeDlg",
-                "Back",
-                "NewDialog",
-                "LicenseAgreementDlg",
-                "1",
-                1,
-            ),
-            (
-                "SetupTypeDlg",
-                "TypicalButton",
-                "NewDialog",
-                "VerifyReadyDlg",
-                "1",
-                1,
-            ),
-            (
-                "SetupTypeDlg",
-                "CustomButton",
-                "NewDialog",
-                "CustomizeDlg",
-                "1",
-                1,
-            ),
-            (
-                "SetupTypeDlg",
-                "CompleteButton",
-                "NewDialog",
-                "VerifyReadyDlg",
-                "1",
-                1,
-            ),
-            ("CustomizeDlg", "Back", "NewDialog", "SetupTypeDlg", "1", 1),
-            (
-                "CustomizeDlg",
-                "Next",
-                "NewDialog",
-                "VerifyReadyDlg",
-                "1",
-                1,
-            ),
-            (
-                "VerifyReadyDlg",
-                "Back",
-                "NewDialog",
-                "SetupTypeDlg",
-                "1",
-                1,
-            ),
-            ("VerifyReadyDlg", "Install", "EndDialog", "Return", "1", 1),
-            ("ExitDialog", "Finish", "EndDialog", "Exit", "1", 1),
-            ("WelcomeDlg", "Cancel", "EndDialog", "Exit", "1", 1),
-            ("LicenseAgreementDlg", "Cancel", "EndDialog", "Exit", "1", 1),
-            ("SetupTypeDlg", "Cancel", "EndDialog", "Exit", "1", 1),
-            ("CustomizeDlg", "Cancel", "EndDialog", "Exit", "1", 1),
-            ("VerifyReadyDlg", "Cancel", "EndDialog", "Exit", "1", 1),
-            ("ProgressDlg", "Cancel", "EndDialog", "Exit", "1", 1),
-        ],
-        WixUiDialogSet::Advanced => vec![
-            (
-                "WelcomeDlg",
-                "Next",
-                "NewDialog",
-                "LicenseAgreementDlg",
-                "1",
-                1,
-            ),
-            (
-                "LicenseAgreementDlg",
-                "Back",
-                "NewDialog",
-                "WelcomeDlg",
-                "1",
-                1,
-            ),
-            (
-                "LicenseAgreementDlg",
-                "Next",
-                "NewDialog",
-                "InstallScopeDlg",
-                "LicenseAccepted = \"1\"",
-                1,
-            ),
-            (
-                "InstallScopeDlg",
-                "Back",
-                "NewDialog",
-                "LicenseAgreementDlg",
-                "1",
-                1,
-            ),
-            (
-                "InstallScopeDlg",
-                "Next",
-                "NewDialog",
-                "InstallDirDlg",
-                "1",
-                1,
-            ),
-            (
-                "InstallDirDlg",
-                "Back",
-                "NewDialog",
-                "InstallScopeDlg",
-                "1",
-                1,
-            ),
-            (
-                "InstallDirDlg",
-                "Next",
-                "NewDialog",
-                "VerifyReadyDlg",
-                "1",
-                1,
-            ),
-            (
-                "VerifyReadyDlg",
-                "Back",
-                "NewDialog",
-                "InstallDirDlg",
-                "1",
-                1,
-            ),
-            ("VerifyReadyDlg", "Install", "EndDialog", "Return", "1", 1),
-            ("ExitDialog", "Finish", "EndDialog", "Exit", "1", 1),
-            ("WelcomeDlg", "Cancel", "EndDialog", "Exit", "1", 1),
-            ("LicenseAgreementDlg", "Cancel", "EndDialog", "Exit", "1", 1),
-            ("InstallScopeDlg", "Cancel", "EndDialog", "Exit", "1", 1),
-            ("InstallDirDlg", "Cancel", "EndDialog", "Exit", "1", 1),
-            ("VerifyReadyDlg", "Cancel", "EndDialog", "Exit", "1", 1),
-            ("ProgressDlg", "Cancel", "EndDialog", "Exit", "1", 1),
-        ],
-        WixUiDialogSet::FeatureTree => vec![
-            (
-                "WelcomeDlg",
-                "Next",
-                "NewDialog",
-                "LicenseAgreementDlg",
-                "1",
-                1,
-            ),
-            (
-                "LicenseAgreementDlg",
-                "Back",
-                "NewDialog",
-                "WelcomeDlg",
-                "1",
-                1,
-            ),
-            (
-                "LicenseAgreementDlg",
-                "Next",
-                "NewDialog",
-                "CustomizeDlg",
-                "LicenseAccepted = \"1\"",
-                1,
-            ),
-            (
-                "CustomizeDlg",
-                "Back",
-                "NewDialog",
-                "LicenseAgreementDlg",
-                "1",
-                1,
-            ),
-            (
-                "CustomizeDlg",
-                "Next",
-                "NewDialog",
-                "VerifyReadyDlg",
-                "1",
-                1,
-            ),
-            (
-                "VerifyReadyDlg",
-                "Back",
-                "NewDialog",
-                "CustomizeDlg",
-                "1",
-                1,
-            ),
-            ("VerifyReadyDlg", "Install", "EndDialog", "Return", "1", 1),
-            ("ExitDialog", "Finish", "EndDialog", "Exit", "1", 1),
-            ("WelcomeDlg", "Cancel", "EndDialog", "Exit", "1", 1),
-            ("LicenseAgreementDlg", "Cancel", "EndDialog", "Exit", "1", 1),
-            ("CustomizeDlg", "Cancel", "EndDialog", "Exit", "1", 1),
-            ("VerifyReadyDlg", "Cancel", "EndDialog", "Exit", "1", 1),
-            ("ProgressDlg", "Cancel", "EndDialog", "Exit", "1", 1),
-        ],
-        WixUiDialogSet::Minimal => vec![
-            ("WelcomeDlg", "Next", "NewDialog", "VerifyReadyDlg", "1", 1),
-            ("VerifyReadyDlg", "Back", "NewDialog", "WelcomeDlg", "1", 1),
-            ("VerifyReadyDlg", "Install", "EndDialog", "Return", "1", 1),
-            ("ExitDialog", "Finish", "EndDialog", "Exit", "1", 1),
-            ("WelcomeDlg", "Cancel", "EndDialog", "Exit", "1", 1),
-            ("VerifyReadyDlg", "Cancel", "EndDialog", "Exit", "1", 1),
-            ("ProgressDlg", "Cancel", "EndDialog", "Exit", "1", 1),
-        ],
-        WixUiDialogSet::InstallDir => vec![
-            // InstallDir (default) and others
-            (
-                "WelcomeDlg",
-                "Next",
-                "NewDialog",
-                "LicenseAgreementDlg",
-                "1",
-                1,
-            ),
-            (
-                "LicenseAgreementDlg",
-                "Back",
-                "NewDialog",
-                "WelcomeDlg",
-                "1",
-                1,
-            ),
-            (
-                "LicenseAgreementDlg",
-                "Next",
-                "NewDialog",
-                "InstallDirDlg",
-                "LicenseAccepted = \"1\"",
-                1,
-            ),
-            (
-                "InstallDirDlg",
-                "Back",
-                "NewDialog",
-                "LicenseAgreementDlg",
-                "1",
-                1,
-            ),
-            (
-                "InstallDirDlg",
-                "Next",
-                "NewDialog",
-                "VerifyReadyDlg",
-                "1",
-                1,
-            ),
-            (
-                "InstallDirDlg",
-                "ChangeFolder",
-                "SpawnDialog",
-                "BrowseDlg",
-                "1",
-                1,
-            ),
-            (
-                "VerifyReadyDlg",
-                "Back",
-                "NewDialog",
-                "InstallDirDlg",
-                "1",
-                1,
-            ),
-            ("VerifyReadyDlg", "Install", "EndDialog", "Return", "1", 1),
-            ("ExitDialog", "Finish", "EndDialog", "Exit", "1", 1),
-            ("WelcomeDlg", "Cancel", "EndDialog", "Exit", "1", 1),
-            ("LicenseAgreementDlg", "Cancel", "EndDialog", "Exit", "1", 1),
-            ("InstallDirDlg", "Cancel", "EndDialog", "Exit", "1", 1),
-            ("VerifyReadyDlg", "Cancel", "EndDialog", "Exit", "1", 1),
-            ("ProgressDlg", "Cancel", "EndDialog", "Exit", "1", 1),
-        ],
+    for (act, seq) in [
+        ("CostInitialize", 800),
+        ("FileCost", 900),
+        ("CostFinalize", 1000),
+        ("ExecuteAction", 1300),
+        ("WelcomeDlg", 1200),
+    ] {
+        db.add_record(
+            "InstallUISequence",
+            Record::with_fields(vec![
+                FieldValue::String(act.to_string()),
+                FieldValue::Null,
+                FieldValue::Short(seq),
+            ]),
+        );
+    }
+}
+
+/// Populates `ControlEvent`, `ControlCondition`, `EventMapping`, and `InstallUISequence` rows in `db`.
+///
+/// # Arguments
+///
+/// * `db` - Target database receiving UI behavior tables.
+/// * `dialog_set` - Selected `WixUI` dialog workflow.
+fn inject_events_conditions_and_sequences(db: &mut LinkedDatabase, dialog_set: WixUiDialogSet) {
+    let set_events = match dialog_set {
+        WixUiDialogSet::Mondo => MONDO_UI_EVENTS,
+        WixUiDialogSet::Advanced => ADVANCED_UI_EVENTS,
+        WixUiDialogSet::FeatureTree => FEATURE_TREE_UI_EVENTS,
+        WixUiDialogSet::Minimal => MINIMAL_UI_EVENTS,
+        WixUiDialogSet::InstallDir => INSTALL_DIR_UI_EVENTS,
     };
 
-    // Common maintenance and auxiliary dialog transitions
-    let common_aux_events = [
-        (
-            "MaintenanceWelcomeDlg",
-            "Next",
-            "NewDialog",
-            "MaintenanceTypeDlg",
-            "1",
-            1,
-        ),
-        (
-            "MaintenanceWelcomeDlg",
-            "Cancel",
-            "EndDialog",
-            "Exit",
-            "1",
-            1,
-        ),
-        (
-            "MaintenanceTypeDlg",
-            "Back",
-            "NewDialog",
-            "MaintenanceWelcomeDlg",
-            "1",
-            1,
-        ),
-        (
-            "MaintenanceTypeDlg",
-            "RepairButton",
-            "NewDialog",
-            "VerifyReadyDlg",
-            "1",
-            1,
-        ),
-        (
-            "MaintenanceTypeDlg",
-            "ChangeButton",
-            "NewDialog",
-            "CustomizeDlg",
-            "1",
-            1,
-        ),
-        (
-            "MaintenanceTypeDlg",
-            "RemoveButton",
-            "NewDialog",
-            "VerifyReadyDlg",
-            "1",
-            1,
-        ),
-        ("MaintenanceTypeDlg", "Cancel", "EndDialog", "Exit", "1", 1),
-        (
-            "BrowseDlg",
-            "OK",
-            "SetTargetPath",
-            "_BrowseProperty",
-            "1",
-            1,
-        ),
-        ("BrowseDlg", "OK", "EndDialog", "Return", "1", 2),
-        ("BrowseDlg", "Cancel", "Reset", "", "1", 1),
-        ("BrowseDlg", "Cancel", "EndDialog", "Return", "1", 2),
-        (
-            "BrowseDlg",
-            "Combo",
-            "SetTargetPath",
-            "_BrowseProperty",
-            "1",
-            1,
-        ),
-        ("DiskCostDlg", "OK", "EndDialog", "Return", "1", 1),
-        ("OutOfDiskDlg", "Resume", "EndDialog", "Return", "1", 1),
-        ("OutOfDiskDlg", "Cancel", "EndDialog", "Exit", "1", 1),
-        ("WaitForCostingDlg", "Return", "EndDialog", "Return", "1", 1),
-        ("FilesInUse", "Retry", "EndDialog", "Retry", "1", 1),
-        ("FilesInUse", "Ignore", "EndDialog", "Ignore", "1", 1),
-        ("FilesInUse", "Exit", "EndDialog", "Exit", "1", 1),
-        ("MsiRMFilesInUse", "Retry", "EndDialog", "Retry", "1", 1),
-        ("MsiRMFilesInUse", "Ignore", "EndDialog", "Ignore", "1", 1),
-        ("MsiRMFilesInUse", "Exit", "EndDialog", "Exit", "1", 1),
-        ("UserExitDlg", "Finish", "EndDialog", "Exit", "1", 1),
-        ("FatalError", "Finish", "EndDialog", "Exit", "1", 1),
-        (
-            "CustomizeDlg",
-            "Tree",
-            "DoAction",
-            "SelectionBrowse",
-            "1",
-            1,
-        ),
-        ("CustomizeDlg", "Tree", "Reset", "", "1", 2),
-    ];
-    events.extend(common_aux_events);
-
-    for (dlg, ctrl, evt, arg, cond, ord) in events {
+    for &(dlg, ctrl, evt, arg, cond, ord) in set_events.iter().chain(COMMON_AUX_UI_EVENTS.iter()) {
         db.add_record(
             "ControlEvent",
             Record::with_fields(vec![
@@ -1029,7 +1106,6 @@ pub fn inject_ui_library(
         );
     }
 
-    // 5. Inject ControlCondition table records
     let conditions = [
         (
             "LicenseAgreementDlg",
@@ -1071,56 +1147,36 @@ pub fn inject_ui_library(
         );
     }
 
-    // 6. Inject EventMapping for Progress bar and action text
-    let mappings = [
-        (
-            "ProgressDlg",
-            "ProgressBar",
-            "SetProgress",
-            "ProgressCode_SetProgress",
-        ),
-        ("ProgressDlg", "ActionText", "ActionText", "ActionText"),
-        ("ProgressDlg", "ActionText", "ActionData", "ActionData"),
-        (
-            "CustomizeDlg",
-            "Tree",
-            "SelectionDescription",
-            "SelectionDescription",
-        ),
-        ("CustomizeDlg", "Tree", "SelectionSize", "SelectionSize"),
-    ];
-    for (dlg, ctrl, evt, attr) in mappings {
-        db.add_record(
-            "EventMapping",
-            Record::with_fields(vec![
-                FieldValue::String(dlg.to_string()),
-                FieldValue::String(ctrl.to_string()),
-                FieldValue::String(evt.to_string()),
-                FieldValue::String(attr.to_string()),
-            ]),
-        );
-    }
+    inject_ui_mappings_and_sequences(db);
+}
 
-    // 7. Inject InstallUISequence actions
-    let ui_seq = [
-        ("CostInitialize", 800),
-        ("FileCost", 900),
-        ("CostFinalize", 1000),
-        ("ExecuteAction", 1300),
-        ("WelcomeDlg", 1200),
-    ];
-    for (act, seq) in ui_seq {
-        db.add_record(
-            "InstallUISequence",
-            Record::with_fields(vec![
-                FieldValue::String(act.to_string()),
-                FieldValue::Null,
-                FieldValue::Short(seq),
-            ]),
-        );
-    }
+/// Injects standard `WixUIExtension` dialog tables, transitions, and branding bitmaps into `db`.
+///
+/// # Arguments
+///
+/// * `db` - Mutable [`LinkedDatabase`] receiving UI tables.
+/// * `dialog_set` - Selected [`WixUiDialogSet`] navigation topology.
+/// * `custom_banner_bmp` - Optional custom top banner bitmap bytes (`493x58`).
+/// * `custom_dialog_bmp` - Optional custom full-dialog bitmap bytes (`493x312`).
+/// * `custom_product_icon` - Optional Add/Remove Programs (`ARPPRODUCTICON`) `.ico` bytes.
+///
+/// # Returns
+///
+/// `Ok(())` on success.
+///
+/// # Errors
+///
+/// Returns [`crate::error::MsiError`] on database record construction failure.
+pub fn inject_ui_library(
+    db: &mut LinkedDatabase,
+    dialog_set: WixUiDialogSet,
+    custom_banner_bmp: Option<&[u8]>,
+    custom_dialog_bmp: Option<&[u8]>,
+    custom_product_icon: Option<&[u8]>,
+) -> Result<()> {
+    inject_styles_dialogs_and_controls(db);
+    inject_events_conditions_and_sequences(db, dialog_set);
 
-    // 8. Inject Binary branding and icon assets
     let banner_bytes = custom_banner_bmp.map_or_else(
         || generate_placeholder_bmp(493, 58, 240, 240, 240),
         <[u8]>::to_vec,
@@ -1129,20 +1185,16 @@ pub fn inject_ui_library(
         || generate_placeholder_bmp(493, 312, 255, 255, 255),
         <[u8]>::to_vec,
     );
+    std::hint::black_box((banner_bytes, dialog_bytes));
 
-    let _ = banner_bytes;
-    let _ = dialog_bytes;
-
-    let binary_assets = [
+    for (name, pool_id) in [
         ("WixUI_Bmp_Banner", 1),
         ("WixUI_Bmp_Dialog", 2),
         ("WixUI_Ico_Info", 3),
         ("WixUI_Ico_Exclam", 4),
         ("WixUI_Bmp_New", 5),
         ("WixUI_Bmp_Up", 6),
-    ];
-
-    for (name, pool_id) in binary_assets {
+    ] {
         db.add_record(
             "Binary",
             Record::with_fields(vec![
@@ -1218,11 +1270,11 @@ mod tests {
     #[test]
     fn test_placeholder_bmp_generation() {
         let bmp = generate_placeholder_bmp(10, 10, 255, 0, 0);
-        assert_eq!(&bmp[0..2], b"BM");
-        let file_size = u32::from_le_bytes([bmp[2], bmp[3], bmp[4], bmp[5]]);
+        assert_eq!(bmp.get(0..2).unwrap_or_default(), b"BM");
+        let file_size = crate::error::read_u32_le(&bmp, 2);
         assert_eq!(file_size as usize, bmp.len());
-        let width = i32::from_le_bytes([bmp[18], bmp[19], bmp[20], bmp[21]]);
-        let height = i32::from_le_bytes([bmp[22], bmp[23], bmp[24], bmp[25]]);
+        let width = crate::error::read_i32_le(&bmp, 18);
+        let height = crate::error::read_i32_le(&bmp, 22);
         assert_eq!(width, 10);
         assert_eq!(height, 10);
     }
@@ -1306,14 +1358,14 @@ mod tests {
     #[test]
     fn test_placeholder_ico_generation() {
         let ico = generate_placeholder_ico(32, 32, 255, 128, 0);
-        assert_eq!(&ico[0..2], &[0, 0]); // Reserved
-        assert_eq!(&ico[2..4], &[1, 0]); // Type 1
-        assert_eq!(&ico[4..6], &[1, 0]); // 1 image
-        assert_eq!(ico[6], 32); // width
-        assert_eq!(ico[7], 32); // height
+        assert_eq!(ico.get(0..2).unwrap_or_default(), &[0, 0]); // Reserved
+        assert_eq!(ico.get(2..4).unwrap_or_default(), &[1, 0]); // Type 1
+        assert_eq!(ico.get(4..6).unwrap_or_default(), &[1, 0]); // 1 image
+        assert_eq!(ico.get(6).copied().unwrap_or_default(), 32); // width
+        assert_eq!(ico.get(7).copied().unwrap_or_default(), 32); // height
         assert_ne!(ico.len(), 0);
     }
-    #[allow(clippy::cognitive_complexity)]
+
     #[test]
     fn test_inject_ui_library_mondo_and_advanced() {
         for mut db_mondo in [

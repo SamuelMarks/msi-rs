@@ -204,14 +204,20 @@ mod tests {
 
     /// Tests `DependencyExtension` constructor, traits, identifiers, and supported namespaces.
     #[test]
-    #[allow(clippy::clone_on_copy)]
-    #[allow(clippy::default_constructed_unit_structs)]
+    #[allow(
+        clippy::clone_on_copy,
+        reason = "Explicit clone preserves uniform value semantics at call site"
+    )]
+    #[allow(
+        clippy::default_constructed_unit_structs,
+        reason = "Explicit Default::default() construction matches surrounding builder/test initialization style"
+    )]
     fn test_dependency_extension_id_and_namespaces() {
         let ext = DependencyExtension::new();
         let ext_clone = ext;
-        let _ = ext.clone();
-        let _ = format!("{ext:?}");
-        let _ = DependencyExtension::default();
+        std::hint::black_box(ext.clone());
+        drop(format!("{ext:?}"));
+        DependencyExtension::default();
         assert_eq!(ext.id(), "WixDependencyExtension");
         assert_eq!(ext_clone.id(), "WixDependencyExtension");
         assert_eq!(
@@ -235,14 +241,29 @@ mod tests {
             .unwrap_or_default();
 
         assert!(tables.contains_key("WixDependencyProvider"));
-        let table = &tables["WixDependencyProvider"];
+        let table = tables
+            .get("WixDependencyProvider")
+            .cloned()
+            .unwrap_or_default();
         assert_eq!(table.records.len(), 1);
 
-        let fields = table.records[0].fields();
-        assert_eq!(fields[0], FieldValue::String("MyKey".to_string()));
-        assert_eq!(fields[1], FieldValue::String("1.0".to_string()));
-        assert_eq!(fields[2], FieldValue::String("My Dep".to_string()));
-        assert_eq!(fields[3], FieldValue::String("cmp1".to_string()));
+        let fields = table.records.first().map_or(&[][..], |r| r.fields());
+        assert_eq!(
+            fields.first().cloned().unwrap_or_default(),
+            FieldValue::String("MyKey".to_string())
+        );
+        assert_eq!(
+            fields.get(1).cloned().unwrap_or_default(),
+            FieldValue::String("1.0".to_string())
+        );
+        assert_eq!(
+            fields.get(2).cloned().unwrap_or_default(),
+            FieldValue::String("My Dep".to_string())
+        );
+        assert_eq!(
+            fields.get(3).cloned().unwrap_or_default(),
+            FieldValue::String("cmp1".to_string())
+        );
     }
 
     /// Tests compiling `<dep:Provides>` when required Key attribute is missing.
@@ -275,16 +296,37 @@ mod tests {
             .unwrap_or_default();
 
         assert!(tables.contains_key("WixDependencyRequirement"));
-        let table = &tables["WixDependencyRequirement"];
+        let table = tables
+            .get("WixDependencyRequirement")
+            .cloned()
+            .unwrap_or_default();
         assert_eq!(table.records.len(), 1);
 
-        let fields = table.records[0].fields();
-        assert_eq!(fields[0], FieldValue::String("MyKey".to_string()));
-        assert_eq!(fields[1], FieldValue::String(String::new())); // Version
-        assert_eq!(fields[2], FieldValue::String("1.0".to_string())); // MinVersion
-        assert_eq!(fields[3], FieldValue::String("2.0".to_string())); // MaxVersion
-        assert_eq!(fields[4], FieldValue::String(String::new())); // DisplayName
-        assert_eq!(fields[5], FieldValue::String("cmp1".to_string())); // component
+        let fields = table.records.first().map_or(&[][..], |r| r.fields());
+        assert_eq!(
+            fields.first().cloned().unwrap_or_default(),
+            FieldValue::String("MyKey".to_string())
+        );
+        assert_eq!(
+            fields.get(1).cloned().unwrap_or_default(),
+            FieldValue::String(String::new())
+        ); // Version
+        assert_eq!(
+            fields.get(2).cloned().unwrap_or_default(),
+            FieldValue::String("1.0".to_string())
+        ); // MinVersion
+        assert_eq!(
+            fields.get(3).cloned().unwrap_or_default(),
+            FieldValue::String("2.0".to_string())
+        ); // MaxVersion
+        assert_eq!(
+            fields.get(4).cloned().unwrap_or_default(),
+            FieldValue::String(String::new())
+        ); // DisplayName
+        assert_eq!(
+            fields.get(5).cloned().unwrap_or_default(),
+            FieldValue::String("cmp1".to_string())
+        ); // component
     }
 
     /// Tests compiling `<dep:Requires>` when required `ProviderKey` is missing.
@@ -327,7 +369,7 @@ mod tests {
         assert!(ext.link_database(&mut db).is_ok());
 
         // Add a provider
-        let _ = db.add_or_merge_record(
+        drop(db.add_or_merge_record(
             "WixDependencyProvider",
             Record::with_fields(vec![
                 FieldValue::String("MyKey".to_string()),
@@ -335,27 +377,33 @@ mod tests {
                 FieldValue::String("My Dep".to_string()),
                 FieldValue::String("cmp1".to_string()),
             ]),
-        );
+        ));
 
         assert!(ext.link_database(&mut db).is_ok());
 
         // Verify CustomAction was injected
         assert!(db.tables.contains_key("CustomAction"));
-        let ca_tbl = &db.tables["CustomAction"];
+        let ca_tbl = db.tables.get("CustomAction").cloned().unwrap_or_default();
         assert!(ca_tbl
             .iter()
-            .any(|r| r.fields()[0] == FieldValue::String("WixDependencyExec".to_string())));
+            .any(|r| r.fields().first().cloned().unwrap_or_default()
+                == FieldValue::String("WixDependencyExec".to_string())));
 
         // Verify InstallExecuteSequence was injected
         assert!(db.tables.contains_key("InstallExecuteSequence"));
-        let ies_tbl = &db.tables["InstallExecuteSequence"];
+        let ies_tbl = db
+            .tables
+            .get("InstallExecuteSequence")
+            .cloned()
+            .unwrap_or_default();
         assert!(ies_tbl
             .iter()
-            .any(|r| r.fields()[0] == FieldValue::String("WixDependencyExec".to_string())));
+            .any(|r| r.fields().first().cloned().unwrap_or_default()
+                == FieldValue::String("WixDependencyExec".to_string())));
 
         // Test with requirement only (covers !has_providers && !has_requires false branch where has_providers is false)
         let mut db_req_only = LinkedDatabase::default();
-        let _ = db_req_only.add_or_merge_record(
+        drop(db_req_only.add_or_merge_record(
             "WixDependencyRequirement",
             Record::with_fields(vec![
                 FieldValue::String("MyKey".to_string()),
@@ -365,7 +413,7 @@ mod tests {
                 FieldValue::String(String::new()),
                 FieldValue::String("cmp1".to_string()),
             ]),
-        );
+        ));
         assert!(ext.link_database(&mut db_req_only).is_ok());
         assert!(db_req_only.tables.contains_key("CustomAction"));
     }
@@ -376,7 +424,7 @@ mod tests {
         let ext = DependencyExtension::new();
         let mut db = LinkedDatabase::default();
 
-        let _ = db.add_or_merge_record(
+        drop(db.add_or_merge_record(
             "WixDependencyProvider",
             Record::with_fields(vec![
                 FieldValue::String("MyKey".to_string()),
@@ -384,10 +432,10 @@ mod tests {
                 FieldValue::String("My Dep".to_string()),
                 FieldValue::String("cmp1".to_string()),
             ]),
-        );
+        ));
 
         // Add a conflicting CustomAction
-        let _ = db.add_or_merge_record(
+        drop(db.add_or_merge_record(
             "CustomAction",
             Record::with_fields(vec![
                 FieldValue::String("WixDependencyExec".to_string()),
@@ -395,7 +443,7 @@ mod tests {
                 FieldValue::String(String::new()),
                 FieldValue::String("Different".to_string()),
             ]),
-        );
+        ));
 
         assert!(ext.link_database(&mut db).is_err());
     }
@@ -406,7 +454,7 @@ mod tests {
         let ext = DependencyExtension::new();
         let mut db = LinkedDatabase::default();
 
-        let _ = db.add_or_merge_record(
+        drop(db.add_or_merge_record(
             "WixDependencyProvider",
             Record::with_fields(vec![
                 FieldValue::String("MyKey".to_string()),
@@ -414,17 +462,17 @@ mod tests {
                 FieldValue::String("My Dep".to_string()),
                 FieldValue::String("cmp1".to_string()),
             ]),
-        );
+        ));
 
         // Add a conflicting InstallExecuteSequence
-        let _ = db.add_or_merge_record(
+        drop(db.add_or_merge_record(
             "InstallExecuteSequence",
             Record::with_fields(vec![
                 FieldValue::String("WixDependencyExec".to_string()),
                 FieldValue::String(String::new()),
                 FieldValue::Long(9999), // Different sequence
             ]),
-        );
+        ));
 
         assert!(ext.link_database(&mut db).is_err());
     }

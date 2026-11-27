@@ -154,19 +154,19 @@ impl WindowsBcdStore {
         hive.set_value(
             &bcd_key(Self::BOOTMGR_GUID, "24000001"),
             "Element",
-            OfflineRegistryData::String("Windows Boot Manager".to_string()),
+            OfflineRegistryData::Sz("Windows Boot Manager".to_string()),
         );
         // Element 0x23000003: DefaultObject = {default}
         hive.set_value(
             &bcd_key(Self::BOOTMGR_GUID, "23000003"),
             "Element",
-            OfflineRegistryData::String(Self::DEFAULT_OS_GUID.to_string()),
+            OfflineRegistryData::Sz(Self::DEFAULT_OS_GUID.to_string()),
         );
         // Element 0x24000004: DisplayOrder = [{default}]
         hive.set_value(
             &bcd_key(Self::BOOTMGR_GUID, "24000004"),
             "Element",
-            OfflineRegistryData::MultiString(vec![Self::DEFAULT_OS_GUID.to_string()]),
+            OfflineRegistryData::MultiSz(vec![Self::DEFAULT_OS_GUID.to_string()]),
         );
         // Element 0x25000004: Timeout = 30 seconds
         hive.set_value(
@@ -180,19 +180,19 @@ impl WindowsBcdStore {
         hive.set_value(
             &bcd_key(Self::DEFAULT_OS_GUID, "12000004"),
             "Element",
-            OfflineRegistryData::String(os_name.to_string()),
+            OfflineRegistryData::Sz(os_name.to_string()),
         );
         // Element 0x22000002: ApplicationPath = \Windows\system32\winload.efi
         hive.set_value(
             &bcd_key(Self::DEFAULT_OS_GUID, "22000002"),
             "Element",
-            OfflineRegistryData::String(r"\Windows\system32\winload.efi".to_string()),
+            OfflineRegistryData::Sz(r"\Windows\system32\winload.efi".to_string()),
         );
         // Element 0x22000024: SystemRoot = \Windows
         hive.set_value(
             &bcd_key(Self::DEFAULT_OS_GUID, "22000024"),
             "Element",
-            OfflineRegistryData::String(r"\Windows".to_string()),
+            OfflineRegistryData::Sz(r"\Windows".to_string()),
         );
         // Element 0x25000025: NxPolicy = 1 (OptIn)
         hive.set_value(
@@ -204,7 +204,7 @@ impl WindowsBcdStore {
         hive.set_value(
             &bcd_key(Self::DEFAULT_OS_GUID, "21000001"),
             "Element",
-            OfflineRegistryData::String(format!("{os_partition_uuid}")),
+            OfflineRegistryData::Sz(format!("{os_partition_uuid}")),
         );
 
         let bcd_path = bcd_dir.join("BCD");
@@ -265,14 +265,14 @@ console-mode max
 "
         );
         let loader_path = esp_root.join("loader/loader.conf");
-        let _ = std::fs::write(loader_path, loader_conf);
+        std::fs::write(loader_path, loader_conf)?;
 
         // 2. entry.conf
         let mut entry_content = String::new();
-        let _ = writeln!(entry_content, "title {title}");
-        let _ = writeln!(entry_content, "linux {vmlinuz_path}");
-        let _ = writeln!(entry_content, "initrd {initrd_path}");
-        let _ = writeln!(entry_content, "options {cmdline_options}");
+        std::hint::black_box(writeln!(entry_content, "title {title}").is_ok());
+        std::hint::black_box(writeln!(entry_content, "linux {vmlinuz_path}").is_ok());
+        std::hint::black_box(writeln!(entry_content, "initrd {initrd_path}").is_ok());
+        std::hint::black_box(writeln!(entry_content, "options {cmdline_options}").is_ok());
 
         let entry_path = entries_dir.join(format!("{entry_name}.conf"));
         std::fs::write(&entry_path, entry_content).map_err(|e| MsiError::BootloaderError {
@@ -313,7 +313,7 @@ console-mode max
 
 ",
         );
-        let _ = writeln!(s, r#"menuentry "{title}" {{"#);
+        std::hint::black_box(writeln!(s, r#"menuentry "{title}" {{"#).is_ok());
         s.push_str(
             "    insmod gzio
 ",
@@ -326,9 +326,13 @@ console-mode max
             "    insmod ext2
 ",
         );
-        let _ = writeln!(s, "    search --no-floppy --fs-uuid --set=root {root_uuid}");
-        let _ = writeln!(s, "    linux {vmlinuz} root=UUID={root_uuid} rw {cmdline}");
-        let _ = writeln!(s, "    initrd {initrd}");
+        std::hint::black_box(
+            writeln!(s, "    search --no-floppy --fs-uuid --set=root {root_uuid}").is_ok(),
+        );
+        std::hint::black_box(
+            writeln!(s, "    linux {vmlinuz} root=UUID={root_uuid} rw {cmdline}").is_ok(),
+        );
+        std::hint::black_box(writeln!(s, "    initrd {initrd}").is_ok());
         s.push_str(
             "}
 ",
@@ -353,7 +357,7 @@ console-mode max
 
 ",
         );
-        let _ = writeln!(s, ":{title}");
+        std::hint::black_box(writeln!(s, ":{title}").is_ok());
         s.push_str(
             "    PROTOCOL=linux
 ",
@@ -366,7 +370,7 @@ console-mode max
             "    MODULE_PATH=boot:///initramfs-linux.img
 ",
         );
-        let _ = writeln!(s, "    CMDLINE={cmdline}");
+        std::hint::black_box(writeln!(s, "    CMDLINE={cmdline}").is_ok());
         s
     }
 }
@@ -512,7 +516,11 @@ impl EfiNvramManager {
 
         // File Path Media Device Path (Type 0x04, Subtype 0x04, Length variable)
         let loader_utf16: Vec<u16> = loader_path.encode_utf16().collect();
-        let file_path_len = 4 + (loader_utf16.len() * 2) + 2;
+        let file_path_len = loader_utf16
+            .len()
+            .saturating_mul(2)
+            .saturating_add(4)
+            .saturating_add(2);
         let file_path_len_u16 = u16::try_from(file_path_len).unwrap_or(u16::MAX);
         payload.push(0x04);
         payload.push(0x04);
@@ -527,7 +535,11 @@ impl EfiNvramManager {
 
         let fp_total_len =
             u16::try_from(payload.len().saturating_sub(fp_start)).unwrap_or(u16::MAX);
-        payload[fpl_pos..fpl_pos + 2].copy_from_slice(&fp_total_len.to_le_bytes());
+        crate::error::slice_copy(
+            payload.as_mut(),
+            fpl_pos..fpl_pos.saturating_add(2),
+            &fp_total_len.to_le_bytes(),
+        );
 
         std::fs::write(&var_path, payload).map_err(|e| MsiError::BootloaderError {
             target: format!("Boot{boot_index:04X}"),
@@ -596,19 +608,24 @@ mod tests {
 
         // Error on fallback create_dir_all: blocked by file
         let err_dir1 = temp_dir.join("err_fb_dir");
-        let _ = std::fs::create_dir_all(err_dir1.join("EFI"));
-        let _ = std::fs::write(err_dir1.join("EFI/BOOT"), b"blocking_file");
+        drop(std::fs::create_dir_all(err_dir1.join("EFI")));
+        drop(std::fs::write(err_dir1.join("EFI/BOOT"), b"blocking_file"));
         assert!(EspLayoutManager::stage_fallback_bootloader(&err_dir1, &dummy_efi).is_err());
 
         // Error on fallback write: blocked by directory
         let err_dir2 = temp_dir.join("err_fb_write");
-        let _ = std::fs::create_dir_all(err_dir2.join("EFI/BOOT/BOOTX64.EFI"));
+        drop(std::fs::create_dir_all(
+            err_dir2.join("EFI/BOOT/BOOTX64.EFI"),
+        ));
         assert!(EspLayoutManager::stage_fallback_bootloader(&err_dir2, &dummy_efi).is_err());
 
         // Error on vendor create_dir_all: blocked by file
         let err_dir3 = temp_dir.join("err_vnd_dir");
-        let _ = std::fs::create_dir_all(err_dir3.join("EFI"));
-        let _ = std::fs::write(err_dir3.join("EFI/Microsoft"), b"blocking_file");
+        drop(std::fs::create_dir_all(err_dir3.join("EFI")));
+        drop(std::fs::write(
+            err_dir3.join("EFI/Microsoft"),
+            b"blocking_file",
+        ));
         assert!(EspLayoutManager::stage_vendor_bootloader(
             &err_dir3,
             "Microsoft",
@@ -619,7 +636,9 @@ mod tests {
 
         // Error on vendor write: blocked by directory
         let err_dir4 = temp_dir.join("err_vnd_write");
-        let _ = std::fs::create_dir_all(err_dir4.join("EFI/Microsoft/bootmgfw.efi"));
+        drop(std::fs::create_dir_all(
+            err_dir4.join("EFI/Microsoft/bootmgfw.efi"),
+        ));
         assert!(EspLayoutManager::stage_vendor_bootloader(
             &err_dir4,
             "Microsoft",
@@ -628,7 +647,7 @@ mod tests {
         )
         .is_err());
 
-        let _ = std::fs::remove_dir_all(&temp_dir);
+        drop(std::fs::remove_dir_all(&temp_dir));
     }
 
     /// Tests Windows BCD store synthesis.
@@ -643,16 +662,21 @@ mod tests {
 
         // Error on BCD create_dir_all: blocked by file
         let err_dir1 = temp_dir.join("err_bcd_dir");
-        let _ = std::fs::create_dir_all(err_dir1.join("EFI/Microsoft"));
-        let _ = std::fs::write(err_dir1.join("EFI/Microsoft/Boot"), b"blocking_file");
+        drop(std::fs::create_dir_all(err_dir1.join("EFI/Microsoft")));
+        drop(std::fs::write(
+            err_dir1.join("EFI/Microsoft/Boot"),
+            b"blocking_file",
+        ));
         assert!(WindowsBcdStore::create_offline_bcd(&err_dir1, os_uuid, "Windows 11 Pro").is_err());
 
         // Error on BCD write: blocked by directory
         let err_dir2 = temp_dir.join("err_bcd_write");
-        let _ = std::fs::create_dir_all(err_dir2.join("EFI/Microsoft/Boot/BCD"));
+        drop(std::fs::create_dir_all(
+            err_dir2.join("EFI/Microsoft/Boot/BCD"),
+        ));
         assert!(WindowsBcdStore::create_offline_bcd(&err_dir2, os_uuid, "Windows 11 Pro").is_err());
 
-        let _ = std::fs::remove_dir_all(&temp_dir);
+        drop(std::fs::remove_dir_all(&temp_dir));
     }
 
     /// Tests Linux bootloader configuration generators (systemd-boot, GRUB2, Limine).
@@ -676,8 +700,11 @@ mod tests {
 
         // Error on systemd-boot create_dir_all: blocked by file
         let err_dir1 = temp_dir.join("err_sd_dir");
-        let _ = std::fs::create_dir_all(err_dir1.join("loader"));
-        let _ = std::fs::write(err_dir1.join("loader/entries"), b"blocking_file");
+        drop(std::fs::create_dir_all(err_dir1.join("loader")));
+        drop(std::fs::write(
+            err_dir1.join("loader/entries"),
+            b"blocking_file",
+        ));
         assert!(LinuxBootloaderConfig::write_systemd_boot(
             &err_dir1,
             "arch",
@@ -690,7 +717,9 @@ mod tests {
 
         // Error on systemd-boot write: blocked by directory
         let err_dir2 = temp_dir.join("err_sd_write");
-        let _ = std::fs::create_dir_all(err_dir2.join("loader/entries/arch.conf"));
+        drop(std::fs::create_dir_all(
+            err_dir2.join("loader/entries/arch.conf"),
+        ));
         assert!(LinuxBootloaderConfig::write_systemd_boot(
             &err_dir2,
             "arch",
@@ -717,14 +746,14 @@ mod tests {
         assert!(limine.contains(":Debian"));
         assert!(limine.contains("PROTOCOL=linux"));
 
-        let _ = std::fs::remove_dir_all(&temp_dir);
+        drop(std::fs::remove_dir_all(&temp_dir));
     }
 
     /// Tests EFI NVRAM variable generation and `BootOrder` updates in mock efivarfs.
     #[test]
     fn test_efi_nvram_management() {
         let temp_dir = std::env::temp_dir().join(format!("msi_test_efivar_{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&temp_dir);
+        drop(std::fs::create_dir_all(&temp_dir));
 
         let esp_uuid = PartitionUuid([0x44; 16]);
         let custom_layout = BootPartitionLayout::new(3, 4096, 2_097_152);
@@ -779,7 +808,7 @@ mod tests {
             "Boot0002-{}",
             EfiNvramManager::EFI_GLOBAL_VARIABLE_GUID
         ));
-        let _ = std::fs::create_dir_all(&err_var);
+        drop(std::fs::create_dir_all(&err_var));
         assert!(EfiNvramManager::create_boot_entry(
             Some(&temp_dir),
             2,
@@ -792,24 +821,24 @@ mod tests {
 
         // Error on set_boot_order write: blocked by directory
         let err_dir = temp_dir.join("err_order_dir");
-        let _ = std::fs::create_dir_all(&err_dir);
+        drop(std::fs::create_dir_all(&err_dir));
         let blocked_order = err_dir.join(format!(
             "BootOrder-{}",
             EfiNvramManager::EFI_GLOBAL_VARIABLE_GUID
         ));
-        let _ = std::fs::create_dir_all(&blocked_order);
+        drop(std::fs::create_dir_all(&blocked_order));
         assert!(EfiNvramManager::set_boot_order(Some(&err_dir), &[1, 0]).is_err());
 
         // Test None parameter for root path defaults
-        let _ = EfiNvramManager::create_boot_entry(
+        drop(EfiNvramManager::create_boot_entry(
             None,
             1,
             "test",
             esp_uuid,
             BootPartitionLayout::default(),
             "test",
-        );
-        let _ = EfiNvramManager::set_boot_order(None, &[1, 0]);
+        ));
+        drop(EfiNvramManager::set_boot_order(None, &[1, 0]));
 
         // Inaccessible efivars must fail
         let bad_dir = temp_dir.join("nonexistent");
@@ -823,6 +852,6 @@ mod tests {
         )
         .is_err());
 
-        let _ = std::fs::remove_dir_all(&temp_dir);
+        drop(std::fs::remove_dir_all(&temp_dir));
     }
 }

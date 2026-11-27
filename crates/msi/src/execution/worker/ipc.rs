@@ -76,11 +76,14 @@ impl IpcFrame {
     /// Framed byte vector.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
-        #[allow(clippy::cast_possible_truncation)]
+        #[allow(
+            clippy::cast_possible_truncation,
+            reason = "Bounded binary format or domain value fits within target integer width"
+        )]
         let len = self.payload.len() as u32;
         let checksum = compute_crc32(&self.payload);
 
-        let mut out = Vec::with_capacity(IPC_FRAME_HEADER_SIZE + self.payload.len());
+        let mut out = Vec::with_capacity(IPC_FRAME_HEADER_SIZE.saturating_add(self.payload.len()));
         out.extend_from_slice(&IPC_FRAME_MAGIC);
         out.extend_from_slice(&len.to_be_bytes());
         out.extend_from_slice(&checksum.to_be_bytes());
@@ -112,14 +115,14 @@ impl IpcFrame {
             });
         }
 
-        if bytes[0..6] != IPC_FRAME_MAGIC {
+        if bytes.get(0..6).unwrap_or_default() != IPC_FRAME_MAGIC {
             return Err(MsiError::WorkerIpcError {
                 reason: "Invalid IPC frame magic header".to_string(),
             });
         }
 
         let mut len_bytes = [0u8; 4];
-        len_bytes.copy_from_slice(&bytes[6..10]);
+        len_bytes.copy_from_slice(bytes.get(6..10).unwrap_or_default());
         let payload_len = u32::from_be_bytes(len_bytes) as usize;
 
         let total_frame_len = IPC_FRAME_HEADER_SIZE + payload_len;
@@ -133,10 +136,13 @@ impl IpcFrame {
         }
 
         let mut crc_bytes = [0u8; 4];
-        crc_bytes.copy_from_slice(&bytes[10..14]);
+        crc_bytes.copy_from_slice(bytes.get(10..14).unwrap_or_default());
         let expected_crc = u32::from_be_bytes(crc_bytes);
 
-        let payload = bytes[IPC_FRAME_HEADER_SIZE..total_frame_len].to_vec();
+        let payload = bytes
+            .get(IPC_FRAME_HEADER_SIZE..total_frame_len)
+            .unwrap_or_default()
+            .to_vec();
         let actual_crc = compute_crc32(&payload);
 
         if actual_crc != expected_crc {
@@ -226,19 +232,31 @@ impl WorkerMessage {
                 quarantine_dir,
             } => {
                 buf.push(1); // Opcode 1
-                #[allow(clippy::cast_possible_truncation)]
+                #[allow(
+                    clippy::cast_possible_truncation,
+                    reason = "Bounded binary format or domain value fits within target integer width"
+                )]
                 buf.extend_from_slice(&(ibs.len() as u32).to_be_bytes());
                 buf.extend_from_slice(ibs);
-                #[allow(clippy::cast_possible_truncation)]
+                #[allow(
+                    clippy::cast_possible_truncation,
+                    reason = "Bounded binary format or domain value fits within target integer width"
+                )]
                 buf.extend_from_slice(&(rbs.len() as u32).to_be_bytes());
                 buf.extend_from_slice(rbs);
-                #[allow(clippy::cast_possible_truncation)]
+                #[allow(
+                    clippy::cast_possible_truncation,
+                    reason = "Bounded binary format or domain value fits within target integer width"
+                )]
                 buf.extend_from_slice(&(quarantine_dir.len() as u32).to_be_bytes());
                 buf.extend_from_slice(quarantine_dir.as_bytes());
             }
             Self::CommitTransaction { quarantine_dir } => {
                 buf.push(2); // Opcode 2
-                #[allow(clippy::cast_possible_truncation)]
+                #[allow(
+                    clippy::cast_possible_truncation,
+                    reason = "Bounded binary format or domain value fits within target integer width"
+                )]
                 buf.extend_from_slice(&(quarantine_dir.len() as u32).to_be_bytes());
                 buf.extend_from_slice(quarantine_dir.as_bytes());
             }
@@ -247,10 +265,16 @@ impl WorkerMessage {
                 quarantine_dir,
             } => {
                 buf.push(3); // Opcode 3
-                #[allow(clippy::cast_possible_truncation)]
+                #[allow(
+                    clippy::cast_possible_truncation,
+                    reason = "Bounded binary format or domain value fits within target integer width"
+                )]
                 buf.extend_from_slice(&(rbs.len() as u32).to_be_bytes());
                 buf.extend_from_slice(rbs);
-                #[allow(clippy::cast_possible_truncation)]
+                #[allow(
+                    clippy::cast_possible_truncation,
+                    reason = "Bounded binary format or domain value fits within target integer width"
+                )]
                 buf.extend_from_slice(&(quarantine_dir.len() as u32).to_be_bytes());
                 buf.extend_from_slice(quarantine_dir.as_bytes());
             }
@@ -262,7 +286,10 @@ impl WorkerMessage {
                 buf.push(4); // Opcode 4
                 buf.extend_from_slice(&current.to_be_bytes());
                 buf.extend_from_slice(&total.to_be_bytes());
-                #[allow(clippy::cast_possible_truncation)]
+                #[allow(
+                    clippy::cast_possible_truncation,
+                    reason = "Bounded binary format or domain value fits within target integer width"
+                )]
                 buf.extend_from_slice(&(phase.len() as u32).to_be_bytes());
                 buf.extend_from_slice(phase.as_bytes());
             }
@@ -274,7 +301,10 @@ impl WorkerMessage {
                 buf.push(5); // Opcode 5
                 buf.push(u8::from(*success));
                 buf.extend_from_slice(&code.to_be_bytes());
-                #[allow(clippy::cast_possible_truncation)]
+                #[allow(
+                    clippy::cast_possible_truncation,
+                    reason = "Bounded binary format or domain value fits within target integer width"
+                )]
                 buf.extend_from_slice(&(message.len() as u32).to_be_bytes());
                 buf.extend_from_slice(message.as_bytes());
             }
@@ -302,7 +332,7 @@ impl WorkerMessage {
             });
         }
 
-        let opcode = bytes[0];
+        let opcode = bytes.first().copied().unwrap_or_default();
         let mut offset = 1;
 
         match opcode {
@@ -366,8 +396,8 @@ impl WorkerMessage {
                         reason: "Truncated WorkerResponse payload".to_string(),
                     });
                 }
-                let success = bytes[offset] != 0;
-                offset += 1;
+                let success = bytes.get(offset).copied().unwrap_or_default() != 0;
+                offset = offset.saturating_add(1);
                 let code = read_i32(bytes, &mut offset)?;
                 let m_len = read_u32(bytes, &mut offset)? as usize;
                 let m_bytes = read_slice(bytes, &mut offset, m_len)?;
@@ -396,16 +426,20 @@ impl WorkerMessage {
 ///
 /// # Returns
 ///
-/// `Ok(u32)` on success, or an error if the operation fails.
+/// Decoded big-endian `u32` value, or [`MsiError::WorkerIpcError`] if fewer than 4 bytes remain.
 fn read_u32(bytes: &[u8], offset: &mut usize) -> Result<u32> {
-    if *offset + 4 > bytes.len() {
+    if (*offset).saturating_add(4) > bytes.len() {
         return Err(MsiError::WorkerIpcError {
             reason: "Truncated u32 field in worker message".to_string(),
         });
     }
     let mut b = [0u8; 4];
-    b.copy_from_slice(&bytes[*offset..*offset + 4]);
-    *offset += 4;
+    b.copy_from_slice(
+        bytes
+            .get(*offset..(*offset).saturating_add(4))
+            .unwrap_or_default(),
+    );
+    *offset = (*offset).saturating_add(4);
     Ok(u32::from_be_bytes(b))
 }
 
@@ -418,16 +452,20 @@ fn read_u32(bytes: &[u8], offset: &mut usize) -> Result<u32> {
 ///
 /// # Returns
 ///
-/// `Ok(i32)` on success, or an error if the operation fails.
+/// Decoded big-endian `i32` value, or [`MsiError::WorkerIpcError`] if fewer than 4 bytes remain.
 fn read_i32(bytes: &[u8], offset: &mut usize) -> Result<i32> {
-    if *offset + 4 > bytes.len() {
+    if (*offset).saturating_add(4) > bytes.len() {
         return Err(MsiError::WorkerIpcError {
             reason: "Truncated i32 field in worker message".to_string(),
         });
     }
     let mut b = [0u8; 4];
-    b.copy_from_slice(&bytes[*offset..*offset + 4]);
-    *offset += 4;
+    b.copy_from_slice(
+        bytes
+            .get(*offset..(*offset).saturating_add(4))
+            .unwrap_or_default(),
+    );
+    *offset = (*offset).saturating_add(4);
     Ok(i32::from_be_bytes(b))
 }
 
@@ -437,22 +475,25 @@ fn read_i32(bytes: &[u8], offset: &mut usize) -> Result<i32> {
 ///
 /// * `bytes` - Raw binary payload byte slice.
 /// * `offset` - Byte offset within the stream or buffer.
-/// * `len` - The len value.
+/// * `len` - Number of bytes to extract starting at `*offset`.
 ///
 /// # Returns
 ///
 /// `Ok` containing the collected `u8` items, or an error on failure.
 fn read_slice(bytes: &[u8], offset: &mut usize, len: usize) -> Result<Vec<u8>> {
-    if *offset + len > bytes.len() {
+    if (*offset).saturating_add(len) > bytes.len() {
         return Err(MsiError::WorkerIpcError {
             reason: format!(
                 "Truncated slice in worker message: needed {len} bytes, only {} available",
-                bytes.len() - *offset
+                bytes.len().saturating_sub(*offset)
             ),
         });
     }
-    let slice = bytes[*offset..*offset + len].to_vec();
-    *offset += len;
+    let slice = bytes
+        .get(*offset..(*offset).saturating_add(len))
+        .unwrap_or_default()
+        .to_vec();
+    *offset = (*offset).saturating_add(len);
     Ok(slice)
 }
 
@@ -482,12 +523,12 @@ impl IpcSocketEndpoint {
     ///
     /// # Arguments
     ///
-    /// * `guid` - The guid value.
+    /// * `guid` - Unique session identifier embedded in the endpoint name.
     /// * `is_windows` - Boolean flag indicating whether to is windows.
     ///
     /// # Returns
     ///
-    /// The resolved or formatted string value.
+    /// Windows named pipe path if `is_windows` is `true`, or POSIX `/tmp` Unix domain socket path otherwise.
     #[must_use]
     pub fn socket_path_for(guid: &str, is_windows: bool) -> String {
         if is_windows {
@@ -526,8 +567,8 @@ pub fn handle_ipc_stream<R: Read, W: Write>(
 /// # Arguments
 ///
 /// * `reader` - Underlying byte or bitstream reader.
-/// * `writer` - The writer value.
-/// * `executor` - The executor value.
+/// * `writer` - Outbound stream receiving encoded worker response frames.
+/// * `executor` - [`LiveWorkerExecutor`] performing the requested filesystem mutations.
 ///
 /// # Returns
 ///
@@ -545,13 +586,9 @@ fn handle_ipc_stream_internal(
             Ok(0) => break,
             Ok(n) => n,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => {
-                return Err(MsiError::Io(crate::error::IoContext::from_string(format!(
-                    "Worker socket read error: {e}"
-                ))))
-            }
+            Err(e) => return Err(MsiError::from(e)),
         };
-        buffer.extend_from_slice(&chunk[..bytes_read]);
+        buffer.extend_from_slice(chunk.get(..bytes_read).unwrap_or_default());
 
         while buffer.len() >= IPC_FRAME_HEADER_SIZE {
             match IpcFrame::decode(&buffer) {
@@ -654,12 +691,12 @@ mod tests {
 
         // Bad magic
         let mut corrupted = IpcFrame::new(b"data".to_vec()).encode();
-        corrupted[0] = b'X';
+        crate::error::slice_set(corrupted.as_mut(), 0, b'X');
         assert!(IpcFrame::decode(&corrupted).is_err());
 
         // Corrupted CRC32
         let mut corrupted_crc = IpcFrame::new(b"data".to_vec()).encode();
-        corrupted_crc[10] ^= 0xFF;
+        crate::error::slice_with_mut(&mut corrupted_crc, 10, |b| *b ^= 0xFF);
         assert!(IpcFrame::decode(&corrupted_crc).is_err());
 
         // Truncated payload
@@ -713,7 +750,7 @@ mod tests {
             }
         );
     }
-    #[allow(clippy::cognitive_complexity)]
+
     #[test]
     fn test_worker_message_parse_errors() {
         assert!(WorkerMessage::from_bytes(&[]).is_err());
@@ -879,7 +916,8 @@ mod tests {
         assert!(matches!(msg1, WorkerMessage::ProgressUpdate { .. }));
 
         // Decode second response (WorkerResponse for ExecuteScript)
-        let (f2, consumed2) = IpcFrame::decode(&server_output[consumed1..]).unwrap_or_default();
+        let (f2, consumed2) = IpcFrame::decode(server_output.get(consumed1..).unwrap_or_default())
+            .unwrap_or_default();
         let msg2 = WorkerMessage::from_bytes(f2.payload()).unwrap_or_default();
         assert_eq!(
             msg2,
@@ -891,7 +929,12 @@ mod tests {
         );
 
         // Decode third response (WorkerResponse for CommitTransaction)
-        let (f3, _) = IpcFrame::decode(&server_output[consumed1 + consumed2..]).unwrap_or_default();
+        let (f3, _) = IpcFrame::decode(
+            server_output
+                .get(consumed1 + consumed2..)
+                .unwrap_or_default(),
+        )
+        .unwrap_or_default();
         let msg3 = WorkerMessage::from_bytes(f3.payload()).unwrap_or_default();
         assert_eq!(
             msg3,
@@ -902,7 +945,7 @@ mod tests {
             }
         );
 
-        let _ = std::fs::remove_dir_all(&temp_dir);
+        drop(std::fs::remove_dir_all(&temp_dir));
     }
 
     #[test]
@@ -968,7 +1011,7 @@ mod tests {
             handle_ipc_stream(commit_bytes.as_slice(), FailingFlushWriter, &mut executor).is_err()
         );
 
-        let _ = std::fs::remove_dir_all(&temp_dir);
+        drop(std::fs::remove_dir_all(&temp_dir));
     }
 
     #[test]
@@ -1010,7 +1053,7 @@ mod tests {
             }
         );
 
-        let _ = std::fs::remove_dir_all(&temp_dir);
+        drop(std::fs::remove_dir_all(&temp_dir));
     }
 
     #[test]
@@ -1023,7 +1066,25 @@ mod tests {
             rbs: vec![3, 4],
             quarantine_dir: temp_dir.to_string_lossy().to_string(),
         };
-        let client_input = IpcFrame::new(exec_msg.to_bytes()).encode();
+        let exec_no_rbs = WorkerMessage::ExecuteScript {
+            ibs: vec![1, 2],
+            rbs: Vec::new(),
+            quarantine_dir: temp_dir.to_string_lossy().to_string(),
+        };
+        let exec_only_rbs = WorkerMessage::ExecuteScript {
+            ibs: Vec::new(),
+            rbs: vec![5, 6],
+            quarantine_dir: temp_dir.to_string_lossy().to_string(),
+        };
+        let exec_both_empty = WorkerMessage::ExecuteScript {
+            ibs: Vec::new(),
+            rbs: Vec::new(),
+            quarantine_dir: temp_dir.to_string_lossy().to_string(),
+        };
+        let mut client_input = IpcFrame::new(exec_msg.to_bytes()).encode();
+        client_input.extend_from_slice(&IpcFrame::new(exec_no_rbs.to_bytes()).encode());
+        client_input.extend_from_slice(&IpcFrame::new(exec_only_rbs.to_bytes()).encode());
+        client_input.extend_from_slice(&IpcFrame::new(exec_both_empty.to_bytes()).encode());
 
         let handle = std::thread::spawn(move || {
             let mut exec = executor;
@@ -1042,6 +1103,6 @@ mod tests {
         let resp = WorkerMessage::from_bytes(frame.payload()).unwrap_or_default();
         assert!(matches!(resp, WorkerMessage::ProgressUpdate { .. }));
 
-        let _ = std::fs::remove_dir_all(&temp_dir);
+        drop(std::fs::remove_dir_all(&temp_dir));
     }
 }

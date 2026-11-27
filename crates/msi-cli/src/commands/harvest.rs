@@ -207,13 +207,15 @@ pub fn handle_harvest_with_arch(
     };
 
     let xml = if effective_mode == "reg" {
-        let content = std::fs::read_to_string(target_path).map_err(|e| {
-            MsiError::CommandLineError(format!("Failed to read registry file '{target_path}': {e}"))
+        let content = std::fs::read_to_string(target_path).map_err(|e| MsiError::CliUsage {
+            tool: "msi harvest",
+            reason: format!("Failed to read registry file '{target_path}': {e}"),
         })?;
         let res = harvester.harvest_registry(&content, &args.group)?;
         if let Some(out_file) = effective_output {
-            std::fs::write(out_file, res.as_bytes()).map_err(|e| {
-                MsiError::CommandLineError(format!("Failed to write output to '{out_file}': {e}"))
+            std::fs::write(out_file, res.as_bytes()).map_err(|e| MsiError::CliUsage {
+                tool: "msi harvest",
+                reason: format!("Failed to write output to '{out_file}': {e}"),
             })?;
         }
         res

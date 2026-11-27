@@ -176,7 +176,7 @@ impl WixExtension for SqlExtension {
         let ca_rollback = "WixSqlExecRollback".to_string();
 
         for ca_name in [&ca_install, &ca_rollback] {
-            let _ = db.add_or_merge_record(
+            drop(db.add_or_merge_record(
                 "CustomAction",
                 Record::with_fields(vec![
                     FieldValue::String(ca_name.clone()),
@@ -184,26 +184,26 @@ impl WixExtension for SqlExtension {
                     FieldValue::String("WixSqlCA".to_string()),
                     FieldValue::String(ca_name.clone()),
                 ]),
-            );
+            ));
         }
 
-        let _ = db.add_or_merge_record(
+        drop(db.add_or_merge_record(
             "InstallExecuteSequence",
             Record::with_fields(vec![
                 FieldValue::String(ca_install),
                 FieldValue::String(String::new()),
                 FieldValue::Long(6610),
             ]),
-        );
+        ));
 
-        let _ = db.add_or_merge_record(
+        drop(db.add_or_merge_record(
             "InstallExecuteSequence",
             Record::with_fields(vec![
                 FieldValue::String(ca_rollback),
                 FieldValue::String(String::new()),
                 FieldValue::Long(6609),
             ]),
-        );
+        ));
 
         Ok(())
     }
@@ -216,14 +216,20 @@ mod tests {
 
     /// Tests `SqlExtension` constructor, traits, identifiers, and supported namespaces.
     #[test]
-    #[allow(clippy::clone_on_copy)]
-    #[allow(clippy::default_constructed_unit_structs)]
+    #[allow(
+        clippy::clone_on_copy,
+        reason = "Explicit clone preserves uniform value semantics at call site"
+    )]
+    #[allow(
+        clippy::default_constructed_unit_structs,
+        reason = "Explicit Default::default() construction matches surrounding builder/test initialization style"
+    )]
     fn test_sql_extension_id_and_namespaces() {
         let ext = SqlExtension::new();
         let ext_clone = ext;
-        let _ = ext.clone();
-        let _ = format!("{ext:?}");
-        let _ = SqlExtension::default();
+        std::hint::black_box(ext.clone());
+        drop(format!("{ext:?}"));
+        SqlExtension::default();
         assert_eq!(ext.id(), "WixSqlExtension");
         assert_eq!(ext_clone.id(), "WixSqlExtension");
         assert_eq!(ext.supported_namespaces(), &[WIX_SQL_EXTENSION_NAMESPACE]);
@@ -244,14 +250,26 @@ mod tests {
             .unwrap_or_default();
 
         assert!(tables.contains_key("WixSqlDatabase"));
-        let table = &tables["WixSqlDatabase"];
+        let table = tables.get("WixSqlDatabase").cloned().unwrap_or_default();
         assert_eq!(table.records.len(), 1);
 
-        let fields = table.records[0].fields();
-        assert_eq!(fields[0], FieldValue::String("DB1".to_string()));
-        assert_eq!(fields[1], FieldValue::String("MyServer".to_string()));
-        assert_eq!(fields[2], FieldValue::String("MyDB".to_string()));
-        assert_eq!(fields[3], FieldValue::String("cmp1".to_string()));
+        let fields = table.records.first().map_or(&[][..], |r| r.fields());
+        assert_eq!(
+            fields.first().cloned().unwrap_or_default(),
+            FieldValue::String("DB1".to_string())
+        );
+        assert_eq!(
+            fields.get(1).cloned().unwrap_or_default(),
+            FieldValue::String("MyServer".to_string())
+        );
+        assert_eq!(
+            fields.get(2).cloned().unwrap_or_default(),
+            FieldValue::String("MyDB".to_string())
+        );
+        assert_eq!(
+            fields.get(3).cloned().unwrap_or_default(),
+            FieldValue::String("cmp1".to_string())
+        );
     }
 
     /// Tests compiling `<sql:SqlDatabase>` error cases when required attributes are missing.
@@ -291,14 +309,26 @@ mod tests {
             .unwrap_or_default();
 
         assert!(tables.contains_key("WixSqlScript"));
-        let table = &tables["WixSqlScript"];
+        let table = tables.get("WixSqlScript").cloned().unwrap_or_default();
         assert_eq!(table.records.len(), 1);
 
-        let fields = table.records[0].fields();
-        assert_eq!(fields[0], FieldValue::String("S1".to_string()));
-        assert_eq!(fields[1], FieldValue::String("DB1".to_string()));
-        assert_eq!(fields[2], FieldValue::Long(1));
-        assert_eq!(fields[3], FieldValue::String("cmp1".to_string()));
+        let fields = table.records.first().map_or(&[][..], |r| r.fields());
+        assert_eq!(
+            fields.first().cloned().unwrap_or_default(),
+            FieldValue::String("S1".to_string())
+        );
+        assert_eq!(
+            fields.get(1).cloned().unwrap_or_default(),
+            FieldValue::String("DB1".to_string())
+        );
+        assert_eq!(
+            fields.get(2).cloned().unwrap_or_default(),
+            FieldValue::Long(1)
+        );
+        assert_eq!(
+            fields.get(3).cloned().unwrap_or_default(),
+            FieldValue::String("cmp1".to_string())
+        );
     }
 
     /// Tests compiling `<sql:SqlScript>` error cases when required attributes are missing.
@@ -348,7 +378,7 @@ mod tests {
         assert!(ext.link_database(&mut db).is_ok());
 
         // Add a sql database
-        let _ = db.add_or_merge_record(
+        drop(db.add_or_merge_record(
             "WixSqlDatabase",
             Record::with_fields(vec![
                 FieldValue::String("DB1".to_string()),
@@ -356,20 +386,21 @@ mod tests {
                 FieldValue::String("MyDB".to_string()),
                 FieldValue::String("cmp1".to_string()),
             ]),
-        );
+        ));
 
         assert!(ext.link_database(&mut db).is_ok());
 
         // Verify CustomActions were injected
         assert!(db.tables.contains_key("CustomAction"));
-        let ca_tbl = &db.tables["CustomAction"];
+        let ca_tbl = db.tables.get("CustomAction").cloned().unwrap_or_default();
         assert!(ca_tbl
             .iter()
-            .any(|r| r.fields()[0] == FieldValue::String("WixSqlExecInstall".to_string())));
+            .any(|r| r.fields().first().cloned().unwrap_or_default()
+                == FieldValue::String("WixSqlExecInstall".to_string())));
 
         // Test with script only (covers !has_db && !has_script false branch where has_db is false)
         let mut db_script_only = LinkedDatabase::default();
-        let _ = db_script_only.add_or_merge_record(
+        drop(db_script_only.add_or_merge_record(
             "WixSqlScript",
             Record::with_fields(vec![
                 FieldValue::String("S1".to_string()),
@@ -377,7 +408,7 @@ mod tests {
                 FieldValue::Long(1),
                 FieldValue::String("cmp1".to_string()),
             ]),
-        );
+        ));
         assert!(ext.link_database(&mut db_script_only).is_ok());
         assert!(db_script_only.tables.contains_key("CustomAction"));
     }

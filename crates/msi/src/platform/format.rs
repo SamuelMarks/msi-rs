@@ -100,7 +100,7 @@ impl Fat32Formatter {
 
         // FAT32 requires at least 65,525 clusters
         let spc = u64::from(options.sectors_per_cluster);
-        let min_sectors = 65_536 * spc + u64::from(options.reserved_sectors);
+        let min_sectors = (65_536 * spc).saturating_add(u64::from(options.reserved_sectors));
         if total_sectors < min_sectors {
             return Err(MsiError::FileSystemFormatError {
                 fs_type: "FAT32".to_string(),
@@ -112,63 +112,99 @@ impl Fat32Formatter {
 
         // Compute FAT size: total_clusters * 4 bytes / sector_size
         let usable_data_sectors = total_sectors.saturating_sub(u64::from(options.reserved_sectors));
-        let est_clusters = usable_data_sectors / spc;
-        let fat_size_bytes = est_clusters * 4;
+        let est_clusters = usable_data_sectors.checked_div(spc).unwrap_or(0);
+        let fat_size_bytes = est_clusters.saturating_mul(4);
         let fat_size_sectors = u32::try_from(fat_size_bytes.div_ceil(512)).unwrap_or(u32::MAX);
 
         let total_sectors_32 = u32::try_from(total_sectors).unwrap_or(u32::MAX);
 
         // We synthesize the first 1 MiB of filesystem (BPB + FSInfo + Backup + FATs)
-        let staging_sectors = (u64::from(options.reserved_sectors)
-            + (u64::from(options.num_fats) * u64::from(fat_size_sectors))
-            + spc)
+        let staging_sectors = u64::from(options.reserved_sectors)
+            .saturating_add(u64::from(options.num_fats).saturating_mul(u64::from(fat_size_sectors)))
+            .saturating_add(spc)
             .min(2048);
-        let image_len = usize::try_from(staging_sectors * 512).unwrap_or(1024 * 1024);
+        let image_len = usize::try_from(staging_sectors.saturating_mul(512)).unwrap_or(1024 * 1024);
         let mut image = vec![0u8; image_len];
 
         // Sector 0: Boot Sector (BPB)
         let bpb = Self::generate_bpb(total_sectors_32, fat_size_sectors, options);
-        image[0..512].copy_from_slice(&bpb);
+        crate::error::slice_copy(image.as_mut(), 0..512, &bpb);
 
         // Sector 1: FSInfo Sector
         let fsinfo = Self::generate_fsinfo(u32::try_from(est_clusters).unwrap_or(u32::MAX));
-        image[512..1024].copy_from_slice(&fsinfo);
+        crate::error::slice_copy(image.as_mut(), 512..1024, &fsinfo);
 
         // Sector 6: Backup Boot Sector
-        image[6 * 512..7 * 512].copy_from_slice(&bpb);
+        crate::error::slice_copy(image.as_mut(), 6 * 512..7 * 512, &bpb);
         // Sector 7: Backup FSInfo Sector
-        image[7 * 512..8 * 512].copy_from_slice(&fsinfo);
+        crate::error::slice_copy(image.as_mut(), 7 * 512..8 * 512, &fsinfo);
 
         // Initialize FAT1 and FAT2
         let fat1_offset = (options.reserved_sectors as usize) * 512;
-        if fat1_offset + 12 <= image.len() {
+        if fat1_offset.saturating_add(12) <= image.len() {
             // Cluster 0: Media descriptor
-            image[fat1_offset..fat1_offset + 4].copy_from_slice(&0x0FFF_FFF8u32.to_le_bytes());
+            crate::error::slice_copy(
+                image.as_mut(),
+                fat1_offset..fat1_offset.saturating_add(4),
+                &0x0FFF_FFF8u32.to_le_bytes(),
+            );
             // Cluster 1: EOF
-            image[fat1_offset + 4..fat1_offset + 8].copy_from_slice(&0x0FFF_FFFFu32.to_le_bytes());
+            crate::error::slice_copy(
+                image.as_mut(),
+                fat1_offset.saturating_add(4)..fat1_offset.saturating_add(8),
+                &0x0FFF_FFFFu32.to_le_bytes(),
+            );
             // Cluster 2: Root directory EOF
-            image[fat1_offset + 8..fat1_offset + 12].copy_from_slice(&0x0FFF_FFFFu32.to_le_bytes());
+            crate::error::slice_copy(
+                image.as_mut(),
+                fat1_offset.saturating_add(8)..fat1_offset.saturating_add(12),
+                &0x0FFF_FFFFu32.to_le_bytes(),
+            );
         }
 
-        let fat2_offset = fat1_offset + ((fat_size_sectors as usize) * 512);
-        if fat2_offset + 12 <= image.len() {
-            image[fat2_offset..fat2_offset + 4].copy_from_slice(&0x0FFF_FFF8u32.to_le_bytes());
-            image[fat2_offset + 4..fat2_offset + 8].copy_from_slice(&0x0FFF_FFFFu32.to_le_bytes());
-            image[fat2_offset + 8..fat2_offset + 12].copy_from_slice(&0x0FFF_FFFFu32.to_le_bytes());
+        let fat2_offset = fat1_offset.saturating_add((fat_size_sectors as usize) * 512);
+        if fat2_offset.saturating_add(12) <= image.len() {
+            crate::error::slice_copy(
+                image.as_mut(),
+                fat2_offset..fat2_offset.saturating_add(4),
+                &0x0FFF_FFF8u32.to_le_bytes(),
+            );
+            crate::error::slice_copy(
+                image.as_mut(),
+                fat2_offset.saturating_add(4)..fat2_offset.saturating_add(8),
+                &0x0FFF_FFFFu32.to_le_bytes(),
+            );
+            crate::error::slice_copy(
+                image.as_mut(),
+                fat2_offset.saturating_add(8)..fat2_offset.saturating_add(12),
+                &0x0FFF_FFFFu32.to_le_bytes(),
+            );
         }
 
         // Initialize root directory cluster (Cluster 2) with volume label entry
-        let root_dir_offset = ((options.reserved_sectors as usize)
-            + ((options.num_fats as usize) * (fat_size_sectors as usize)))
-            * 512;
-        if root_dir_offset + 32 <= image.len() && !options.volume_label.is_empty() {
+        let root_dir_offset = (options.reserved_sectors as usize)
+            .saturating_add((options.num_fats as usize).saturating_mul(fat_size_sectors as usize))
+            .saturating_mul(512);
+        if root_dir_offset.saturating_add(32) <= image.len() && !options.volume_label.is_empty() {
             let mut label_entry = [0u8; 32];
             let mut label_bytes = [b' '; 11];
             let copy_len = options.volume_label.len().min(11);
-            label_bytes[..copy_len].copy_from_slice(&options.volume_label.as_bytes()[..copy_len]);
+            crate::error::slice_copy(
+                label_bytes.as_mut(),
+                ..copy_len,
+                options
+                    .volume_label
+                    .as_bytes()
+                    .get(..copy_len)
+                    .unwrap_or_default(),
+            );
             label_entry[0..11].copy_from_slice(&label_bytes);
             label_entry[11] = 0x08; // ATTR_VOLUME_ID
-            image[root_dir_offset..root_dir_offset + 32].copy_from_slice(&label_entry);
+            crate::error::slice_copy(
+                image.as_mut(),
+                root_dir_offset..root_dir_offset.saturating_add(32),
+                &label_entry,
+            );
         }
 
         Ok(image)
@@ -201,7 +237,7 @@ impl Fat32Formatter {
         }
 
         let fat1_offset = (reserved_sectors as usize) * 512;
-        let fat2_offset = fat1_offset + ((fat_size_sectors as usize) * 512);
+        let fat2_offset = fat1_offset.saturating_add((fat_size_sectors as usize) * 512);
 
         for (i, &cluster) in clusters.iter().enumerate() {
             if cluster < 2 {
@@ -211,23 +247,34 @@ impl Fat32Formatter {
                 });
             }
 
-            let next_val: u32 = if i + 1 < clusters.len() {
-                clusters[i + 1]
+            let next_val: u32 = if i.saturating_add(1) < clusters.len() {
+                clusters
+                    .get(i.saturating_add(1))
+                    .copied()
+                    .unwrap_or_default()
             } else {
                 0x0FFF_FFFF // EOF marker
             };
 
             let entry_offset = (cluster as usize) * 4;
-            if fat2_offset + entry_offset + 4 > image.len() {
+            if fat2_offset.saturating_add(entry_offset).saturating_add(4) > image.len() {
                 return Err(MsiError::FileSystemFormatError {
                     fs_type: "FAT32".to_string(),
                     reason: format!("cluster index {cluster} exceeds image buffer"),
                 });
             }
-            image[fat1_offset + entry_offset..fat1_offset + entry_offset + 4]
-                .copy_from_slice(&next_val.to_le_bytes());
-            image[fat2_offset + entry_offset..fat2_offset + entry_offset + 4]
-                .copy_from_slice(&next_val.to_le_bytes());
+            crate::error::slice_copy(
+                image,
+                fat1_offset.saturating_add(entry_offset)
+                    ..fat1_offset.saturating_add(entry_offset).saturating_add(4),
+                &next_val.to_le_bytes(),
+            );
+            crate::error::slice_copy(
+                image,
+                fat2_offset.saturating_add(entry_offset)
+                    ..fat2_offset.saturating_add(entry_offset).saturating_add(4),
+                &next_val.to_le_bytes(),
+            );
         }
 
         Ok(())
@@ -294,7 +341,15 @@ impl Fat32Formatter {
         // Volume label (11 bytes space padded)
         let mut label_bytes = [b' '; 11];
         let copy_len = options.volume_label.len().min(11);
-        label_bytes[..copy_len].copy_from_slice(&options.volume_label.as_bytes()[..copy_len]);
+        crate::error::slice_copy(
+            label_bytes.as_mut(),
+            ..copy_len,
+            options
+                .volume_label
+                .as_bytes()
+                .get(..copy_len)
+                .unwrap_or_default(),
+        );
         bpb[71..82].copy_from_slice(&label_bytes);
 
         // Filesystem type: "FAT32   "
@@ -418,14 +473,18 @@ impl NtfsFormatter {
 
         // Sector 0: Boot sector
         let boot = Self::generate_boot_sector(total_sectors, volume_serial);
-        image[0..512].copy_from_slice(&boot);
+        crate::error::slice_copy(image.as_mut(), 0..512, &boot);
 
         // Cluster 4 (offset 16,384 bytes): $MFT File Records (each 1024 bytes)
-        let mft_offset = 4 * 4096;
+        let mft_offset = 4_usize * 4096;
         for record_idx in 0..16u32 {
-            let record_start = mft_offset + (record_idx as usize * 1024);
+            let record_start = mft_offset.saturating_add(record_idx as usize * 1024);
             let rec = Self::generate_file_record(record_idx, volume_label);
-            image[record_start..record_start + 1024].copy_from_slice(&rec);
+            crate::error::slice_copy(
+                image.as_mut(),
+                record_start..record_start.saturating_add(1024),
+                &rec,
+            );
         }
 
         Ok(image)
@@ -469,7 +528,11 @@ impl NtfsFormatter {
         if record_idx == 3 && !volume_label.is_empty() {
             let label_bytes = volume_label.as_bytes();
             let copy_len = label_bytes.len().min(64);
-            rec[56..56 + copy_len].copy_from_slice(&label_bytes[..copy_len]);
+            crate::error::slice_copy(
+                rec.as_mut(),
+                56..copy_len.saturating_add(56),
+                label_bytes.get(..copy_len).unwrap_or_default(),
+            );
         }
 
         rec
@@ -554,38 +617,65 @@ impl Ext4Formatter {
 
         // Block 0 (bytes 1024..2048): Superblock
         let sb = Self::generate_superblock(block_count, volume_uuid);
-        image[1024..2048].copy_from_slice(&sb);
+        crate::error::slice_copy(image.as_mut(), 1024..2048, &sb);
         // Write volume label in superblock at offset 120 (byte 1144)
         if !volume_label.is_empty() {
             let copy_len = volume_label.len().min(16);
-            image[1024 + 120..1024 + 120 + copy_len]
-                .copy_from_slice(&volume_label.as_bytes()[..copy_len]);
+            crate::error::slice_copy(
+                image.as_mut(),
+                1144..1144_usize.saturating_add(copy_len),
+                volume_label.as_bytes().get(..copy_len).unwrap_or_default(),
+            );
         }
 
         // Block 1 (offset 4096..8192): Block Group Descriptor Table
         let bg_desc = Self::generate_group_descriptor();
-        image[4096..4096 + 64].copy_from_slice(&bg_desc);
+        crate::error::slice_copy(image.as_mut(), 4096..4096 + 64, &bg_desc);
 
         // Block 2 (offset 8192..12288): Block Bitmap (mark blocks 0..10 allocated)
-        image[8192] = 0xFF; // blocks 0..7
-        image[8193] = 0x07; // blocks 8..10
+        crate::error::slice_set(image.as_mut(), 8192, 0xFF); // blocks 0..7
+        crate::error::slice_set(image.as_mut(), 8193, 0x07); // blocks 8..10
 
         // Block 3 (offset 12288..16384): Inode Bitmap (mark inodes 1..11 allocated)
-        image[12288] = 0xFF; // inodes 1..8
-        image[12289] = 0x07; // inodes 9..11
+        crate::error::slice_set(image.as_mut(), 12288, 0xFF); // inodes 1..8
+        crate::error::slice_set(image.as_mut(), 12289, 0x07); // inodes 9..11
 
         // Block 4 (offset 16384): Inode Table
         // Inode 2: Root directory (offset 16384 + 256 = 16640)
         let root_inode_offset = 16384 + 256;
-        image[root_inode_offset..root_inode_offset + 2].copy_from_slice(&0x41EDu16.to_le_bytes()); // mode: dir + 0755
-        image[root_inode_offset + 4..root_inode_offset + 8].copy_from_slice(&4096u32.to_le_bytes()); // size: 4096
-        image[root_inode_offset + 26..root_inode_offset + 28].copy_from_slice(&3u16.to_le_bytes()); // links: 3
+        crate::error::slice_copy(
+            image.as_mut(),
+            root_inode_offset..root_inode_offset + 2,
+            &0x41EDu16.to_le_bytes(),
+        ); // mode: dir + 0755
+        crate::error::slice_copy(
+            image.as_mut(),
+            root_inode_offset + 4..root_inode_offset + 8,
+            &4096u32.to_le_bytes(),
+        ); // size: 4096
+        crate::error::slice_copy(
+            image.as_mut(),
+            root_inode_offset + 26..root_inode_offset + 28,
+            &3u16.to_le_bytes(),
+        ); // links: 3
 
         // Inode 11: lost+found (offset 16384 + 256 * 10 = 18944)
         let lost_inode_offset = 16384 + (256 * 10);
-        image[lost_inode_offset..lost_inode_offset + 2].copy_from_slice(&0x41C0u16.to_le_bytes()); // mode: dir + 0700
-        image[lost_inode_offset + 4..lost_inode_offset + 8].copy_from_slice(&4096u32.to_le_bytes());
-        image[lost_inode_offset + 26..lost_inode_offset + 28].copy_from_slice(&2u16.to_le_bytes());
+        crate::error::slice_copy(
+            image.as_mut(),
+            lost_inode_offset..lost_inode_offset + 2,
+            &0x41C0u16.to_le_bytes(),
+        ); // mode: dir + 0700
+        crate::error::slice_copy(
+            image.as_mut(),
+            lost_inode_offset + 4..lost_inode_offset + 8,
+            &4096u32.to_le_bytes(),
+        );
+        crate::error::slice_copy(
+            image.as_mut(),
+            lost_inode_offset + 26..lost_inode_offset + 28,
+            &2u16.to_le_bytes(),
+        );
 
         Ok(image)
     }
@@ -704,7 +794,9 @@ impl FileSystemVerifier {
         }
 
         // Check boot signature 0xAA55
-        if buffer[510] != 0x55 || buffer[511] != 0xAA {
+        if buffer.get(510).copied().unwrap_or_default() != 0x55
+            || buffer.get(511).copied().unwrap_or_default() != 0xAA
+        {
             return Err(MsiError::FileSystemFormatError {
                 fs_type: "FAT32".to_string(),
                 reason: "invalid boot sector signature, expected 0x55AA".to_string(),
@@ -712,7 +804,7 @@ impl FileSystemVerifier {
         }
 
         // Check FAT32 string identifier at offset 82..90
-        if &buffer[82..90] != b"FAT32   " {
+        if buffer.get(82..90).unwrap_or_default() != b"FAT32   " {
             return Err(MsiError::FileSystemFormatError {
                 fs_type: "FAT32".to_string(),
                 reason: "missing FAT32 type string in BPB".to_string(),
@@ -720,7 +812,7 @@ impl FileSystemVerifier {
         }
 
         // Check FSInfo lead signature
-        if buffer[512..516] != 0x4161_5252u32.to_le_bytes() {
+        if buffer.get(512..516).unwrap_or_default() != 0x4161_5252u32.to_le_bytes() {
             return Err(MsiError::FileSystemFormatError {
                 fs_type: "FAT32".to_string(),
                 reason: "corrupt FSInfo lead signature".to_string(),
@@ -747,14 +839,16 @@ impl FileSystemVerifier {
             });
         }
 
-        if &buffer[3..11] != b"NTFS    " {
+        if buffer.get(3..11).unwrap_or_default() != b"NTFS    " {
             return Err(MsiError::FileSystemFormatError {
                 fs_type: "NTFS".to_string(),
                 reason: "invalid NTFS OEM identifier".to_string(),
             });
         }
 
-        if buffer[510] != 0x55 || buffer[511] != 0xAA {
+        if buffer.get(510).copied().unwrap_or_default() != 0x55
+            || buffer.get(511).copied().unwrap_or_default() != 0xAA
+        {
             return Err(MsiError::FileSystemFormatError {
                 fs_type: "NTFS".to_string(),
                 reason: "invalid boot sector signature, expected 0x55AA".to_string(),
@@ -764,7 +858,7 @@ impl FileSystemVerifier {
         // If buffer includes cluster 4 ($MFT), check FILE record signature
         if buffer.len() >= (4 * 4096) + 4 {
             let mft_start = 4 * 4096;
-            if &buffer[mft_start..mft_start + 4] != b"FILE" {
+            if buffer.get(mft_start..mft_start + 4).unwrap_or_default() != b"FILE" {
                 return Err(MsiError::FileSystemFormatError {
                     fs_type: "NTFS".to_string(),
                     reason: "corrupt $MFT record 0 FILE signature".to_string(),
@@ -794,7 +888,10 @@ impl FileSystemVerifier {
             });
         }
 
-        let magic = u16::from_le_bytes([buffer[sb_offset + 56], buffer[sb_offset + 57]]);
+        let magic = u16::from_le_bytes([
+            buffer.get(sb_offset + 56).copied().unwrap_or_default(),
+            buffer.get(sb_offset + 57).copied().unwrap_or_default(),
+        ]);
         if magic != 0xEF53 {
             return Err(MsiError::FileSystemFormatError {
                 fs_type: "ext4".to_string(),
@@ -804,8 +901,7 @@ impl FileSystemVerifier {
 
         // If buffer includes block 1 (group descriptor table), verify block bitmap location
         if buffer.len() >= 4096 + 4 {
-            let block_bitmap =
-                u32::from_le_bytes([buffer[4096], buffer[4097], buffer[4098], buffer[4099]]);
+            let block_bitmap = crate::error::read_u32_le(buffer, 4096);
             if block_bitmap != 2 {
                 return Err(MsiError::FileSystemFormatError {
                     fs_type: "ext4".to_string(),
@@ -835,7 +931,9 @@ impl FileSystemVerifier {
             });
         }
 
-        let magic = &buffer[sb_offset + 64..sb_offset + 72];
+        let magic = buffer
+            .get(sb_offset + 64..sb_offset + 72)
+            .unwrap_or_default();
         if magic != b"_BHRfS_M" {
             return Err(MsiError::FileSystemFormatError {
                 fs_type: "Btrfs".to_string(),
@@ -863,7 +961,7 @@ impl FileSystemVerifier {
             });
         }
 
-        if &buffer[0..4] != b"XFSB" {
+        if buffer.get(0..4).unwrap_or_default() != b"XFSB" {
             return Err(MsiError::FileSystemFormatError {
                 fs_type: "XFS".to_string(),
                 reason: "invalid XFS magic signature".to_string(),
@@ -906,7 +1004,6 @@ mod tests {
         assert!(
             Fat32Formatter::format_filesystem(total_sectors, 512, &large_reserved_opts).is_ok()
         );
-        #[allow(clippy::redundant_clone)]
         let mut options_no_label = options.clone();
         options_no_label.volume_label = String::new();
         assert!(Fat32Formatter::format_filesystem(total_sectors, 512, &options_no_label).is_ok());
@@ -922,20 +1019,20 @@ mod tests {
         assert!(FileSystemVerifier::verify(FileSystemKind::Fat32, &[0u8; 100]).is_err());
 
         let mut bad_sig = image.clone();
-        bad_sig[510] = 0;
+        crate::error::slice_set(bad_sig.as_mut(), 510, 0);
         assert!(FileSystemVerifier::verify(FileSystemKind::Fat32, &bad_sig).is_err());
 
         let mut bad_sig2 = image.clone();
-        bad_sig2[510] = 0x55;
-        bad_sig2[511] = 0x00;
+        crate::error::slice_set(bad_sig2.as_mut(), 510, 0x55);
+        crate::error::slice_set(bad_sig2.as_mut(), 511, 0x00);
         assert!(FileSystemVerifier::verify(FileSystemKind::Fat32, &bad_sig2).is_err());
 
         let mut bad_type = image.clone();
-        bad_type[82..90].copy_from_slice(b"NOTFAT32");
+        crate::error::slice_copy(bad_type.as_mut(), 82..90, b"NOTFAT32");
         assert!(FileSystemVerifier::verify(FileSystemKind::Fat32, &bad_type).is_err());
 
         let mut bad_fsinfo = image.clone();
-        bad_fsinfo[512..516].copy_from_slice(&[0; 4]);
+        crate::error::slice_copy(bad_fsinfo.as_mut(), 512..516, &[0; 4]);
         assert!(FileSystemVerifier::verify(FileSystemKind::Fat32, &bad_fsinfo).is_err());
 
         // Test cluster chaining
@@ -999,8 +1096,8 @@ mod tests {
 
         // Corrupt $MFT FILE signature
         let mut bad_mft = ntfs_image;
-        let mft_offset = 4 * 4096;
-        bad_mft[mft_offset..mft_offset + 4].copy_from_slice(b"BAAD");
+        let mft_offset = 4_usize * 4096;
+        crate::error::slice_copy(bad_mft.as_mut(), mft_offset..mft_offset + 4, b"BAAD");
         assert!(FileSystemVerifier::verify(FileSystemKind::Ntfs, &bad_mft).is_err());
     }
 
@@ -1009,7 +1106,7 @@ mod tests {
     fn test_ext4_format_and_verify() {
         let mut buffer = vec![0u8; 2048];
         let sb = Ext4Formatter::generate_superblock(26_214_400, [0xEE; 16]);
-        buffer[1024..2048].copy_from_slice(&sb);
+        crate::error::slice_copy(buffer.as_mut(), 1024..2048, &sb);
 
         assert!(FileSystemVerifier::verify(FileSystemKind::Ext4, &buffer).is_ok());
 
@@ -1031,12 +1128,12 @@ mod tests {
         assert!(FileSystemVerifier::verify(FileSystemKind::Ext4, &[0u8; 100]).is_err());
 
         // Corrupt magic
-        buffer[1024 + 56] = 0x00;
+        crate::error::slice_set(buffer.as_mut(), 1024 + 56, 0x00);
         assert!(FileSystemVerifier::verify(FileSystemKind::Ext4, &buffer).is_err());
 
         // Corrupt block group descriptor block bitmap pointer
         let mut bad_bg = ext4_image;
-        bad_bg[4096] = 0x99;
+        crate::error::slice_set(bad_bg.as_mut(), 4096, 0x99);
         assert!(FileSystemVerifier::verify(FileSystemKind::Ext4, &bad_bg).is_err());
     }
 
@@ -1044,23 +1141,23 @@ mod tests {
     #[test]
     fn test_btrfs_and_xfs_verify() {
         let mut btrfs_buf = vec![0u8; 65536 + 128];
-        btrfs_buf[65536 + 64..65536 + 72].copy_from_slice(b"_BHRfS_M");
+        crate::error::slice_copy(btrfs_buf.as_mut(), 65536 + 64..65536 + 72, b"_BHRfS_M");
         assert!(FileSystemVerifier::verify(FileSystemKind::Btrfs, &btrfs_buf).is_ok());
 
         // Buffer too small (< 65536 + 64)
         assert!(FileSystemVerifier::verify(FileSystemKind::Btrfs, &[0u8; 100]).is_err());
 
-        btrfs_buf[65536 + 64] = 0;
+        crate::error::slice_set(btrfs_buf.as_mut(), 65536 + 64, 0);
         assert!(FileSystemVerifier::verify(FileSystemKind::Btrfs, &btrfs_buf).is_err());
 
         let mut xfs_buf = vec![0u8; 512];
-        xfs_buf[0..4].copy_from_slice(b"XFSB");
+        crate::error::slice_copy(xfs_buf.as_mut(), 0..4, b"XFSB");
         assert!(FileSystemVerifier::verify(FileSystemKind::Xfs, &xfs_buf).is_ok());
 
         // Buffer too small (< 512)
         assert!(FileSystemVerifier::verify(FileSystemKind::Xfs, &[0u8; 100]).is_err());
 
-        xfs_buf[0] = 0;
+        crate::error::slice_set(xfs_buf.as_mut(), 0, 0);
         assert!(FileSystemVerifier::verify(FileSystemKind::Xfs, &xfs_buf).is_err());
     }
 

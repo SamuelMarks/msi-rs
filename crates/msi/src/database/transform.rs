@@ -8,10 +8,10 @@ use crate::cfb::directory::StorageClsid;
 use crate::cfb::header::CfbVersion;
 use crate::cfb::reader::CfbReader;
 use crate::cfb::writer::CfbWriter;
+use crate::database::memory::LinkedDatabase;
 use crate::database::summary_info::SummaryInfo;
 use crate::database::tables::record::{FieldValue, Record};
 use crate::error::Result;
-use crate::wix::LinkedDatabase;
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write;
 
@@ -88,6 +88,20 @@ impl DatabaseTransform {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Returns strongly-typed [`crate::database::tables::TransformValidationFlags`] from the lower 16 validation bits.
+    ///
+    /// # Returns
+    ///
+    /// [`crate::database::tables::TransformValidationFlags`].
+    #[must_use]
+    pub const fn typed_validation_flags(
+        &self,
+    ) -> crate::database::tables::TransformValidationFlags {
+        let b = self.validation_flags.to_le_bytes();
+        let low16 = u16::from_le_bytes([b[0], b[1]]);
+        crate::database::tables::TransformValidationFlags::from_bits_retain(low16)
     }
 
     /// Computes the difference between a baseline database and an updated database.
@@ -199,14 +213,18 @@ impl DatabaseTransform {
 
         if let Some(rev) = &self.summary_info.rev_number {
             let parts: Vec<&str> = rev.split(';').collect();
-            let baseline_part = parts[0];
+            let baseline_part = parts.first().copied().unwrap_or_default();
             let baseline_product_code = if baseline_part.len() >= 38 {
                 &baseline_part[0..38]
             } else {
                 ""
             };
 
-            let upgrade_code = if parts.len() > 2 { parts[2] } else { "" };
+            let upgrade_code = if parts.len() > 2 {
+                parts.get(2).copied().unwrap_or_default()
+            } else {
+                ""
+            };
 
             let get_prop = |name: &str| -> Option<String> {
                 db.tables.get("Property").and_then(|rows| {
@@ -326,9 +344,10 @@ impl DatabaseTransform {
     pub fn populate_transform_view(&self, db: &mut LinkedDatabase) -> Result<()> {
         self.validate(db)?;
         if db.catalog.get_table("_TransformView").is_none() {
-            let _ = db
-                .catalog
-                .add_table(crate::database::sql::executor::transform_view_schema());
+            drop(
+                db.catalog
+                    .add_table(crate::database::sql::executor::transform_view_schema()),
+            );
         }
 
         let view_rows = db.tables.entry("_TransformView".to_string()).or_default();
@@ -419,7 +438,7 @@ impl DatabaseTransform {
 
         // Write summary info stream
         let summary_bytes = self.summary_info.to_bytes();
-        let _ = writer.add_stream("\u{0005}SummaryInformation", &summary_bytes);
+        writer.add_stream("\u{0005}SummaryInformation", &summary_bytes)?;
 
         // Write _TransformView descriptor
         let mut view_content = String::new();
@@ -432,9 +451,9 @@ impl DatabaseTransform {
                 "MODIFY"
             };
             let count = tt.operations.len();
-            let _ = writeln!(view_content, "{table_name}\t{status}\t{count}");
+            std::hint::black_box(writeln!(view_content, "{table_name}\t{status}\t{count}").is_ok());
         }
-        let _ = writer.add_stream("_TransformView", view_content.as_bytes());
+        writer.add_stream("_TransformView", view_content.as_bytes())?;
 
         // Write embedded stream changes
         for (name, data) in &self.stream_changes {
@@ -476,9 +495,9 @@ impl DatabaseTransform {
             for line in view_str.lines() {
                 let parts: Vec<&str> = line.split('\t').collect();
                 if parts.len() >= 2 {
-                    let table_name = parts[0].to_string();
-                    let is_added = parts[1] == "CREATE";
-                    let is_dropped = parts[1] == "DROP";
+                    let table_name = crate::error::slice_get(&parts, 0)?.to_string();
+                    let is_added = parts.get(1).copied().unwrap_or_default() == "CREATE";
+                    let is_dropped = parts.get(1).copied().unwrap_or_default() == "DROP";
                     transform.tables.insert(
                         table_name.clone(),
                         TableTransform {
@@ -647,7 +666,6 @@ mod tests {
             key: row.clone(),
             updated: row,
         };
-        #[allow(clippy::redundant_clone)]
         let op_cloned = op_ins.clone();
         assert_eq!(op_cloned, op_ins);
         assert_ne!(op_ins, op_del);
@@ -655,7 +673,6 @@ mod tests {
         assert!(format!("{op_ins:?}").contains("Insert"), "format check");
 
         let tt_default = TableTransform::default();
-        #[allow(clippy::redundant_clone)]
         let tt_cloned = tt_default.clone();
         assert_eq!(tt_cloned, tt_default);
         let tt_dbg = format!("{tt_default:?}");
@@ -664,7 +681,6 @@ mod tests {
         let dt_new = DatabaseTransform::new();
         let dt_default = DatabaseTransform::default();
         assert_eq!(dt_new, dt_default);
-        #[allow(clippy::redundant_clone)]
         let dt_cloned = dt_new.clone();
         assert_eq!(dt_cloned, dt_default);
         let dt_dbg = format!("{dt_new:?}");
@@ -727,14 +743,25 @@ mod tests {
                 assert!(transform.tables.contains_key("Property"));
                 assert!(transform.tables.contains_key("Feature"));
 
-                let prop_trans = &transform.tables["Property"];
+                let prop_trans = transform
+                    .tables
+                    .get("Property")
+                    .cloned()
+                    .unwrap_or_default();
                 assert_eq!(prop_trans.operations.len(), 2); // 1 Modify, 1 Insert
 
                 // Apply transform to db1
                 let mut db1_transformed = db1.clone();
                 assert!(transform.apply(&mut db1_transformed).is_ok());
 
-                assert_eq!(db1_transformed.tables["Property"], db2.tables["Property"]);
+                assert_eq!(
+                    db1_transformed
+                        .tables
+                        .get("Property")
+                        .cloned()
+                        .unwrap_or_default(),
+                    db2.tables.get("Property").cloned().unwrap_or_default()
+                );
                 assert!(db1_transformed.tables.contains_key("Feature"));
 
                 // Roundtrip serialization
@@ -789,7 +816,14 @@ mod tests {
             if let Ok(transform) = res {
                 assert!(ok);
                 assert_eq!(transform.tables.len(), 1);
-                assert!(transform.tables["Property"].is_dropped);
+                assert!(
+                    transform
+                        .tables
+                        .get("Property")
+                        .cloned()
+                        .unwrap_or_default()
+                        .is_dropped
+                );
 
                 let mut db1_mut = db1.clone();
                 assert!(transform.apply(&mut db1_mut).is_ok());
@@ -854,11 +888,15 @@ mod tests {
                 assert!(transform.tables.contains_key("AddedTable"));
                 assert!(!transform.tables.contains_key("Component"));
 
-                let prop_trans = &transform.tables["Property"];
+                let prop_trans = transform
+                    .tables
+                    .get("Property")
+                    .cloned()
+                    .unwrap_or_default();
                 assert_eq!(prop_trans.operations.len(), 1);
                 assert_eq!(
-                    std::mem::discriminant(&prop_trans.operations[0]),
-                    std::mem::discriminant(&RowOperation::Delete(Record::new()))
+                    prop_trans.operations.first().map(std::mem::discriminant),
+                    Some(std::mem::discriminant(&RowOperation::Delete(Record::new())))
                 );
             } else {
                 assert!(!ok);
@@ -929,10 +967,16 @@ mod tests {
         assert!(transform.apply(&mut db).is_ok());
 
         assert!(db.tables.contains_key("Added"));
-        assert_eq!(db.tables["Added"].len(), 1);
+        assert_eq!(db.tables.get("Added").cloned().unwrap_or_default().len(), 1);
 
-        assert_eq!(db.tables["Property"].len(), 1);
-        assert_eq!(db.tables["Property"][0], r2_updated);
+        assert_eq!(
+            db.tables.get("Property").cloned().unwrap_or_default().len(),
+            1
+        );
+        assert_eq!(
+            db.tables.get("Property").and_then(|rows| rows.first()),
+            Some(&r2_updated)
+        );
     }
 
     /// Tests serialization and deserialization of transforms across all statuses, stream changes, and error conditions.
@@ -988,10 +1032,26 @@ mod tests {
                 assert_eq!(
                     restored_res.as_ref().map(|r| (
                         r.tables.len(),
-                        r.tables["CreatedTable"].is_added,
-                        r.tables["DroppedTable"].is_dropped,
-                        r.tables["ModifiedTable"].is_added,
-                        r.tables["ModifiedTable"].is_dropped,
+                        r.tables
+                            .get("CreatedTable")
+                            .cloned()
+                            .unwrap_or_default()
+                            .is_added,
+                        r.tables
+                            .get("DroppedTable")
+                            .cloned()
+                            .unwrap_or_default()
+                            .is_dropped,
+                        r.tables
+                            .get("ModifiedTable")
+                            .cloned()
+                            .unwrap_or_default()
+                            .is_added,
+                        r.tables
+                            .get("ModifiedTable")
+                            .cloned()
+                            .unwrap_or_default()
+                            .is_dropped,
                     )),
                     Ok((3, true, true, false, false))
                 );
@@ -1002,14 +1062,18 @@ mod tests {
 
         // CFB without _TransformView stream (exercises Err branch of reader.read_stream)
         let mut writer_no_view = CfbWriter::new(CfbVersion::V3);
-        let _ = writer_no_view.add_stream("\u{0005}SummaryInformation", &[]);
+        drop(writer_no_view.add_stream("\u{0005}SummaryInformation", &[]));
         let cfb_no_view = writer_no_view.build();
         let parsed_no_view = DatabaseTransform::from_bytes(&cfb_no_view);
         assert_eq!(
             parsed_no_view.as_ref().map(|p| p.tables.is_empty()),
             Ok(true)
         );
+    }
 
+    /// Tests malformed, duplicate, and partial `_TransformView` / `\x05SummaryInformation` CFB streams.
+    #[test]
+    fn test_transform_malformed_streams_and_duplicate_entries() {
         // Error path in to_bytes: duplicate stream name triggers DuplicateDirectoryEntry
         let mut bad_transform = DatabaseTransform::new();
         bad_transform
@@ -1023,152 +1087,36 @@ mod tests {
         // Valid CFB without SummaryInformation and with single-column / DROP _TransformView lines
         let mut writer = CfbWriter::new(CfbVersion::V3);
         let view_content = "SinglePartLine\nDropTable\tDROP\t0\n";
-        let _ = writer.add_stream("_TransformView", view_content.as_bytes());
+        drop(writer.add_stream("_TransformView", view_content.as_bytes()));
         let empty_cfb = writer.build();
         let parsed_res = DatabaseTransform::from_bytes(&empty_cfb);
         assert_eq!(
-            parsed_res
-                .as_ref()
-                .map(|p| (p.tables.len(), p.tables["DropTable"].is_dropped)),
+            parsed_res.as_ref().map(|p| (
+                p.tables.len(),
+                p.tables
+                    .get("DropTable")
+                    .cloned()
+                    .unwrap_or_default()
+                    .is_dropped
+            )),
             Ok((1, true))
         );
 
         // CFB with corrupted SummaryInformation and invalid UTF-8 _TransformView
         let mut writer2 = CfbWriter::new(CfbVersion::V3);
-        let _ = writer2.add_stream("\u{0005}SummaryInformation", b"corrupted summary");
-        let _ = writer2.add_stream("_TransformView", &[0xFF, 0xFE, 0xFD]);
+        drop(writer2.add_stream("\u{0005}SummaryInformation", b"corrupted summary"));
+        drop(writer2.add_stream("_TransformView", &[0xFF, 0xFE, 0xFD]));
         let cfb2 = writer2.build();
         let parsed2 = DatabaseTransform::from_bytes(&cfb2);
         let err = parsed2.err().unwrap_or_default();
         assert!(err.to_string().contains("not valid UTF-8"));
     }
 
-    /// Tests primary key matching across schema presence, column types (Short, Long, String, Null), and composites.
-    #[test]
-    #[allow(clippy::too_many_lines)]
-    fn test_rows_primary_keys_match_all_branches() {
+    /// Verifies composite primary key matching across multi-column `TableSchema` definitions.
+    fn assert_composite_primary_key_matching() {
         use crate::database::column::{ColumnDef, DataType};
         use crate::database::TableSchema;
 
-        let mut r_short1 = Record::new();
-        r_short1.push(FieldValue::Short(10));
-        let mut r_short1_dup = Record::new();
-        r_short1_dup.push(FieldValue::Short(10));
-        let mut r_short2 = Record::new();
-        r_short2.push(FieldValue::Short(20));
-
-        let mut r_long1 = Record::new();
-        r_long1.push(FieldValue::Long(100));
-        let mut r_long2 = Record::new();
-        r_long2.push(FieldValue::Long(200));
-
-        let mut r_str1 = Record::new();
-        r_str1.push(FieldValue::String("Alpha".to_string()));
-        let mut r_str2 = Record::new();
-        r_str2.push(FieldValue::String("Beta".to_string()));
-
-        let mut r_null1 = Record::new();
-        r_null1.push(FieldValue::Null);
-        let mut r_null2 = Record::new();
-        r_null2.push(FieldValue::Null);
-
-        // 1. Schema is None
-        assert!(rows_primary_keys_match(&r_short1, &r_short1_dup, None));
-        assert!(!rows_primary_keys_match(&r_short1, &r_short2, None));
-
-        // 2. Schema has no primary key columns
-        let schema_no_pk = TableSchema {
-            name: "NoPk".to_string(),
-            columns: vec![ColumnDef::new("Col", DataType::Short)],
-        };
-        assert!(rows_primary_keys_match(
-            &r_short1,
-            &r_short1_dup,
-            Some(&schema_no_pk)
-        ));
-        assert!(!rows_primary_keys_match(
-            &r_short1,
-            &r_short2,
-            Some(&schema_no_pk)
-        ));
-
-        // 3. Schema with Short primary key
-        let mut col_short = ColumnDef::new("Id", DataType::Short);
-        col_short.primary_key = true;
-        let schema_short = TableSchema {
-            name: "ShortPk".to_string(),
-            columns: vec![col_short],
-        };
-        assert!(rows_primary_keys_match(
-            &r_short1,
-            &r_short1_dup,
-            Some(&schema_short)
-        ));
-        assert!(!rows_primary_keys_match(
-            &r_short1,
-            &r_short2,
-            Some(&schema_short)
-        ));
-
-        // 4. Schema with Long primary key
-        let mut col_long = ColumnDef::new("Id", DataType::Long);
-        col_long.primary_key = true;
-        let schema_long = TableSchema {
-            name: "LongPk".to_string(),
-            columns: vec![col_long],
-        };
-        assert!(rows_primary_keys_match(
-            &r_long1,
-            &r_long1,
-            Some(&schema_long)
-        ));
-        assert!(!rows_primary_keys_match(
-            &r_long1,
-            &r_long2,
-            Some(&schema_long)
-        ));
-
-        // 5. Schema with String primary key
-        let mut col_str = ColumnDef::new("Id", DataType::String { max_len: 32 });
-        col_str.primary_key = true;
-        let schema_str = TableSchema {
-            name: "StrPk".to_string(),
-            columns: vec![col_str],
-        };
-        assert!(rows_primary_keys_match(&r_str1, &r_str1, Some(&schema_str)));
-        assert!(!rows_primary_keys_match(
-            &r_str1,
-            &r_str2,
-            Some(&schema_str)
-        ));
-
-        // 6. Null primary key
-        assert!(rows_primary_keys_match(
-            &r_null1,
-            &r_null2,
-            Some(&schema_str)
-        ));
-
-        // 7. Mismatched / unhandled types (_ => false)
-        assert!(!rows_primary_keys_match(
-            &r_short1,
-            &r_long1,
-            Some(&schema_short)
-        ));
-        assert!(!rows_primary_keys_match(
-            &r_short1,
-            &r_null1,
-            Some(&schema_short)
-        ));
-
-        let empty_row = Record::new();
-        assert!(!rows_primary_keys_match(
-            &empty_row,
-            &r_short1,
-            Some(&schema_short)
-        ));
-
-        // 8. Composite primary key
         let mut col1 = ColumnDef::new("Part1", DataType::String { max_len: 16 });
         col1.primary_key = true;
         let mut col2 = ColumnDef::new("Part2", DataType::Short);
@@ -1178,21 +1126,22 @@ mod tests {
             columns: vec![col1, col2],
         };
 
-        let mut comp1 = Record::new();
-        comp1.push(FieldValue::String("KeyA".to_string()));
-        comp1.push(FieldValue::Short(1));
-
-        let mut comp1_dup = Record::new();
-        comp1_dup.push(FieldValue::String("KeyA".to_string()));
-        comp1_dup.push(FieldValue::Short(1));
-
-        let mut comp2_diff_second = Record::new();
-        comp2_diff_second.push(FieldValue::String("KeyA".to_string()));
-        comp2_diff_second.push(FieldValue::Short(2));
-
-        let mut comp3_diff_first = Record::new();
-        comp3_diff_first.push(FieldValue::String("KeyB".to_string()));
-        comp3_diff_first.push(FieldValue::Short(1));
+        let comp1 = Record::with_fields(vec![
+            FieldValue::String("KeyA".to_string()),
+            FieldValue::Short(1),
+        ]);
+        let comp1_dup = Record::with_fields(vec![
+            FieldValue::String("KeyA".to_string()),
+            FieldValue::Short(1),
+        ]);
+        let comp2_diff_second = Record::with_fields(vec![
+            FieldValue::String("KeyA".to_string()),
+            FieldValue::Short(2),
+        ]);
+        let comp3_diff_first = Record::with_fields(vec![
+            FieldValue::String("KeyB".to_string()),
+            FieldValue::Short(1),
+        ]);
 
         assert!(rows_primary_keys_match(
             &comp1,
@@ -1211,12 +1160,112 @@ mod tests {
         ));
     }
 
+    /// Tests primary key matching across schema presence, column types (`Short`, `Long`, `String`, `Null`), and composites.
+    #[test]
+    fn test_rows_primary_keys_match_all_branches() {
+        use crate::database::column::{ColumnDef, DataType};
+        use crate::database::TableSchema;
+
+        let r_short1 = Record::with_fields(vec![FieldValue::Short(10)]);
+        let r_short1_dup = Record::with_fields(vec![FieldValue::Short(10)]);
+        let r_short2 = Record::with_fields(vec![FieldValue::Short(20)]);
+        let r_long1 = Record::with_fields(vec![FieldValue::Long(100)]);
+        let r_long2 = Record::with_fields(vec![FieldValue::Long(200)]);
+        let r_str1 = Record::with_fields(vec![FieldValue::String("Alpha".to_string())]);
+        let r_str2 = Record::with_fields(vec![FieldValue::String("Beta".to_string())]);
+        let r_null1 = Record::with_fields(vec![FieldValue::Null]);
+        let r_null2 = Record::with_fields(vec![FieldValue::Null]);
+
+        assert!(rows_primary_keys_match(&r_short1, &r_short1_dup, None));
+        assert!(!rows_primary_keys_match(&r_short1, &r_short2, None));
+
+        let schema_no_pk = TableSchema {
+            name: "NoPk".to_string(),
+            columns: vec![ColumnDef::new("Col", DataType::Short)],
+        };
+        assert!(rows_primary_keys_match(
+            &r_short1,
+            &r_short1_dup,
+            Some(&schema_no_pk)
+        ));
+        assert!(!rows_primary_keys_match(
+            &r_short1,
+            &r_short2,
+            Some(&schema_no_pk)
+        ));
+
+        let schema_short = TableSchema {
+            name: "ShortPk".to_string(),
+            columns: vec![ColumnDef::new("Id", DataType::Short).primary_key()],
+        };
+        assert!(rows_primary_keys_match(
+            &r_short1,
+            &r_short1_dup,
+            Some(&schema_short)
+        ));
+        assert!(!rows_primary_keys_match(
+            &r_short1,
+            &r_short2,
+            Some(&schema_short)
+        ));
+
+        let schema_long = TableSchema {
+            name: "LongPk".to_string(),
+            columns: vec![ColumnDef::new("Id", DataType::Long).primary_key()],
+        };
+        assert!(rows_primary_keys_match(
+            &r_long1,
+            &r_long1,
+            Some(&schema_long)
+        ));
+        assert!(!rows_primary_keys_match(
+            &r_long1,
+            &r_long2,
+            Some(&schema_long)
+        ));
+
+        let schema_str = TableSchema {
+            name: "StrPk".to_string(),
+            columns: vec![ColumnDef::new("Id", DataType::String { max_len: 32 }).primary_key()],
+        };
+        assert!(rows_primary_keys_match(&r_str1, &r_str1, Some(&schema_str)));
+        assert!(!rows_primary_keys_match(
+            &r_str1,
+            &r_str2,
+            Some(&schema_str)
+        ));
+        assert!(rows_primary_keys_match(
+            &r_null1,
+            &r_null2,
+            Some(&schema_str)
+        ));
+
+        assert!(!rows_primary_keys_match(
+            &r_short1,
+            &r_long1,
+            Some(&schema_short)
+        ));
+        assert!(!rows_primary_keys_match(
+            &r_short1,
+            &r_null1,
+            Some(&schema_short)
+        ));
+        assert!(!rows_primary_keys_match(
+            &Record::new(),
+            &r_short1,
+            Some(&schema_short)
+        ));
+
+        assert_composite_primary_key_matching();
+    }
+
     #[test]
     fn test_transform_validate_missing_prop_values_and_empty_rev() {
         let mut db = LinkedDatabase::default();
-        let _ = db
-            .catalog
-            .add_table(crate::database::tables::property_schema());
+        drop(
+            db.catalog
+                .add_table(crate::database::tables::property_schema()),
+        );
         db.tables.insert(
             "Property".to_string(),
             vec![
@@ -1296,12 +1345,23 @@ mod tests {
         );
         assert!(transform.populate_transform_view(&mut db).is_ok());
         assert!(transform.populate_transform_view(&mut db).is_ok());
-        assert!(!db.get_records("_TransformView").is_empty());
+        assert_ne!(db.get_records("_TransformView").len(), 0);
     }
 }
 
 #[cfg(test)]
 mod transform_validation_tests {
+    //! Unit tests for typed validation bitmask extraction on [`super::DatabaseTransform`].
 
-    // I will create this if I need to, but let's just add it to transform.rs.
+    use super::DatabaseTransform;
+
+    /// Verifies [`DatabaseTransform::typed_validation_flags`] extracts the low 16 validation bits.
+    #[test]
+    fn test_typed_validation_flags_extraction() {
+        let mut t = DatabaseTransform::new();
+        t.validation_flags = 0x0001_0027;
+        assert_eq!(t.typed_validation_flags().bits(), 0x0027);
+        t.validation_flags = u32::MAX;
+        assert_eq!(t.typed_validation_flags().bits(), 0xFFFF);
+    }
 }

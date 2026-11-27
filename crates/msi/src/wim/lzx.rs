@@ -19,38 +19,41 @@ pub fn translate_e8_instructions(data: &mut [u8], file_offset: usize) {
     e8_translate(data, file_offset, true);
 }
 
-/// Decompresses an LZX chunk extracted from a WIM archive.
+/// Decompresses a 32 KiB-window LZX chunk extracted from a WIM archive.
 ///
-/// WIM LZX chunks are fundamentally identical to standard LZX streams but typically
-/// operate within a fixed 32KB window context.
+/// # Arguments
+///
+/// * `input` - Compressed LZX bitstream chunk bytes.
+/// * `output_size` - Exact uncompressed byte length expected for this chunk.
+///
+/// # Returns
+///
+/// Decompressed chunk byte vector of length `output_size`.
 ///
 /// # Errors
 ///
-/// Returns [`MsiError::WimDecompressionError`] if the chunk data is corrupted,
-/// or if an underlying LZX error occurs.
-///
-/// # Arguments
-///
-/// * `input` - Input byte slice or source string.
-/// * `output_size` - Expected uncompressed output byte length.
-///
-/// # Returns
-///
-/// `Ok` containing the collected `u8` items, or an error on failure.
+/// Returns [`MsiError::WimDecompressionError`] if `input` is empty when `output_size > 0`
+/// or if LZX block decoding fails.
 pub fn decompress_lzx(input: &[u8], output_size: usize) -> Result<Vec<u8>> {
     decompress_lzx_internal(input, output_size, 15)
 }
-/// Internal helper for LZX decompression, allowing tests to access raw internals.
+
+/// Decompresses a WIM LZX chunk with an explicit sliding window exponent (`15..=21`).
 ///
 /// # Arguments
 ///
-/// * `input` - Input byte slice or source string.
-/// * `output_size` - Expected uncompressed output byte length.
-/// * `window_bits` - The window bits value.
+/// * `input` - Compressed LZX bitstream chunk bytes.
+/// * `output_size` - Exact uncompressed byte length expected for this chunk.
+/// * `window_bits` - Base-2 logarithm of the LZX sliding dictionary window size (`15` for 32 KiB).
 ///
 /// # Returns
 ///
-/// `Ok` containing the collected `u8` items, or an error on failure.
+/// Decompressed chunk byte vector of length `output_size`.
+///
+/// # Errors
+///
+/// Returns [`MsiError::WimDecompressionError`] if `window_bits` is outside `15..=21`,
+/// `input` is empty for non-empty output, or the LZX bitstream is malformed.
 fn decompress_lzx_internal(input: &[u8], output_size: usize, window_bits: u8) -> Result<Vec<u8>> {
     if input.is_empty() && output_size > 0 {
         return Err(MsiError::WimDecompressionError {
@@ -78,20 +81,25 @@ fn decompress_lzx_internal(input: &[u8], output_size: usize, window_bits: u8) ->
 }
 
 #[cfg(test)]
-#[allow(clippy::assert_is_empty)]
 mod tests {
     use super::*;
 
+    /// Verifies `decompress_lzx` rejects empty input for non-zero output and returns empty `Vec` for `output_size == 0`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MsiError`] if zero-length output decompression fails.
     #[test]
     fn test_lzx_decompress_empty() -> Result<()> {
         let err = decompress_lzx(&[], 100).err().unwrap_or_default();
-        assert!(matches!(err, MsiError::WimDecompressionError { .. }));
+        crate::check!(matches!(err, MsiError::WimDecompressionError { .. }));
 
         let empty = decompress_lzx(&[], 0)?;
-        assert!(empty.is_empty());
+        crate::check_eq!(empty.len(), 0);
         Ok(())
     }
 
+    /// Verifies `decompress_lzx` returns `MsiError::WimDecompressionError` on corrupt bitstreams.
     #[test]
     fn test_lzx_decompress_invalid() {
         let err = decompress_lzx(&[0xFF, 0xFF, 0xFF], 100)
@@ -100,16 +108,22 @@ mod tests {
         assert!(matches!(err, MsiError::WimDecompressionError { .. }));
     }
 
+    /// Verifies `translate_e8_instructions` reverses `0xE8` relative `CALL` displacement encoding on `>= 16`-byte buffers.
     #[test]
     fn test_translate_e8() {
-        let mut data = vec![0xE8, 0x01, 0x00, 0x00, 0x00];
-        // Before translation: CALL +1 (relative)
-        translate_e8_instructions(&mut data, 0);
-        // De-translation logic converts absolute addresses back to relative offsets
-        // in `e8_translate` when decode=true.
-        assert_eq!(data.len(), 5);
+        let original = [
+            0xE8, 0x20, 0x00, 0x00, 0x00, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+            0x90, 0x90,
+        ];
+        let mut buf = original;
+        e8_translate(&mut buf, 0x100, false);
+        assert_eq!(&buf[1..5], &0x0000_0120i32.to_le_bytes());
+
+        translate_e8_instructions(&mut buf, 0x100);
+        assert_eq!(buf, original);
     }
 
+    /// Verifies `decompress_lzx_internal` rejects out-of-range `window_bits`.
     #[test]
     fn test_lzx_invalid_window_bits() {
         let result = decompress_lzx_internal(&[0x00], 10, 99);

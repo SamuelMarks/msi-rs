@@ -1,7 +1,9 @@
 //! Canonical Huffman prefix tree encoding and decoding for Microsoft LZX.
 
 use super::decoder::LzxBitReader;
-use crate::error::{MsiError, Result};
+use super::LZX_MIN_WINDOW_BITS;
+use crate::cab::folder::CompressionType;
+use crate::error::{CodecDirection, MsiError, Result};
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
@@ -29,36 +31,54 @@ impl HuffmanTree {
     ///
     /// # Errors
     ///
-    /// Returns [`MsiError::LzxDecompressionFailed`] if the code lengths represent an oversubscribed or invalid tree.
+    /// Returns [`MsiError::CabinetCodec`] if the code lengths represent an oversubscribed or invalid tree.
     pub fn from_lengths(lengths: &[u8]) -> Result<Self> {
         let mut count = [0u32; 17];
         for &len in lengths {
             if len > 16 {
-                return Err(MsiError::LzxDecompressionFailed {
+                return Err(MsiError::CabinetCodec {
+                    codec: CompressionType::Lzx {
+                        window_bits: LZX_MIN_WINDOW_BITS,
+                    },
+                    direction: CodecDirection::Decompress,
                     reason: format!("Huffman code length {len} exceeds 16 bits"),
                 });
             }
             if len > 0 {
-                count[usize::from(len)] += 1;
+                {
+                    let idx_v = usize::from(len);
+                    let next_v = count
+                        .get(idx_v)
+                        .copied()
+                        .unwrap_or_default()
+                        .saturating_add(1);
+                    crate::error::slice_set(count.as_mut(), idx_v, next_v);
+                }
             }
         }
 
         // Kraft-McMillan inequality verification: sum(count[l] * 2^(16-l)) <= 2^16
         let mut kraft_sum = 0u32;
         for (l, &cnt) in count.iter().enumerate().skip(1) {
-            kraft_sum = kraft_sum.saturating_add(cnt.saturating_mul(1u32 << (16 - l)));
+            kraft_sum =
+                kraft_sum.saturating_add(cnt.saturating_mul(1u32 << 16_usize.saturating_sub(l)));
         }
         if kraft_sum > (1u32 << 16) {
-            return Err(MsiError::LzxDecompressionFailed {
+            return Err(MsiError::CabinetCodec {
+                codec: CompressionType::Lzx {
+                    window_bits: LZX_MIN_WINDOW_BITS,
+                },
+                direction: CodecDirection::Decompress,
                 reason: "oversubscribed Huffman tree".to_string(),
             });
         }
 
         let mut next_code = [0u32; 17];
         let mut code = 0u32;
-        for l in 1..=16 {
-            code = (code + count[l - 1]) << 1;
-            next_code[l] = code;
+        for l in 1_usize..=16 {
+            code = code.saturating_add(count.get(l.saturating_sub(1)).copied().unwrap_or_default())
+                << 1;
+            crate::error::slice_set(next_code.as_mut(), l, code);
         }
 
         let mut nodes: Vec<[u16; 2]> = Vec::new();
@@ -68,22 +88,45 @@ impl HuffmanTree {
             if len == 0 {
                 continue;
             }
-            let sym_code = next_code[usize::from(len)];
-            next_code[usize::from(len)] += 1;
+            let sym_code = next_code.get(usize::from(len)).copied().unwrap_or_default();
+            {
+                let idx_v = usize::from(len);
+                let next_v = next_code
+                    .get(idx_v)
+                    .copied()
+                    .unwrap_or_default()
+                    .saturating_add(1);
+                crate::error::slice_set(next_code.as_mut(), idx_v, next_v);
+            }
 
             let mut curr = 0usize;
             for bit_idx in (0..len).rev() {
                 let bit = usize::try_from((sym_code >> bit_idx) & 1).unwrap_or(0);
                 if bit_idx > 0 {
-                    if nodes[curr][bit] == 0 {
+                    let existing = nodes
+                        .get(curr)
+                        .and_then(|n| n.get(bit))
+                        .copied()
+                        .unwrap_or_default();
+                    if existing == 0 {
                         let new_node = u16::try_from(nodes.len()).unwrap_or(0);
                         nodes.push([0, 0]);
-                        nodes[curr][bit] = new_node;
+                        crate::error::slice_with_mut(&mut nodes, curr, |n| {
+                            crate::error::slice_set(n, bit, new_node);
+                        });
                     }
-                    curr = usize::from(nodes[curr][bit]);
+                    curr = usize::from(
+                        nodes
+                            .get(curr)
+                            .and_then(|n| n.get(bit))
+                            .copied()
+                            .unwrap_or_default(),
+                    );
                 } else {
                     let sym_u16 = u16::try_from(sym).unwrap_or(0);
-                    nodes[curr][bit] = 0x8000 | sym_u16;
+                    crate::error::slice_with_mut(&mut nodes, curr, |n| {
+                        crate::error::slice_set(n, bit, 0x8000 | sym_u16);
+                    });
                 }
             }
         }
@@ -106,10 +149,14 @@ impl HuffmanTree {
     ///
     /// # Errors
     ///
-    /// Returns [`MsiError::LzxDecompressionFailed`] on invalid bit sequences or corrupted tree states.
+    /// Returns [`MsiError::CabinetCodec`] on invalid bit sequences or corrupted tree states.
     pub fn decode_symbol(&self, reader: &mut LzxBitReader<'_>) -> Result<u16> {
         if self.nodes.is_empty() {
-            return Err(MsiError::LzxDecompressionFailed {
+            return Err(MsiError::CabinetCodec {
+                codec: CompressionType::Lzx {
+                    window_bits: LZX_MIN_WINDOW_BITS,
+                },
+                direction: CodecDirection::Decompress,
                 reason: "empty Huffman tree".to_string(),
             });
         }
@@ -117,9 +164,18 @@ impl HuffmanTree {
         let mut curr = 0usize;
         loop {
             let bit = usize::from(reader.read_bit()?);
-            let next = self.nodes[curr][bit];
+            let next = self
+                .nodes
+                .get(curr)
+                .and_then(|n| n.get(bit))
+                .copied()
+                .unwrap_or_default();
             if next == 0 {
-                return Err(MsiError::LzxDecompressionFailed {
+                return Err(MsiError::CabinetCodec {
+                    codec: CompressionType::Lzx {
+                        window_bits: LZX_MIN_WINDOW_BITS,
+                    },
+                    direction: CodecDirection::Decompress,
                     reason: "invalid Huffman code in bitstream".to_string(),
                 });
             }
@@ -128,7 +184,11 @@ impl HuffmanTree {
             }
             curr = usize::from(next);
             if curr >= self.nodes.len() {
-                return Err(MsiError::LzxDecompressionFailed {
+                return Err(MsiError::CabinetCodec {
+                    codec: CompressionType::Lzx {
+                        window_bits: LZX_MIN_WINDOW_BITS,
+                    },
+                    direction: CodecDirection::Decompress,
                     reason: "corrupted Huffman tree index".to_string(),
                 });
             }
@@ -155,15 +215,24 @@ impl HuffmanTree {
         let mut count = [0u32; 17];
         for &len in &self.code_lengths {
             if len > 0 {
-                count[usize::from(len)] += 1;
+                {
+                    let idx_v = usize::from(len);
+                    let next_v = count
+                        .get(idx_v)
+                        .copied()
+                        .unwrap_or_default()
+                        .saturating_add(1);
+                    crate::error::slice_set(count.as_mut(), idx_v, next_v);
+                }
             }
         }
 
         let mut next_code = [0u32; 17];
         let mut code = 0u32;
-        for l in 1..=16 {
-            code = (code + count[l - 1]) << 1;
-            next_code[l] = code;
+        for l in 1_usize..=16 {
+            code = code.saturating_add(count.get(l.saturating_sub(1)).copied().unwrap_or_default())
+                << 1;
+            crate::error::slice_set(next_code.as_mut(), l, code);
         }
 
         let mut codes = Vec::with_capacity(self.code_lengths.len());
@@ -171,8 +240,17 @@ impl HuffmanTree {
             if len == 0 {
                 codes.push((0, 0));
             } else {
-                let c = u16::try_from(next_code[usize::from(len)]).unwrap_or(0);
-                next_code[usize::from(len)] += 1;
+                let c = u16::try_from(next_code.get(usize::from(len)).copied().unwrap_or_default())
+                    .unwrap_or(0);
+                {
+                    let idx_v = usize::from(len);
+                    let next_v = next_code
+                        .get(idx_v)
+                        .copied()
+                        .unwrap_or_default()
+                        .saturating_add(1);
+                    crate::error::slice_set(next_code.as_mut(), idx_v, next_v);
+                }
                 codes.push((c, len));
             }
         }
@@ -193,7 +271,7 @@ impl HuffmanTree {
 ///
 /// # Errors
 ///
-/// Returns [`MsiError::LzxDecompressionFailed`] on invalid bitstream symbols.
+/// Returns [`MsiError::CabinetCodec`] on invalid bitstream symbols.
 ///
 /// # Returns
 ///
@@ -209,24 +287,24 @@ pub fn decode_tree_lengths(
         let sym = pre_tree.decode_symbol(reader)?;
         if sym <= 16 {
             let prev = if i < prev_lengths.len() {
-                prev_lengths[i]
+                prev_lengths.get(i).copied().unwrap_or_default()
             } else {
                 0
             };
             let sym_u8 = u8::try_from(sym).unwrap_or(0);
-            let val = (prev + 17 - sym_u8) % 17;
-            lengths[i] = val;
-            i += 1;
+            let val = prev.saturating_add(17).saturating_sub(sym_u8) % 17;
+            crate::error::slice_set(lengths, i, val);
+            i = i.saturating_add(1);
         } else if sym == 17 {
             let count = usize::from(reader.read_bits(4)?) + 4;
-            let end = (i + count).min(lengths.len());
+            let end = i.saturating_add(count).min(lengths.len());
             for item in lengths.iter_mut().take(end).skip(i) {
                 *item = 0;
             }
             i = end;
         } else if sym == 18 {
             let count = usize::from(reader.read_bits(5)?) + 20;
-            let end = (i + count).min(lengths.len());
+            let end = i.saturating_add(count).min(lengths.len());
             for item in lengths.iter_mut().take(end).skip(i) {
                 *item = 0;
             }
@@ -235,17 +313,17 @@ pub fn decode_tree_lengths(
             let count = usize::from(reader.read_bits(1)?) + 4;
             let next_sym = pre_tree.decode_symbol(reader)?;
             let prev = if i < prev_lengths.len() {
-                prev_lengths[i]
+                prev_lengths.get(i).copied().unwrap_or_default()
             } else {
                 0
             };
             let val = if next_sym <= 16 {
                 let next_u8 = u8::try_from(next_sym).unwrap_or(0);
-                (prev + 17 - next_u8) % 17
+                prev.saturating_add(17).saturating_sub(next_u8) % 17
             } else {
                 0
             };
-            let end = (i + count).min(lengths.len());
+            let end = i.saturating_add(count).min(lengths.len());
             for item in lengths.iter_mut().take(end).skip(i) {
                 *item = val;
             }
@@ -279,7 +357,8 @@ pub fn compute_huffman_lengths(freqs: &[u32], max_bits: u8) -> Vec<u8> {
         return lengths;
     }
     if active_symbols.len() == 1 {
-        lengths[active_symbols[0].0] = 1;
+        let sym_idx = active_symbols.first().copied().unwrap_or_default().0;
+        crate::error::slice_set(&mut lengths, sym_idx, 1);
         return lengths;
     }
 
@@ -308,8 +387,8 @@ pub fn compute_huffman_lengths(freqs: &[u32], max_bits: u8) -> Vec<u8> {
         let mut stack = vec![(root, 0u8)];
 
         while let Some((node_idx, d)) = stack.pop() {
-            depths[node_idx] = d;
-            let (left, right) = tree_nodes[node_idx];
+            crate::error::slice_set(depths.as_mut(), node_idx, d);
+            let (left, right) = tree_nodes.get(node_idx).copied().unwrap_or_default();
             if let Some(l) = left {
                 stack.push((l, d.saturating_add(1)));
             }
@@ -321,13 +400,17 @@ pub fn compute_huffman_lengths(freqs: &[u32], max_bits: u8) -> Vec<u8> {
         let max_depth = active_symbols
             .iter()
             .enumerate()
-            .map(|(idx, _)| depths[idx])
+            .map(|(idx, _)| depths.get(idx).copied().unwrap_or_default())
             .max()
             .unwrap_or(0);
 
         if max_depth <= max_bits {
             for (idx, &(sym, _)) in active_symbols.iter().enumerate() {
-                lengths[sym] = depths[idx].max(1);
+                crate::error::slice_set(
+                    lengths.as_mut(),
+                    sym,
+                    depths.get(idx).copied().unwrap_or_default().max(1),
+                );
             }
             break;
         }

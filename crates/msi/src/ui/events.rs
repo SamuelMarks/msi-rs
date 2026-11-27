@@ -60,7 +60,7 @@ impl DialogReturnCode {
     ///
     /// # Returns
     ///
-    /// Computed `&'static str` value.
+    /// Canonical `EndDialog` argument token (`"Return"`, `"Exit"`, `"Retry"`, or `"Ignore"`).
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -194,7 +194,7 @@ impl ControlEvent {
     ///
     /// # Returns
     ///
-    /// The resolved or formatted string value.
+    /// Identifier of the dialog hosting this control event.
     #[must_use]
     pub fn dialog(&self) -> &str {
         &self.dialog
@@ -204,7 +204,7 @@ impl ControlEvent {
     ///
     /// # Returns
     ///
-    /// The resolved or formatted string value.
+    /// Identifier of the control publishing this event.
     #[must_use]
     pub fn control(&self) -> &str {
         &self.control
@@ -214,7 +214,7 @@ impl ControlEvent {
     ///
     /// # Returns
     ///
-    /// Computed `&ControlEventType` value.
+    /// Reference to the parsed [`ControlEventType`] operation.
     #[must_use]
     pub const fn event_type(&self) -> &ControlEventType {
         &self.event_type
@@ -234,7 +234,7 @@ impl ControlEvent {
     ///
     /// # Returns
     ///
-    /// Computed `i16` numeric result or status code.
+    /// `ControlEvent.Ordering` sort key controlling dispatch order on the same control.
     #[must_use]
     pub const fn ordering(&self) -> i16 {
         self.ordering

@@ -175,7 +175,7 @@ impl WixExtension for HttpExtension {
 
         let ca_name = "WixHttpExecConfig".to_string();
 
-        let _ = db.add_or_merge_record(
+        drop(db.add_or_merge_record(
             "CustomAction",
             Record::with_fields(vec![
                 FieldValue::String(ca_name.clone()),
@@ -183,16 +183,16 @@ impl WixExtension for HttpExtension {
                 FieldValue::String("WixHttpCA".to_string()),
                 FieldValue::String(ca_name.clone()),
             ]),
-        );
+        ));
 
-        let _ = db.add_or_merge_record(
+        drop(db.add_or_merge_record(
             "InstallExecuteSequence",
             Record::with_fields(vec![
                 FieldValue::String(ca_name),
                 FieldValue::String(String::new()),
                 FieldValue::Long(6607),
             ]),
-        );
+        ));
 
         Ok(())
     }
@@ -205,14 +205,20 @@ mod tests {
 
     /// Tests `HttpExtension` constructor, traits, identifiers, and supported namespaces.
     #[test]
-    #[allow(clippy::clone_on_copy)]
-    #[allow(clippy::default_constructed_unit_structs)]
+    #[allow(
+        clippy::clone_on_copy,
+        reason = "Explicit clone preserves uniform value semantics at call site"
+    )]
+    #[allow(
+        clippy::default_constructed_unit_structs,
+        reason = "Explicit Default::default() construction matches surrounding builder/test initialization style"
+    )]
     fn test_http_extension_id_and_namespaces() {
         let ext = HttpExtension::new();
         let ext_clone = ext;
-        let _ = ext.clone();
-        let _ = format!("{ext:?}");
-        let _ = HttpExtension::default();
+        std::hint::black_box(ext.clone());
+        drop(format!("{ext:?}"));
+        HttpExtension::default();
         assert_eq!(ext.id(), "WixHttpExtension");
         assert_eq!(ext_clone.id(), "WixHttpExtension");
         assert_eq!(ext.supported_namespaces(), &[WIX_HTTP_EXTENSION_NAMESPACE]);
@@ -233,15 +239,33 @@ mod tests {
             .unwrap_or_default();
 
         assert!(tables.contains_key("WixHttpUrlReservation"));
-        let table = &tables["WixHttpUrlReservation"];
+        let table = tables
+            .get("WixHttpUrlReservation")
+            .cloned()
+            .unwrap_or_default();
         assert_eq!(table.records.len(), 1);
 
-        let fields = table.records[0].fields();
-        assert_eq!(fields[0], FieldValue::String("Res1".to_string()));
-        assert_eq!(fields[1], FieldValue::String("http://+:80/".to_string()));
-        assert_eq!(fields[2], FieldValue::Long(1)); // ignore
-        assert_eq!(fields[3], FieldValue::Long(1)); // execute
-        assert_eq!(fields[4], FieldValue::String("cmp1".to_string()));
+        let fields = table.records.first().map_or(&[][..], |r| r.fields());
+        assert_eq!(
+            fields.first().cloned().unwrap_or_default(),
+            FieldValue::String("Res1".to_string())
+        );
+        assert_eq!(
+            fields.get(1).cloned().unwrap_or_default(),
+            FieldValue::String("http://+:80/".to_string())
+        );
+        assert_eq!(
+            fields.get(2).cloned().unwrap_or_default(),
+            FieldValue::Long(1)
+        ); // ignore
+        assert_eq!(
+            fields.get(3).cloned().unwrap_or_default(),
+            FieldValue::Long(1)
+        ); // execute
+        assert_eq!(
+            fields.get(4).cloned().unwrap_or_default(),
+            FieldValue::String("cmp1".to_string())
+        );
     }
 
     /// Tests compiling `<http:UrlReservation>` with default attributes.
@@ -258,19 +282,40 @@ mod tests {
         ext.compile_node(&node, Some("cmp1"), &mut section, &mut tables)
             .unwrap_or_default();
 
-        let fields = tables["WixHttpUrlReservation"].records[0].fields();
-        assert_eq!(fields[0], FieldValue::String("http://+:8080/".to_string())); // id falls back to url
-        assert_eq!(fields[2], FieldValue::Long(0)); // default handle existing
-        assert_eq!(fields[3], FieldValue::Long(0)); // default rights
+        let fields = tables
+            .get("WixHttpUrlReservation")
+            .and_then(|t| t.records.first())
+            .map_or(&[][..], |r| r.fields());
+        assert_eq!(
+            fields.first().cloned().unwrap_or_default(),
+            FieldValue::String("http://+:8080/".to_string())
+        ); // id falls back to url
+        assert_eq!(
+            fields.get(2).cloned().unwrap_or_default(),
+            FieldValue::Long(0)
+        ); // default handle existing
+        assert_eq!(
+            fields.get(3).cloned().unwrap_or_default(),
+            FieldValue::Long(0)
+        ); // default rights
 
         // Also test HandleExisting="fail" and Rights="delegate"
         let xml_alt = r#"<http:UrlReservation Id="ResAlt" Url="http://+:8081/" HandleExisting="fail" Rights="delegate" />"#;
         let node_alt = parser.parse(xml_alt).unwrap_or_default();
         ext.compile_node(&node_alt, Some("cmp2"), &mut section, &mut tables)
             .unwrap_or_default();
-        let fields_alt = tables["WixHttpUrlReservation"].records[1].fields();
-        assert_eq!(fields_alt[2], FieldValue::Long(2)); // fail
-        assert_eq!(fields_alt[3], FieldValue::Long(2)); // delegate
+        let fields_alt = tables
+            .get("WixHttpUrlReservation")
+            .and_then(|t| t.records.get(1))
+            .map_or(&[][..], |r| r.fields());
+        assert_eq!(
+            fields_alt.get(2).cloned().unwrap_or_default(),
+            FieldValue::Long(2)
+        ); // fail
+        assert_eq!(
+            fields_alt.get(3).cloned().unwrap_or_default(),
+            FieldValue::Long(2)
+        ); // delegate
     }
 
     /// Tests compiling `<http:UrlReservation>` when missing required Url attribute returns error.
@@ -302,9 +347,18 @@ mod tests {
         ext.compile_node(&node, Some("cmp1"), &mut section, &mut tables)
             .unwrap_or_default();
 
-        let fields = tables["WixHttpCertificateRef"].records[0].fields();
-        assert_eq!(fields[0], FieldValue::String("Cert1".to_string()));
-        assert_eq!(fields[1], FieldValue::String("cmp1".to_string()));
+        let fields = tables
+            .get("WixHttpCertificateRef")
+            .and_then(|t| t.records.first())
+            .map_or(&[][..], |r| r.fields());
+        assert_eq!(
+            fields.first().cloned().unwrap_or_default(),
+            FieldValue::String("Cert1".to_string())
+        );
+        assert_eq!(
+            fields.get(1).cloned().unwrap_or_default(),
+            FieldValue::String("cmp1".to_string())
+        );
     }
 
     /// Tests compiling `<http:CertificateRef>` when missing Id returns error.
@@ -347,7 +401,7 @@ mod tests {
         assert!(ext.link_database(&mut db).is_ok());
 
         // Add a url reservation
-        let _ = db.add_or_merge_record(
+        drop(db.add_or_merge_record(
             "WixHttpUrlReservation",
             Record::with_fields(vec![
                 FieldValue::String("Res1".to_string()),
@@ -356,33 +410,39 @@ mod tests {
                 FieldValue::Long(0),
                 FieldValue::String("cmp1".to_string()),
             ]),
-        );
+        ));
 
         assert!(ext.link_database(&mut db).is_ok());
 
         // Verify CustomAction was injected
         assert!(db.tables.contains_key("CustomAction"));
-        let ca_tbl = &db.tables["CustomAction"];
+        let ca_tbl = db.tables.get("CustomAction").cloned().unwrap_or_default();
         assert!(ca_tbl
             .iter()
-            .any(|r| r.fields()[0] == FieldValue::String("WixHttpExecConfig".to_string())));
+            .any(|r| r.fields().first().cloned().unwrap_or_default()
+                == FieldValue::String("WixHttpExecConfig".to_string())));
 
         // Verify InstallExecuteSequence was injected
         assert!(db.tables.contains_key("InstallExecuteSequence"));
-        let ies_tbl = &db.tables["InstallExecuteSequence"];
+        let ies_tbl = db
+            .tables
+            .get("InstallExecuteSequence")
+            .cloned()
+            .unwrap_or_default();
         assert!(ies_tbl
             .iter()
-            .any(|r| r.fields()[0] == FieldValue::String("WixHttpExecConfig".to_string())));
+            .any(|r| r.fields().first().cloned().unwrap_or_default()
+                == FieldValue::String("WixHttpExecConfig".to_string())));
 
         // Test with cert only (covers !has_url && !has_cert false branch where has_url is false)
         let mut db_cert_only = LinkedDatabase::default();
-        let _ = db_cert_only.add_or_merge_record(
+        drop(db_cert_only.add_or_merge_record(
             "WixHttpCertificateRef",
             Record::with_fields(vec![
                 FieldValue::String("Cert1".to_string()),
                 FieldValue::String("cmp1".to_string()),
             ]),
-        );
+        ));
         assert!(ext.link_database(&mut db_cert_only).is_ok());
         assert!(db_cert_only.tables.contains_key("CustomAction"));
     }

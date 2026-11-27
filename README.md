@@ -16,7 +16,7 @@ A complete, memory-safe, cross-platform implementation of the Windows Installer 
 
 Traditionally, authoring, compiling, inspecting, and executing Windows Installer databases required Windows machines, the .NET Framework, official WiX toolchains, or heavy compatibility layers like Wine. `msi-rs` replaces this entire ecosystem with lightweight, dependency-free native binaries:
 
-### 1. Replacing WiX Toolset & msitools (16 Standalone Binaries)
+### 1. Replacing WiX Toolset, msitools & Windows SDK Utilities (18 Standalone Binaries)
 `msi-rs` replaces the entire WiX compilation, linking, harvesting, and decompilation toolchain without requiring .NET, Java, or Windows SDKs:
 - **WiX Toolset Suite (9 Binaries):**
   - **`candle`**: Full native parsing and compilation of WiX XML source files (`.wxs`, `.wxi`) across WiX v3, v4, and v5 schemas directly into typed intermediate `.wixobj` representations. Supports response files (`@response.txt`), `-sw<N>`, `-wx`, and CPack discovery banners.
@@ -25,7 +25,7 @@ Traditionally, authoring, compiling, inspecting, and executing Windows Installer
   - **`heat`**: Directory, file, and payload harvesting engine generating component and directory WiX XML fragments automatically.
   - **`lit`**: WiX library tool archiving intermediate `.wixobj` files into reusable `.wixlib` libraries.
   - **`pyro`**: Patch generation tool creating standard Windows Installer update patches (`.msp`) from database transform inputs.
-  - **`smoke`**: Independent validation engine running native Internal Consistency Evaluators (`ICE01`, `ICE02`, `ICE03`, `ICE18`, `ICE33`, `ICE80`, `ICE99`, etc.).
+  - **`smoke`**: Independent validation engine running native Internal Consistency Evaluators (`ICE01` through `ICE105` and external `.cub` evaluators).
   - **`torch`**: Database transformation tool diffing two MSI databases to synthesize `.mst` transforms.
   - **`wix`**: WiX v4/v5 multi-command frontend coordinating end-to-end builds, extensions, and packaging tasks.
 - **msitools Utilities (6 Binaries):**
@@ -35,8 +35,10 @@ Traditionally, authoring, compiling, inspecting, and executing Windows Installer
   - **`msiextract`**: Decompress and extract all files and embedded cabinets from MSI packages without executing an installation sequence.
   - **`msiinfo`**: Inspect and edit OLE summary information streams and table catalogs.
   - **`wixl`**: Cross-compiler executable shim replicating GNOME `wixl` (msitools) compiling and linking `.wxs` source directly into `.msi` packages.
-- **Windows Installer Runtime Shim (1 Binary):**
+- **Windows Installer & Windows SDK Utilities (3 Binaries):**
   - **`msiexec`**: Dedicated command-line execution shim replicating Microsoft `msiexec.exe` parameter handling, return codes, and transaction dispatch across POSIX and Windows.
+  - **`msidb`**: Windows SDK / Wine `msidb.exe` database manipulation tool supporting `.idt` table import/export (`-i`/`-e`), database creation (`-c`), database merging (`-m`), stream/storage management (`-a`, `-r`, `-k`, `-x`), and transform application/generation (`-s`, `-w`).
+  - **`msinfo32`**: Cross-platform system summary inspection utility replicating `msinfo32.exe` with plain-text (`/report`) and XML `.nfo` (`/nfo`) report generation.
 - **Cross-Platform & Cross-Architecture Compilation**: Deterministically build Windows Installer packages targeting any processor architecture (`x86`/`Intel`, `x64`/`AMD64`, `arm`/`ARM32`, `arm64`/`AArch64`, `ia64`/`Intel64`, or `neutral`) natively on any Linux, macOS, BSD, or Windows host regardless of host CPU architecture. This seamless cross-platform support allows `msi-rs` to act as a drop-in replacement for WiX/msitools in existing CMake `CPackWIX` workflows.
 
 ### 2. Replacing the Windows Installer Runtime (`msiexec.exe`)
@@ -59,7 +61,7 @@ Beyond standard userspace `.msi` installers, `msi-rs` operates as a privileged e
 ## Visual Overview & Interfaces
 
 ### Native Desktop GUI Installer (`msi-gui`)
-Interactive desktop installation wizard rendered via `egui` and `wgpu` (DirectX 12 / Metal / Vulkan) with pure software framebuffer fallback:
+Interactive desktop installation wizard rendered via pure-Rust `ImmediateLayoutMapper` and `SoftwareBuffer` with X11 / `XQuartz` `PutImage` window presentation and deterministic `--headless` / `--screenshot` modes:
 
 ![Native Desktop GUI Installer - Welcome Dialog](https://raw.githubusercontent.com/SamuelMarks/cc0-assets/master/msi-rs/screenshots/gui_welcome_dialog.png)
 
@@ -113,7 +115,7 @@ CLI tool providing drop-in command-line parity with Microsoft Win32 `msiexec.exe
 | **Temp Directory** (`[TempFolder]`) | `%TEMP%` | `/tmp` (`$TMPDIR`) | `/tmp` (`$TMPDIR`) | `/tmp` (`$TMPDIR`) | `/tmp` (`$TMPDIR`) |
 | **Service Supervision** (`ServiceInstall` / `Control`) | Service Control Manager (`sc.exe`) | `systemd` (`.service` unit in `/etc/systemd/system`, `systemctl`) | `launchd` (`.plist` daemon in `/Library/LaunchDaemons`, `launchctl`) | `rc.d` (`rc.subr` script in `/usr/local/etc/rc.d`, `service` / `sysrc`) | `SMF` (XML manifest in `/var/svc/manifest/site`, `svcadm`) |
 | **Application Shortcuts** (`Shortcut` table) | Shell Shortcut (`.lnk` file) | Freedesktop `.desktop` launcher + XDG hicolor icon | macOS `.app` bundle (`Contents/MacOS/`, `Info.plist`, `.icns`) | Freedesktop `.desktop` launcher + XDG hicolor icon | Freedesktop `.desktop` launcher + XDG hicolor icon |
-| **Registry Settings** (`Registry` table) | Win32 System Registry (`HKLM`, `HKCU`) | SQLite WAL database (`/var/lib/msi/registry.db` & `dconf`) | SQLite WAL database + `defaults` domain `.plist` | SQLite WAL database (`/var/lib/msi/registry.db`) | SQLite WAL database (`/var/lib/msi/registry.db`) |
+| **Registry Settings** (`Registry` table) | Win32 System Registry (`HKLM`, `HKCU`) | Transactional `MSIR` binary store (`/var/lib/msi/registry.bin` & `dconf`) | Transactional `MSIR` binary store + `defaults` domain `.plist` | Transactional `MSIR` binary store (`/var/lib/msi/registry.bin`) | Transactional `MSIR` binary store (`/var/lib/msi/registry.bin`) |
 | **Privilege Escalation & Worker IPC** | UAC (`runas`) + Named Pipe | `sudo` / PolicyKit (`pkexec`) + Unix Domain Socket | `SMJobBless` / `sudo` + Unix Domain Socket | `sudo` / `doas` + Unix Domain Socket | `pfexec` / `sudo` + Unix Domain Socket |
 
 ---
@@ -146,8 +148,8 @@ The repository is organized as a Cargo workspace of five specialized crates (wit
 msi-rs/
 ├── crates/
 │   ├── msi/         # Core library: CFB, CAB, WIM/ESD, Database, WiX, Execution Engine, Platform translation, UI
-│   ├── msi-cli/     # msiexec-compatible CLI tool (`msi`) and 16 standalone WiX/msitools/msiexec binaries
-│   ├── msi-gui/     # Desktop native GUI wizard application (eframe / egui / wgpu / glow / softbuffer)
+│   ├── msi-cli/     # msiexec-compatible CLI tool (`msi-cli`) and 18 standalone WiX/msitools/SDK binaries
+│   ├── msi-gui/     # Desktop native GUI wizard application (X11 PutImage / SoftwareBuffer / headless PNG)
 │   ├── msi-ffi/     # C-ABI shared/static library (`include/msi.h`), Win32 `msi.dll` replacement, and COM server
 │   └── msi-python/  # Python 3 native PyO3 extension module (`_msi`, built via maturin)
 ├── docs/
@@ -298,7 +300,7 @@ See the complete Python guide and API documentation in [`docs/python_guide.md`](
 - **Strict Incompatibility Rejection:**
   - Rejects Windows-only kernel mechanisms (`SERVICE_KERNEL_DRIVER`, file system filter drivers, COM+ DCOM catalog registration `ICE97`) with typed `MsiError::UnsupportedPlatformFeature { feature, target_os, reason }` ensuring zero silent failures or corruption.
 - **Desktop Integration:** Freedesktop `.desktop` application launchers and macOS `.app` bundle synthesis with icon conversion.
-- **Registry Emulation & SQUID Encoding:** Embedded ACID `RegistryStore` database mapping `HKLM`, `HKCU`, `HKCR`, and `HKU` to JSON or SQLite WAL files on POSIX and native Win32 Registry APIs on Windows, complete with Windows Installer SQUID compressed GUID key encoding (`platform::squid`).
+- **Registry Emulation & SQUID Encoding:** Transactional binary `RegistryStore`, offline Windows `regf` hive editor (`OfflineRegistryHive`), and Wine `.reg` compatibility on POSIX alongside native Win32 Registry APIs on Windows, complete with Windows Installer SQUID compressed GUID key encoding (`platform::squid`).
 
 ### 5. Execution Engine & Two-Phase Transaction Lifecycle
 - **Standard Actions Sequence Lifecycle:**
@@ -423,18 +425,24 @@ msiinfo suminfo ./ExampleApp.msi
 
 # Dump database tables to IDT text files
 msidump -s ./ExampleApp.msi -d ./tables/
+
+# Import or export IDT tables and streams with Windows SDK msidb shim
+msidb -d ./ExampleApp.msi -f ./tables/ -e Property File Component
+
+# Generate an XML .nfo or plain-text system summary report with msinfo32
+msinfo32 /nfo ./sysinfo.nfo /report ./sysinfo.txt
 ```
 
 ### Desktop GUI Wizard (`msi-gui`)
 
 ```bash
-# Launch interactive installer with WiX Mondo wizard theme
+# Launch interactive installer with WiX Mondo wizard theme (X11 / XQuartz window)
 msi-gui ./ExampleApp.msi --theme mondo
 
-# Launch with pure software rasterizer fallback (headless or non-GPU servers)
-msi-gui ./ExampleApp.msi --backend softbuffer
+# Render deterministically in headless CPU software framebuffer mode and export a PNG screenshot
+msi-gui ./ExampleApp.msi --headless --backend software --dialog WelcomeDlg --screenshot ./welcome.png
 
-# Run feature tree selection layout
+# Run feature tree selection layout with explicit window dimensions
 msi-gui ./ExampleApp.msi --theme feature-tree --width 600 --height 450
 ```
 
@@ -445,8 +453,8 @@ msi-gui ./ExampleApp.msi --theme feature-tree --width 600 --height 450
 This project adheres to non-negotiable software engineering constraints:
 - **100% Documentation Coverage:** Every crate, module, struct, enum variant, field, and function is fully documented with `# Errors` sections and doc-tests.
 - **100% Test Coverage:** Comprehensive unit, integration, property-based, and roundtrip tests.
-- **Zero `unwrap()` or `expect()`:** Strict lint enforcement prohibiting panics in production code.
-- **No `anyhow`:** Unified, strongly-typed error hierarchy (`MsiError`) per crate using `derive_more`.
+- **Zero `unwrap()` or `expect()`:** Strict workspace-wide lint enforcement prohibiting panics across both production and test targets.
+- **No `anyhow`:** Single unified workspace-wide error enum (`msi::MsiError`) using `derive_more`.
 - **Strong Typing:** Domain newtypes and enums (`Architecture`, `Bitness`, `ComponentBitnessRule`, `InstallerVersion`, `LanguageId`, `TemplateSummary`, `PeMachineType`, `ElfMachineType`, `MachOCpuType`, `ProductVersion`, `ComponentGuid`, `ComponentId`, `DirectoryId`, `FeatureId`, `FileId`, `FileName`, `DiskId`, `SectorId`, `MiniSectorId`, `StreamId`, `StringPoolId`) preventing raw string and integer errors.
 
 ---

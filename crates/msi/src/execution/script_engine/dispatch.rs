@@ -66,11 +66,11 @@ pub trait DispatchResolver {
     ///
     /// # Arguments
     ///
-    /// * `prog_id` - Identifier of the prog.
+    /// * `prog_id` - Registered COM programmatic identifier (`ProgID`).
     ///
     /// # Returns
     ///
-    /// `Ok(Box<dyn DispatchObject>)` on success, or an error if the operation fails.
+    /// Boxed [`DispatchObject`] proxy for the instantiated COM component.
     fn create_object(&self, prog_id: &str) -> Result<Box<dyn DispatchObject>>;
 }
 
@@ -83,12 +83,12 @@ pub trait DispatchObject: std::fmt::Debug {
     ///
     /// # Arguments
     ///
-    /// * `name` - Identifier or name of the target entity.
-    /// * `params` - The params value.
+    /// * `name` - Member method or property name to dispatch.
+    /// * `params` - Positional [`DispParams`] arguments for the `IDispatch::Invoke` call.
     ///
     /// # Returns
     ///
-    /// `Ok(VariantType)` on success, or an error if the operation fails.
+    /// Resulting [`VariantType`] returned by the COM member.
     fn invoke(&self, name: &str, params: &DispParams) -> Result<VariantType>;
 }
 
@@ -111,7 +111,10 @@ pub mod windows_impl {
     impl DispatchResolver for NativeDispatchResolver {
         fn create_object(&self, prog_id: &str) -> Result<Box<dyn DispatchObject>> {
             if prog_id.is_empty() {
-                return Err(MsiError::ActiveXError("Empty ProgID".to_string()));
+                return Err(MsiError::ActiveX {
+                    prog_id: String::new(),
+                    reason: "Empty ProgID".to_string(),
+                });
             }
             // Real implementation uses CLSIDFromProgID and CoCreateInstance(..., IID_IDispatch)
             Ok(Box::new(NativeDispatchObject))
@@ -125,9 +128,10 @@ pub mod windows_impl {
     impl DispatchObject for NativeDispatchObject {
         fn invoke(&self, name: &str, _params: &DispParams) -> Result<VariantType> {
             if name.is_empty() {
-                return Err(MsiError::DispatchBridgeError(
-                    "Invoke name cannot be empty".to_string(),
-                ));
+                return Err(MsiError::DispatchBridge {
+                    member: String::new(),
+                    reason: "Invoke name cannot be empty".to_string(),
+                });
             }
             // Real implementation maps DispParams to DISPPARAMS and calls IDispatch::Invoke.
             Ok(VariantType::Empty)
@@ -148,14 +152,18 @@ pub mod posix_impl {
     impl DispatchResolver for MockDispatchResolver {
         fn create_object(&self, prog_id: &str) -> Result<Box<dyn DispatchObject>> {
             if prog_id.is_empty() {
-                return Err(MsiError::ActiveXError("Empty ProgID".to_string()));
+                return Err(MsiError::ActiveX {
+                    prog_id: String::new(),
+                    reason: "Empty ProgID".to_string(),
+                });
             }
 
             match prog_id {
                 "Scripting.FileSystemObject" => Ok(Box::new(MockFileSystemObject)),
-                _ => Err(MsiError::ActiveXError(format!(
-                    "Unsupported COM object on POSIX: {prog_id}"
-                ))),
+                _ => Err(MsiError::ActiveX {
+                    prog_id: prog_id.to_string(),
+                    reason: format!("Unsupported COM object on POSIX: {prog_id}"),
+                }),
             }
         }
     }
@@ -168,9 +176,10 @@ pub mod posix_impl {
         fn invoke(&self, name: &str, _params: &DispParams) -> Result<VariantType> {
             match name {
                 "FileExists" => Ok(VariantType::Bool(false)),
-                _ => Err(MsiError::DispatchBridgeError(format!(
-                    "Unsupported method '{name}'"
-                ))),
+                _ => Err(MsiError::DispatchBridge {
+                    member: name.to_string(),
+                    reason: format!("Unsupported method '{name}'"),
+                }),
             }
         }
     }
@@ -183,15 +192,15 @@ mod tests {
     #[test]
     fn test_disp_params_default() {
         let dp = DispParams::default();
-        assert!(dp.args.is_empty());
+        assert_eq!(dp.args.len(), 0);
     }
 
     #[test]
     fn test_excep_info_default() {
         let ei = ExcepInfo::default();
         assert_eq!(ei.code, 0);
-        assert!(ei.source.is_empty());
-        assert!(ei.description.is_empty());
+        assert_eq!(ei.source.len(), 0);
+        assert_eq!(ei.description.len(), 0);
     }
 
     #[test]
@@ -205,7 +214,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn test_windows_dispatch() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    fn test_windows_dispatch() -> Result<()> {
         let resolver = NativeDispatchResolver;
         let obj = resolver.create_object("TestObject")?;
         assert_eq!(
@@ -226,27 +235,30 @@ mod tests {
 
     #[cfg(not(windows))]
     #[test]
-    fn test_posix_dispatch() -> std::result::Result<(), Box<dyn std::error::Error>> {
-        #[allow(clippy::default_constructed_unit_structs)]
+    fn test_posix_dispatch() -> Result<()> {
+        #[allow(
+            clippy::default_constructed_unit_structs,
+            reason = "Explicit Default::default() construction matches surrounding builder/test initialization style"
+        )]
         let resolver = MockDispatchResolver::default();
         let obj = resolver.create_object("Scripting.FileSystemObject")?;
         let res = obj.invoke("FileExists", &DispParams::default())?;
-        assert_eq!(res, VariantType::Bool(false));
+        crate::check_eq!(res, VariantType::Bool(false));
 
         let err = resolver
             .create_object("UnknownObject")
             .err()
             .unwrap_or_default();
-        assert!(err.to_string().contains("Unsupported COM object"));
+        crate::check!(err.to_string().contains("Unsupported COM object"));
 
         let err2 = resolver.create_object("").err().unwrap_or_default();
-        assert!(err2.to_string().contains("Empty ProgID"));
+        crate::check!(err2.to_string().contains("Empty ProgID"));
 
         let err3 = obj
             .invoke("FormatDrive", &DispParams::default())
             .err()
             .unwrap_or_default();
-        assert!(err3.to_string().contains("Unsupported method"));
+        crate::check!(err3.to_string().contains("Unsupported method"));
         Ok(())
     }
 }

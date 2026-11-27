@@ -48,7 +48,7 @@ impl ComponentId {
 /// * `product_code` - Product code GUID.
 /// * `feature_id` - Feature identifier.
 /// * `component_id` - Component GUID or identifier.
-/// * `_install_mode` - Installation mode (`INSTALLMODE_*`).
+/// * `install_mode` - Installation mode (`INSTALLMODE_*`).
 ///
 /// # Errors
 ///
@@ -369,13 +369,15 @@ pub fn get_shortcut_target(shortcut_path: &str) -> Result<(String, String, Strin
         // Check for DarwinDataBlock signature 0xA000_0006 in [MS-SHLLINK]
         let sig = crate::platform::shell::lnk::DARWIN_DATA_BLOCK_SIGNATURE.to_le_bytes();
         if let Some(pos) = bytes.windows(4).position(|w| w == sig) {
-            let ansi_start = pos + 4;
+            let ansi_start = pos.saturating_add(4);
             if ansi_start < bytes.len() {
-                let end = bytes[ansi_start..]
+                let end = bytes
+                    .get(ansi_start..)
+                    .unwrap_or_default()
                     .iter()
                     .position(|&b| b == 0)
-                    .map_or(bytes.len(), |i| ansi_start + i);
-                let desc = String::from_utf8_lossy(&bytes[ansi_start..end]);
+                    .map_or(bytes.len(), |i| ansi_start.saturating_add(i));
+                let desc = String::from_utf8_lossy(bytes.get(ansi_start..end).unwrap_or_default());
                 if let Some((prod_feat, comp)) = desc.split_once('>') {
                     let (prod, feat) = prod_feat
                         .split_once('[')
@@ -389,7 +391,6 @@ pub fn get_shortcut_target(shortcut_path: &str) -> Result<(String, String, Strin
 }
 
 #[cfg(test)]
-#[allow(clippy::redundant_clone)]
 mod tests {
     use super::*;
 
@@ -413,14 +414,14 @@ mod tests {
 
     /// Verifies `provide_component` parameter validation and GUID SQUID lookup path.
     #[test]
-    fn test_provide_component() -> Result<(), Box<dyn std::error::Error>> {
-        assert!(provide_component("", "f", "c", InstallMode::default()).is_err());
-        assert!(provide_component("p", "", "c", InstallMode::default()).is_err());
-        assert!(provide_component("p", "f", "", InstallMode::default()).is_err());
-        assert!(provide_component("p", "f", "c", InstallMode::default()).is_ok());
+    fn test_provide_component() -> crate::Result<()> {
+        crate::check!(provide_component("", "f", "c", InstallMode::default()).is_err());
+        crate::check!(provide_component("p", "", "c", InstallMode::default()).is_err());
+        crate::check!(provide_component("p", "f", "", InstallMode::default()).is_err());
+        crate::check!(provide_component("p", "f", "c", InstallMode::default()).is_ok());
         let prod_guid = "{11111111-1111-1111-1111-111111111111}";
         let comp_guid = "{22222222-2222-2222-2222-222222222222}";
-        assert!(
+        crate::check!(
             provide_component(prod_guid, "Feature1", comp_guid, InstallMode::default()).is_ok()
         );
 
@@ -438,7 +439,7 @@ mod tests {
         );
         let mode = InstallMode::default();
         let found = provide_component_with_store(&store, prod_guid, "Feature1", comp_guid, mode)?;
-        assert_eq!(found, "C:/App/bin.exe");
+        crate::check_eq!(found, "C:/App/bin.exe");
         Ok(())
     }
 
@@ -453,9 +454,9 @@ mod tests {
 
     /// Verifies `locate_component` validation and state resolution via [`RegistryStore`].
     #[test]
-    fn test_locate_component() -> Result<(), Box<dyn std::error::Error>> {
+    fn test_locate_component() -> crate::Result<()> {
         let err1 = locate_component("").err().unwrap_or_default();
-        assert_eq!(
+        crate::check_eq!(
             err1,
             MsiError::InvalidArgument {
                 argument: "component_id".to_string(),
@@ -463,11 +464,11 @@ mod tests {
             }
         );
         let unreg = locate_component("{00000000-0000-0000-0000-000000000000}")?;
-        assert_eq!(unreg, (String::new(), -1));
+        crate::check_eq!(unreg, (String::new(), -1));
 
         let res = locate_component("comp")?;
-        assert_eq!(res.0, "");
-        assert_eq!(res.1, 3);
+        crate::check_eq!(res.0, "");
+        crate::check_eq!(res.1, 3);
 
         // Test registered GUID component in RegistryStore
         let mut store = RegistryStore::default();
@@ -485,7 +486,7 @@ mod tests {
             ),
         );
         let located = locate_component_with_store(&store, comp_guid)?;
-        assert_eq!(located, ("C:/Program Files/App/app.exe".to_string(), 3));
+        crate::check_eq!(located, ("C:/Program Files/App/app.exe".to_string(), 3));
 
         // Test non-GUID component registered in COMPONENTS_SUBKEY
         let comp_key = format!(r"{}\custom_comp", RegistryStore::COMPONENTS_SUBKEY);
@@ -496,20 +497,20 @@ mod tests {
             crate::platform::registry_store::RegistryValue::Sz("C:/Custom/file.dll".to_string()),
         );
         let located_custom = locate_component_with_store(&store, "custom_comp")?;
-        assert_eq!(located_custom, ("C:/Custom/file.dll".to_string(), 3));
+        crate::check_eq!(located_custom, ("C:/Custom/file.dll".to_string(), 3));
         Ok(())
     }
 
     /// Verifies `provide_assembly` with and without application context and GAC registry entries.
     #[test]
-    fn test_provide_assembly() -> Result<(), Box<dyn std::error::Error>> {
-        assert!(provide_assembly("", None, InstallMode::default()).is_err());
-        assert!(provide_assembly("asm", None, InstallMode::default()).is_ok());
-        assert_eq!(
+    fn test_provide_assembly() -> crate::Result<()> {
+        crate::check!(provide_assembly("", None, InstallMode::default()).is_err());
+        crate::check!(provide_assembly("asm", None, InstallMode::default()).is_ok());
+        crate::check_eq!(
             provide_assembly("asm", Some(""), InstallMode::default())?,
             ""
         );
-        assert_eq!(
+        crate::check_eq!(
             provide_assembly("asm.dll", Some("/app"), InstallMode::default())?,
             "/app/asm.dll"
         );
@@ -523,7 +524,7 @@ mod tests {
                 "C:/Windows/Microsoft.NET/assembly/MyAssembly.dll".to_string(),
             ),
         );
-        assert_eq!(
+        crate::check_eq!(
             provide_assembly_with_store(&store, "MyAssembly", None, InstallMode::default())?,
             "C:/Windows/Microsoft.NET/assembly/MyAssembly.dll"
         );
@@ -532,18 +533,18 @@ mod tests {
 
     /// Verifies `use_feature` parameter validation and usage counter increment in [`RegistryStore`].
     #[test]
-    fn test_use_feature() -> Result<(), Box<dyn std::error::Error>> {
-        assert!(use_feature("", "f", InstallMode::default()).is_err());
-        assert!(use_feature("p", "", InstallMode::default()).is_err());
-        assert_eq!(use_feature("p", "f", InstallMode::default())?, 3);
+    fn test_use_feature() -> crate::Result<()> {
+        crate::check!(use_feature("", "f", InstallMode::default()).is_err());
+        crate::check!(use_feature("p", "", InstallMode::default()).is_err());
+        crate::check_eq!(use_feature("p", "f", InstallMode::default())?, 3);
 
         let mut store = RegistryStore::default();
         let prod_guid = "{44444444-4444-4444-4444-444444444444}";
-        assert_eq!(
+        crate::check_eq!(
             use_feature_with_store(&mut store, prod_guid, "MainFeature", InstallMode::default())?,
             3
         );
-        assert_eq!(
+        crate::check_eq!(
             use_feature_with_store(&mut store, prod_guid, "MainFeature", InstallMode::default())?,
             3
         );
@@ -551,7 +552,7 @@ mod tests {
         let usage_key = format!(
             r"Software\Microsoft\Windows\CurrentVersion\Installer\UserData\S-1-5-18\Products\{prod_squid}\Usage"
         );
-        assert_eq!(
+        crate::check_eq!(
             store.get_value(RegistryRoot::LocalMachine, &usage_key, Some("MainFeature")),
             Some(&crate::platform::registry_store::RegistryValue::Dword(2))
         );
@@ -560,12 +561,12 @@ mod tests {
 
     /// Verifies `get_shortcut_target` on missing paths and synthesized `.lnk` files with `DarwinDataBlock`.
     #[test]
-    fn test_get_shortcut_target() -> Result<(), Box<dyn std::error::Error>> {
-        assert!(get_shortcut_target("").is_err());
+    fn test_get_shortcut_target() -> crate::Result<()> {
+        crate::check!(get_shortcut_target("").is_err());
         let res = get_shortcut_target("path")?;
-        assert_eq!(res.0, "");
-        assert_eq!(res.1, "");
-        assert_eq!(res.2, "");
+        crate::check_eq!(res.0, "");
+        crate::check_eq!(res.1, "");
+        crate::check_eq!(res.2, "");
 
         let temp_dir = tempfile::tempdir()?;
         let lnk_path = temp_dir.path().join("adv.lnk");
@@ -573,10 +574,10 @@ mod tests {
         builder
             .set_target("C:/App.exe")
             .set_darwin_descriptor("ProdGuid[MainFeature]>CompGuid");
-        assert!(builder.save(&lnk_path).is_ok());
+        crate::check!(builder.save(&lnk_path).is_ok());
 
         let parsed = get_shortcut_target(&lnk_path.to_string_lossy())?;
-        assert_eq!(
+        crate::check_eq!(
             parsed,
             (
                 "ProdGuid".to_string(),
@@ -592,7 +593,7 @@ mod tests {
         raw_block.extend_from_slice(b"ProdGuid>CompGuid");
         std::fs::write(&lnk_no_feat, &raw_block)?;
         let parsed_no_feat = get_shortcut_target(&lnk_no_feat.to_string_lossy())?;
-        assert_eq!(
+        crate::check_eq!(
             parsed_no_feat,
             (
                 "ProdGuid".to_string(),
@@ -604,8 +605,8 @@ mod tests {
         let lnk_plain = temp_dir.path().join("plain.lnk");
         let mut plain_builder = crate::platform::shell::lnk::ShellLinkBuilder::new();
         plain_builder.set_target("C:/App.exe");
-        assert!(plain_builder.save(&lnk_plain).is_ok());
-        assert_eq!(
+        crate::check!(plain_builder.save(&lnk_plain).is_ok());
+        crate::check_eq!(
             get_shortcut_target(&lnk_plain.to_string_lossy())?,
             (String::new(), String::new(), String::new())
         );
@@ -615,7 +616,7 @@ mod tests {
             .to_le_bytes()
             .to_vec();
         std::fs::write(&lnk_sig_only, &sig_bytes)?;
-        assert_eq!(
+        crate::check_eq!(
             get_shortcut_target(&lnk_sig_only.to_string_lossy())?,
             (String::new(), String::new(), String::new())
         );
@@ -624,7 +625,7 @@ mod tests {
         let mut no_delim_bytes = sig_bytes;
         no_delim_bytes.extend_from_slice(b"NoArrowHere\0");
         std::fs::write(&lnk_no_delim, &no_delim_bytes)?;
-        assert_eq!(
+        crate::check_eq!(
             get_shortcut_target(&lnk_no_delim.to_string_lossy())?,
             (String::new(), String::new(), String::new())
         );

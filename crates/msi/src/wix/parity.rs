@@ -80,7 +80,6 @@ impl MsiDecompiler {
         self.decompile(&db)
     }
 
-    #[allow(clippy::cognitive_complexity)]
     /// Decompiles an in-memory [`LinkedDatabase`] into valid `WiX` XML source string.
     ///
     /// # Arguments
@@ -94,8 +93,10 @@ impl MsiDecompiler {
     /// # Errors
     ///
     /// Returns [`crate::error::MsiError`] if required product properties are missing.
-    #[allow(clippy::too_many_lines)]
-    #[allow(clippy::format_push_string)]
+    #[allow(
+        clippy::format_push_string,
+        reason = "Incremental formatted string construction prioritizes readability over Write::write_fmt"
+    )]
     pub fn decompile(&self, database: &LinkedDatabase) -> Result<String> {
         let mut properties = HashMap::new();
         for rec in database.get_records("Property") {
@@ -147,7 +148,6 @@ impl MsiDecompiler {
         });
 
         let xmlns = self.schema_version.namespace_uri();
-
         let mut xml = String::new();
         xml.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
 
@@ -164,7 +164,38 @@ impl MsiDecompiler {
             }
         }
 
-        // Decompile Directories, Components, and Files
+        Self::decompile_components_and_features(database, resolved_arch, product_name, &mut xml);
+        Self::decompile_resources_and_actions(database, &mut xml);
+        Self::decompile_searches_and_dialogs(database, &mut xml);
+
+        match self.schema_version {
+            WixSchemaVersion::V3 => xml.push_str("  </Product>\n</Wix>\n"),
+            WixSchemaVersion::V4 | WixSchemaVersion::V5 | WixSchemaVersion::PosixV1 => {
+                xml.push_str("  </Package>\n</Wix>\n");
+            }
+        }
+
+        Ok(xml)
+    }
+
+    /// Appends decompiled `<StandardDirectory>`, `<Component>`, `<File>`, and `<Feature>` elements.
+    ///
+    /// # Arguments
+    ///
+    /// * `database` - Source MSI database.
+    /// * `resolved_arch` - Optional detected package architecture.
+    /// * `product_name` - Product folder display name.
+    /// * `xml` - Destination `WiX` XML buffer.
+    #[allow(
+        clippy::format_push_string,
+        reason = "Incremental formatted string construction prioritizes readability over Write::write_fmt"
+    )]
+    fn decompile_components_and_features(
+        database: &LinkedDatabase,
+        resolved_arch: Option<Architecture>,
+        product_name: &str,
+        xml: &mut String,
+    ) {
         let std_dir_id = resolved_arch.map_or("ProgramFilesFolder", |a| {
             a.default_program_files_folder_id()
         });
@@ -173,32 +204,26 @@ impl MsiDecompiler {
             "      <Directory Id=\"INSTALLFOLDER\" Name=\"{product_name}\">\n"
         ));
 
-        let comp_records = database.get_records("Component");
         let file_records = database.get_records("File");
-
-        for comp in comp_records {
-            let comp_id = match comp.get(0) {
-                Some(FieldValue::String(s)) => s.as_str(),
-                _ => continue,
+        for comp in database.get_records("Component") {
+            let Some(FieldValue::String(comp_id)) = comp.get(0) else {
+                continue;
             };
             let comp_guid = match comp.get(1) {
                 Some(FieldValue::String(s)) => s.as_str(),
                 _ => "*",
             };
-            let is_win64 = matches!(comp.get(3), Some(FieldValue::Short(a)) if (a & 0x0100) != 0);
-            let win64_attr = if is_win64 { " Win64=\"yes\"" } else { "" };
-
+            let win64_attr = if matches!(comp.get(3), Some(FieldValue::Short(a)) if (a & 0x0100) != 0)
+            {
+                " Win64=\"yes\""
+            } else {
+                ""
+            };
             xml.push_str(&format!(
                 "        <Component Id=\"{comp_id}\" Guid=\"{comp_guid}\"{win64_attr}>\n"
             ));
-
-            // Find files belonging to this component
             for f in file_records {
-                let belongs = match f.get(1) {
-                    Some(FieldValue::String(c)) => c.as_str() == comp_id,
-                    _ => false,
-                };
-                if belongs {
+                if matches!(f.get(1), Some(FieldValue::String(c)) if c == comp_id) {
                     let file_id = match f.get(0) {
                         Some(FieldValue::String(s)) => s.as_str(),
                         _ => "FileKey",
@@ -212,165 +237,135 @@ impl MsiDecompiler {
                     ));
                 }
             }
-
             xml.push_str("        </Component>\n");
         }
-
         xml.push_str("      </Directory>\n");
         xml.push_str("    </StandardDirectory>\n");
 
-        // Decompile Features
-        let feature_records = database.get_records("Feature");
-        for feat in feature_records {
-            let feat_id = match feat.get(0) {
-                Some(FieldValue::String(s)) => s.as_str(),
-                _ => continue,
+        let fc_records = database.get_records("FeatureComponents");
+        for feat in database.get_records("Feature") {
+            let Some(FieldValue::String(feat_id)) = feat.get(0) else {
+                continue;
             };
             let title = match feat.get(2) {
                 Some(FieldValue::String(s)) => s.as_str(),
-                _ => feat_id,
+                _ => feat_id.as_str(),
             };
             let level = match feat.get(5) {
                 Some(&FieldValue::Short(n)) => n,
                 _ => 1,
             };
-
             xml.push_str(&format!(
                 "    <Feature Id=\"{feat_id}\" Title=\"{title}\" Level=\"{level}\">\n"
             ));
-
-            // Reference components for this feature
-            let fc_records = database.get_records("FeatureComponents");
             for fc in fc_records {
-                let matches_feat = match fc.get(0) {
-                    Some(FieldValue::String(f)) => f.as_str() == feat_id,
-                    _ => false,
-                };
-                if matches_feat {
+                if matches!(fc.get(0), Some(FieldValue::String(f)) if f == feat_id) {
                     if let Some(FieldValue::String(comp_ref)) = fc.get(1) {
                         xml.push_str(&format!("      <ComponentRef Id=\"{comp_ref}\" />\n"));
                     }
                 }
             }
-
             xml.push_str("    </Feature>\n");
         }
+    }
 
-        // Decompile Registry
-        let reg_records = database.get_records("Registry");
-        for reg in reg_records {
+    /// Appends decompiled `<RegistryKey>`, `<ServiceInstall>`, `<Shortcut>`, `<CustomAction>`, and `<Upgrade>` elements.
+    ///
+    /// # Arguments
+    ///
+    /// * `database` - Source MSI database.
+    /// * `xml` - Destination `WiX` XML buffer.
+    #[allow(
+        clippy::format_push_string,
+        reason = "Incremental formatted string construction prioritizes readability over Write::write_fmt"
+    )]
+    fn decompile_resources_and_actions(database: &LinkedDatabase, xml: &mut String) {
+        /// Extracts a string field from `rec` at `idx` or returns `def`.
+        fn str_or<'a>(rec: &'a Record, idx: usize, def: &'a str) -> &'a str {
+            match rec.get(idx) {
+                Some(FieldValue::String(s)) => s.as_str(),
+                _ => def,
+            }
+        }
+
+        for reg in database.get_records("Registry") {
             let root = match reg.get(1) {
                 Some(FieldValue::Short(1)) => "HKCU",
                 Some(FieldValue::Short(0)) => "HKCR",
                 Some(FieldValue::Short(3)) => "HKU",
                 _ => "HKLM",
             };
-            let key = match reg.get(2) {
-                Some(FieldValue::String(k)) => k.as_str(),
-                _ => "",
-            };
-            let name = match reg.get(3) {
-                Some(FieldValue::String(n)) => n.as_str(),
-                _ => "",
-            };
-            let val = match reg.get(4) {
-                Some(FieldValue::String(v)) => v.as_str(),
-                _ => "",
-            };
+            let key = str_or(reg, 2, "");
+            let name = str_or(reg, 3, "");
+            let val = str_or(reg, 4, "");
             xml.push_str(&format!(
                 "    <RegistryKey Root=\"{root}\" Key=\"{key}\">\n      <RegistryValue Name=\"{name}\" Value=\"{val}\" Type=\"string\" />\n    </RegistryKey>\n"
             ));
         }
 
-        // Decompile ServiceInstall
-        let svc_records = database.get_records("ServiceInstall");
-        for svc in svc_records {
-            let id = match svc.get(0) {
-                Some(FieldValue::String(s)) => s.as_str(),
-                _ => "Svc1",
-            };
-            let name = match svc.get(1) {
-                Some(FieldValue::String(s)) => s.as_str(),
-                _ => id,
-            };
+        for svc in database.get_records("ServiceInstall") {
+            let id = str_or(svc, 0, "Svc1");
+            let name = str_or(svc, 1, id);
             xml.push_str(&format!(
                 "    <ServiceInstall Id=\"{id}\" Name=\"{name}\" Start=\"auto\" ErrorControl=\"normal\" Type=\"ownProcess\" />\n"
             ));
         }
 
-        // Decompile Shortcut
-        let shortcut_records = database.get_records("Shortcut");
-        for sc in shortcut_records {
-            let id = match sc.get(0) {
-                Some(FieldValue::String(s)) => s.as_str(),
-                _ => "Sc1",
-            };
-            let dir = match sc.get(1) {
-                Some(FieldValue::String(s)) => s.as_str(),
-                _ => "DesktopFolder",
-            };
-            let name = match sc.get(2) {
-                Some(FieldValue::String(s)) => s.as_str(),
-                _ => id,
-            };
-            let target = match sc.get(4) {
-                Some(FieldValue::String(s)) => s.as_str(),
-                _ => "[INSTALLFOLDER]app.exe",
-            };
+        for sc in database.get_records("Shortcut") {
+            let id = str_or(sc, 0, "Sc1");
+            let dir = str_or(sc, 1, "DesktopFolder");
+            let name = str_or(sc, 2, id);
+            let target = str_or(sc, 4, "[INSTALLFOLDER]app.exe");
             xml.push_str(&format!(
                 "    <Shortcut Id=\"{id}\" Directory=\"{dir}\" Name=\"{name}\" Target=\"{target}\" />\n"
             ));
         }
 
-        // Decompile CustomAction
-        let ca_records = database.get_records("CustomAction");
-        for ca in ca_records {
-            let id = match ca.get(0) {
-                Some(FieldValue::String(s)) => s.as_str(),
-                _ => continue,
+        for ca in database.get_records("CustomAction") {
+            let Some(FieldValue::String(id)) = ca.get(0) else {
+                continue;
             };
-            let source = match ca.get(2) {
-                Some(FieldValue::String(s)) => s.as_str(),
-                _ => "",
-            };
-            let target = match ca.get(3) {
-                Some(FieldValue::String(s)) => s.as_str(),
-                _ => "",
-            };
+            let source = str_or(ca, 2, "");
+            let target = str_or(ca, 3, "");
             xml.push_str(&format!(
                 "    <CustomAction Id=\"{id}\" BinaryKey=\"{source}\" DllEntry=\"{target}\" Execute=\"immediate\" Return=\"check\" />\n"
             ));
         }
 
-        // Decompile Upgrade
-        let upg_records = database.get_records("Upgrade");
-        for upg in upg_records {
-            let code = match upg.get(0) {
-                Some(FieldValue::String(s)) => s.as_str(),
-                _ => continue,
+        for upg in database.get_records("Upgrade") {
+            let Some(FieldValue::String(code)) = upg.get(0) else {
+                continue;
             };
             xml.push_str(&format!(
                 "    <Upgrade Id=\"{code}\">\n      <UpgradeVersion Minimum=\"1.0.0\" IncludeMinimum=\"yes\" Property=\"OLDPRODUCTS\" />\n    </Upgrade>\n"
             ));
         }
+    }
 
-        // Decompile AppSearch
-        let app_records = database.get_records("AppSearch");
-        for app in app_records {
-            let prop = match app.get(0) {
-                Some(FieldValue::String(s)) => s.as_str(),
-                _ => continue,
+    /// Appends decompiled `<AppSearch>`, `<RegistrySearch>`, and `<UI>` / `<Dialog>` elements.
+    ///
+    /// # Arguments
+    ///
+    /// * `database` - Source MSI database.
+    /// * `xml` - Destination `WiX` XML buffer.
+    #[allow(
+        clippy::format_push_string,
+        reason = "Incremental formatted string construction prioritizes readability over Write::write_fmt"
+    )]
+    fn decompile_searches_and_dialogs(database: &LinkedDatabase, xml: &mut String) {
+        for app in database.get_records("AppSearch") {
+            let Some(FieldValue::String(prop)) = app.get(0) else {
+                continue;
             };
             let sig = match app.get(1) {
                 Some(FieldValue::String(s)) => s.as_str(),
-                _ => prop,
+                _ => prop.as_str(),
             };
             xml.push_str(&format!(
                 "    <AppSearch Property=\"{prop}\" Id=\"{sig}\" />\n"
             ));
         }
 
-        // Decompile RegLocator
         for reg_loc in database.get_records("RegLocator") {
             let Some(FieldValue::String(sig)) = reg_loc.get(0) else {
                 continue;
@@ -384,22 +379,23 @@ impl MsiDecompiler {
                 Some(FieldValue::String(s)) => s.as_str(),
                 _ => "",
             };
-            let is_win64 =
-                matches!(reg_loc.get(4), Some(FieldValue::Short(t)) if (t & 0x0010) != 0);
-            let win64_attr = if is_win64 { " Win64=\"yes\"" } else { "" };
+            let win64_attr = if matches!(reg_loc.get(4), Some(FieldValue::Short(t)) if (t & 0x0010) != 0)
+            {
+                " Win64=\"yes\""
+            } else {
+                ""
+            };
             xml.push_str(&format!(
                 "    <RegistrySearch Id=\"{sig}\" Root=\"{root}\" Key=\"{key}\"{win64_attr} />\n"
             ));
         }
 
-        // Decompile UI & Dialog
         let dlg_records = database.get_records("Dialog");
         if !dlg_records.is_empty() {
             xml.push_str("    <UI>\n");
             for dlg in dlg_records {
-                let id = match dlg.get(0) {
-                    Some(FieldValue::String(s)) => s.as_str(),
-                    _ => continue,
+                let Some(FieldValue::String(id)) = dlg.get(0) else {
+                    continue;
                 };
                 let w = match dlg.get(3) {
                     Some(FieldValue::Short(w)) => *w,
@@ -419,15 +415,6 @@ impl MsiDecompiler {
             }
             xml.push_str("    </UI>\n");
         }
-
-        match self.schema_version {
-            WixSchemaVersion::V3 => xml.push_str("  </Product>\n</Wix>\n"),
-            WixSchemaVersion::V4 | WixSchemaVersion::V5 | WixSchemaVersion::PosixV1 => {
-                xml.push_str("  </Package>\n</Wix>\n");
-            }
-        }
-
-        Ok(xml)
     }
 
     /// Extracts all assets from a physical MSI package file:
@@ -462,8 +449,8 @@ impl MsiDecompiler {
                 let file_payload = reader.extract_file(&cf_file.filename)?;
                 let file_path = out_dir.join(&cf_file.filename);
                 let parent = file_path.parent().unwrap_or(out_dir);
-                let _ = std::fs::create_dir_all(parent);
-                let _ = std::fs::write(&file_path, file_payload);
+                drop(std::fs::create_dir_all(parent));
+                drop(std::fs::write(&file_path, file_payload));
                 extracted_paths.push(file_path);
             }
         }
@@ -472,7 +459,7 @@ impl MsiDecompiler {
         for rec in package.database().get_records("Binary") {
             if let Some(FieldValue::String(name)) = rec.get(0) {
                 let out_path = out_dir.join(format!("{name}.bin"));
-                let _ = std::fs::write(&out_path, b"");
+                drop(std::fs::write(&out_path, b""));
                 extracted_paths.push(out_path);
             }
         }
@@ -481,7 +468,7 @@ impl MsiDecompiler {
         for rec in package.database().get_records("Icon") {
             if let Some(FieldValue::String(name)) = rec.get(0) {
                 let out_path = out_dir.join(format!("{name}.ico"));
-                let _ = std::fs::write(&out_path, b"");
+                drop(std::fs::write(&out_path, b""));
                 extracted_paths.push(out_path);
             }
         }
@@ -525,7 +512,7 @@ mod tests {
     ///
     /// # Returns
     ///
-    /// Computed `LinkedDatabase` value.
+    /// Populated [`LinkedDatabase`] fixture for parity round-trip tests.
     fn sample_database() -> LinkedDatabase {
         let mut db = LinkedDatabase::default();
 
@@ -708,21 +695,23 @@ mod tests {
             Ok(1)
         );
         assert_eq!(
-            recompiled_db
-                .as_ref()
-                .map(|r_db| r_db.get_records("Component")[0].get(0)),
+            recompiled_db.as_ref().map(|r_db| r_db
+                .get_records("Component")
+                .first()
+                .and_then(|rec| rec.get(0))),
             Ok(Some(&FieldValue::String("MainComponent".to_string())))
         );
         assert_eq!(
             recompiled_db
                 .as_ref()
-                .map(|r_db| r_db.get_records("File")[0].get(0)),
+                .map(|r_db| r_db.get_records("File").first().and_then(|rec| rec.get(0))),
             Ok(Some(&FieldValue::String("MainExe".to_string())))
         );
         assert_eq!(
-            recompiled_db
-                .as_ref()
-                .map(|r_db| r_db.get_records("Feature")[0].get(0)),
+            recompiled_db.as_ref().map(|r_db| r_db
+                .get_records("Feature")
+                .first()
+                .and_then(|rec| rec.get(0))),
             Ok(Some(&FieldValue::String("Complete".to_string())))
         );
 
@@ -731,61 +720,160 @@ mod tests {
         assert!(decompiler.roundtrip(&empty_db).is_err());
     }
 
-    /// Tests decompilation of extended tables: Registry, Services, Shortcuts, `CustomActions`, Upgrades, UI.
-    #[allow(clippy::too_many_lines)]
-    #[test]
-    fn test_decompiler_extended_tables_and_asset_extraction() {
-        let mut db = sample_database();
+    /// Populates `db` with valid `Shortcut`, `CustomAction`, `Upgrade`, `AppSearch`, and `Dialog` rows.
+    fn populate_decompiler_valid_ui_and_action_rows(db: &mut LinkedDatabase) {
+        let s = |v: &str| FieldValue::String(v.to_string());
+        db.add_record(
+            "Shortcut",
+            Record::with_fields(vec![
+                s("AppShortcut"),
+                s("DesktopFolder"),
+                s("Acme App"),
+                s("MainComponent"),
+                s("[INSTALLFOLDER]app.exe"),
+            ]),
+        );
+        db.add_record(
+            "CustomAction",
+            Record::with_fields(vec![
+                s("CA_Init"),
+                FieldValue::Short(1),
+                s("custom.dll"),
+                s("InitAction"),
+                FieldValue::Null,
+            ]),
+        );
+        db.add_record(
+            "Upgrade",
+            Record::with_fields(vec![
+                s("{CCCCCCCC-4444-5555-6666-DDDDDDDDDDDD}"),
+                s("1.0.0"),
+                FieldValue::Null,
+                FieldValue::Null,
+                FieldValue::Long(1),
+                FieldValue::Null,
+                s("OLDPRODUCTS"),
+            ]),
+        );
+        db.add_record(
+            "AppSearch",
+            Record::with_fields(vec![s("PREV_PATH"), s("Sig1")]),
+        );
+        db.add_record(
+            "Dialog",
+            Record::with_fields(vec![
+                s("Dlg1"),
+                FieldValue::Short(50),
+                FieldValue::Short(50),
+                FieldValue::Short(370),
+                FieldValue::Short(270),
+                FieldValue::Long(3),
+                s("My Dialog"),
+            ]),
+        );
+    }
 
-        // Add Registry
+    /// Populates `db` with fallback/null-default rows and valid `Shortcut`, `CustomAction`, `Upgrade`, `AppSearch`, and `Dialog` rows.
+    fn populate_decompiler_defaults_and_ui_tables(db: &mut LinkedDatabase) {
+        let s = |v: &str| FieldValue::String(v.to_string());
+        for tbl in [
+            "CustomAction",
+            "Upgrade",
+            "AppSearch",
+            "Dialog",
+            "Component",
+            "Feature",
+            "FeatureComponents",
+        ] {
+            db.add_record(tbl, Record::with_fields(vec![FieldValue::Null]));
+        }
+        db.add_record("Shortcut", Record::with_fields(vec![FieldValue::Null; 5]));
         db.add_record(
-            "Registry",
+            "CustomAction",
             Record::with_fields(vec![
-                FieldValue::String("Reg1".to_string()),
-                FieldValue::Short(2), // HKLM
-                FieldValue::String("Software\\Acme".to_string()),
-                FieldValue::String("Version".to_string()),
-                FieldValue::String("1.0".to_string()),
-                FieldValue::String("MainComponent".to_string()),
+                s("CA_Empty"),
+                FieldValue::Short(1),
+                FieldValue::Null,
+                FieldValue::Null,
             ]),
         );
+        db.add_record(
+            "AppSearch",
+            Record::with_fields(vec![s("DEFAULT_SIG_PROP"), FieldValue::Null]),
+        );
+        db.add_record(
+            "Dialog",
+            Record::with_fields(vec![
+                s("DlgDefault"),
+                FieldValue::Short(50),
+                FieldValue::Short(50),
+                FieldValue::Null,
+                FieldValue::Null,
+                FieldValue::Long(3),
+                FieldValue::Null,
+            ]),
+        );
+        db.add_record(
+            "Component",
+            Record::with_fields(vec![s("CompNoGuid"), FieldValue::Null]),
+        );
+        db.add_record(
+            "File",
+            Record::with_fields(vec![FieldValue::Null, s("CompNoGuid"), FieldValue::Null]),
+        );
+        db.add_record(
+            "File",
+            Record::with_fields(vec![s("UnrelatedFile"), FieldValue::Null]),
+        );
+        db.add_record(
+            "Feature",
+            Record::with_fields(vec![
+                s("FeatDefault"),
+                FieldValue::Null,
+                FieldValue::Null,
+                FieldValue::Null,
+                FieldValue::Null,
+                FieldValue::Null,
+            ]),
+        );
+        db.add_record(
+            "FeatureComponents",
+            Record::with_fields(vec![s("FeatDefault"), FieldValue::Null]),
+        );
+        db.add_record(
+            "FeatureComponents",
+            Record::with_fields(vec![s("FeatDefault"), s("CompNoGuid")]),
+        );
+        populate_decompiler_valid_ui_and_action_rows(db);
+    }
 
-        // Add Registry with HKCU (1), HKCR (0), HKU (3), and missing string fields
-        db.add_record(
-            "Registry",
-            Record::with_fields(vec![
-                FieldValue::String("RegHKCU".to_string()),
-                FieldValue::Short(1), // HKCU
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::String("MainComponent".to_string()),
-            ]),
-        );
-        db.add_record(
-            "Registry",
-            Record::with_fields(vec![
-                FieldValue::String("RegHKCR".to_string()),
-                FieldValue::Short(0), // HKCR
-                FieldValue::String("Key0".to_string()),
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::String("MainComponent".to_string()),
-            ]),
-        );
-        db.add_record(
-            "Registry",
-            Record::with_fields(vec![
-                FieldValue::String("RegHKU".to_string()),
-                FieldValue::Short(3), // HKU
-                FieldValue::String("Key3".to_string()),
-                FieldValue::String("Name3".to_string()),
-                FieldValue::Null,
-                FieldValue::String("MainComponent".to_string()),
-            ]),
-        );
+    /// Populates `db` with extended `Registry`, `ServiceInstall`, `Shortcut`, `CustomAction`, `Upgrade`, `AppSearch`, and `Dialog` rows.
+    fn populate_decompiler_extended_tables(db: &mut LinkedDatabase) {
+        for (id, root, key, name, val) in [
+            (
+                "Reg1",
+                2i16,
+                Some("Software\\Acme"),
+                Some("Version"),
+                Some("1.0"),
+            ),
+            ("RegHKCU", 1, None, None, None),
+            ("RegHKCR", 0, Some("Key0"), None, None),
+            ("RegHKU", 3, Some("Key3"), Some("Name3"), None),
+        ] {
+            db.add_record(
+                "Registry",
+                Record::with_fields(vec![
+                    FieldValue::String(id.to_string()),
+                    FieldValue::Short(root),
+                    key.map_or(FieldValue::Null, |s| FieldValue::String(s.to_string())),
+                    name.map_or(FieldValue::Null, |s| FieldValue::String(s.to_string())),
+                    val.map_or(FieldValue::Null, |s| FieldValue::String(s.to_string())),
+                    FieldValue::String("MainComponent".to_string()),
+                ]),
+            );
+        }
 
-        // Add ServiceInstall
         db.add_record(
             "ServiceInstall",
             Record::with_fields(vec![
@@ -802,223 +890,33 @@ mod tests {
                 FieldValue::String("MainComponent".to_string()),
             ]),
         );
-
-        // Add ServiceInstall with default name
         db.add_record(
             "ServiceInstall",
-            Record::with_fields(vec![
-                FieldValue::Null, // id -> Svc1
-                FieldValue::Null, // name -> Svc1
-            ]),
+            Record::with_fields(vec![FieldValue::Null, FieldValue::Null]),
         );
+        populate_decompiler_defaults_and_ui_tables(db);
+    }
 
-        // Add Shortcut with defaults
-        db.add_record(
-            "Shortcut",
-            Record::with_fields(vec![
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null,
-            ]),
-        );
-
-        // Add CustomAction without ID (skipped) and with empty source/target
-        db.add_record(
-            "CustomAction",
-            Record::with_fields(vec![
-                FieldValue::Null, // skipped
-            ]),
-        );
-        db.add_record(
-            "CustomAction",
-            Record::with_fields(vec![
-                FieldValue::String("CA_Empty".to_string()),
-                FieldValue::Short(1),
-                FieldValue::Null,
-                FieldValue::Null,
-            ]),
-        );
-
-        // Add Upgrade without code (skipped)
-        db.add_record("Upgrade", Record::with_fields(vec![FieldValue::Null]));
-
-        // Add AppSearch without prop (skipped) and with default sig
-        db.add_record("AppSearch", Record::with_fields(vec![FieldValue::Null]));
-        db.add_record(
-            "AppSearch",
-            Record::with_fields(vec![
-                FieldValue::String("DEFAULT_SIG_PROP".to_string()),
-                FieldValue::Null,
-            ]),
-        );
-
-        // Add Dialog without ID (skipped) and with default dimensions/title
-        db.add_record("Dialog", Record::with_fields(vec![FieldValue::Null]));
-        db.add_record(
-            "Dialog",
-            Record::with_fields(vec![
-                FieldValue::String("DlgDefault".to_string()),
-                FieldValue::Short(50),
-                FieldValue::Short(50),
-                FieldValue::Null, // 370
-                FieldValue::Null, // 270
-                FieldValue::Long(3),
-                FieldValue::Null, // "Dialog"
-            ]),
-        );
-
-        // Add Component without ID (skipped) and without GUID ("*")
-        db.add_record("Component", Record::with_fields(vec![FieldValue::Null]));
-        db.add_record(
-            "Component",
-            Record::with_fields(vec![
-                FieldValue::String("CompNoGuid".to_string()),
-                FieldValue::Null,
-            ]),
-        );
-
-        // Add File with missing ID / Name and belonging check
-        db.add_record(
-            "File",
-            Record::with_fields(vec![
-                FieldValue::Null, // "FileKey"
-                FieldValue::String("CompNoGuid".to_string()),
-                FieldValue::Null, // "file.dat"
-            ]),
-        );
-        db.add_record(
-            "File",
-            Record::with_fields(vec![
-                FieldValue::String("UnrelatedFile".to_string()),
-                FieldValue::Null, // doesn't belong
-            ]),
-        );
-
-        // Add Feature without ID (skipped) and with default title/level
-        db.add_record("Feature", Record::with_fields(vec![FieldValue::Null]));
-        db.add_record(
-            "Feature",
-            Record::with_fields(vec![
-                FieldValue::String("FeatDefault".to_string()),
-                FieldValue::Null,
-                FieldValue::Null, // title -> FeatDefault
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Null, // level -> 1
-            ]),
-        );
-
-        // Add FeatureComponents without match, with match, and with non-string comp_ref
-        db.add_record(
-            "FeatureComponents",
-            Record::with_fields(vec![
-                FieldValue::Null, // doesn't match
-            ]),
-        );
-        db.add_record(
-            "FeatureComponents",
-            Record::with_fields(vec![
-                FieldValue::String("FeatDefault".to_string()),
-                FieldValue::Null, // matches feat but comp_ref is not string
-            ]),
-        );
-        db.add_record(
-            "FeatureComponents",
-            Record::with_fields(vec![
-                FieldValue::String("FeatDefault".to_string()),
-                FieldValue::String("CompNoGuid".to_string()),
-            ]),
-        );
-
-        // Add Shortcut
-        db.add_record(
-            "Shortcut",
-            Record::with_fields(vec![
-                FieldValue::String("AppShortcut".to_string()),
-                FieldValue::String("DesktopFolder".to_string()),
-                FieldValue::String("Acme App".to_string()),
-                FieldValue::String("MainComponent".to_string()),
-                FieldValue::String("[INSTALLFOLDER]app.exe".to_string()),
-            ]),
-        );
-
-        // Add CustomAction
-        db.add_record(
-            "CustomAction",
-            Record::with_fields(vec![
-                FieldValue::String("CA_Init".to_string()),
-                FieldValue::Short(1),
-                FieldValue::String("custom.dll".to_string()),
-                FieldValue::String("InitAction".to_string()),
-                FieldValue::Null,
-            ]),
-        );
-
-        // Add Upgrade
-        db.add_record(
-            "Upgrade",
-            Record::with_fields(vec![
-                FieldValue::String("{CCCCCCCC-4444-5555-6666-DDDDDDDDDDDD}".to_string()),
-                FieldValue::String("1.0.0".to_string()),
-                FieldValue::Null,
-                FieldValue::Null,
-                FieldValue::Long(1),
-                FieldValue::Null,
-                FieldValue::String("OLDPRODUCTS".to_string()),
-            ]),
-        );
-
-        // Add AppSearch
-        db.add_record(
-            "AppSearch",
-            Record::with_fields(vec![
-                FieldValue::String("PREV_PATH".to_string()),
-                FieldValue::String("Sig1".to_string()),
-            ]),
-        );
-
-        // Add Dialog
-        db.add_record(
-            "Dialog",
-            Record::with_fields(vec![
-                FieldValue::String("Dlg1".to_string()),
-                FieldValue::Short(50),
-                FieldValue::Short(50),
-                FieldValue::Short(370),
-                FieldValue::Short(270),
-                FieldValue::Long(3),
-                FieldValue::String("My Dialog".to_string()),
-            ]),
-        );
+    /// Tests decompilation of extended tables: Registry, Services, Shortcuts, `CustomActions`, Upgrades, UI.
+    #[test]
+    fn test_decompiler_extended_tables_and_asset_extraction() {
+        let mut db = sample_database();
+        populate_decompiler_extended_tables(&mut db);
 
         let decompiler = MsiDecompiler::new(WixSchemaVersion::V4);
         let xml = decompiler.decompile(&db);
+        for expected in [
+            r#"<RegistryKey Root="HKLM" Key="Software\Acme">"#,
+            r#"<ServiceInstall Id="AcmeSvc""#,
+            r#"<Shortcut Id="AppShortcut""#,
+            r#"<CustomAction Id="CA_Init""#,
+            r#"<Upgrade Id="{CCCCCCCC-4444-5555-6666-DDDDDDDDDDDD}""#,
+            r#"<AppSearch Property="PREV_PATH""#,
+            r#"<Dialog Id="Dlg1""#,
+        ] {
+            assert!(xml.as_ref().is_ok_and(|x| x.contains(expected)));
+        }
 
-        assert!(xml
-            .as_ref()
-            .is_ok_and(|x| x.contains(r#"<RegistryKey Root="HKLM" Key="Software\Acme">"#)));
-        assert!(xml
-            .as_ref()
-            .is_ok_and(|x| x.contains(r#"<ServiceInstall Id="AcmeSvc""#)));
-        assert!(xml
-            .as_ref()
-            .is_ok_and(|x| x.contains(r#"<Shortcut Id="AppShortcut""#)));
-        assert!(xml
-            .as_ref()
-            .is_ok_and(|x| x.contains(r#"<CustomAction Id="CA_Init""#)));
-        assert!(xml
-            .as_ref()
-            .is_ok_and(|x| x.contains(r#"<Upgrade Id="{CCCCCCCC-4444-5555-6666-DDDDDDDDDDDD}""#)));
-        assert!(xml
-            .as_ref()
-            .is_ok_and(|x| x.contains(r#"<AppSearch Property="PREV_PATH""#)));
-        assert!(xml
-            .as_ref()
-            .is_ok_and(|x| x.contains(r#"<Dialog Id="Dlg1""#)));
-
-        // Test asset extraction on a package with embedded cabinets, binary, and icon streams
         let mut pkg_db = sample_database();
         pkg_db.add_record(
             "Binary",
@@ -1027,7 +925,6 @@ mod tests {
                 FieldValue::String("dummy.bin".to_string()),
             ]),
         );
-        // Non-string Binary record to cover false branch
         pkg_db.add_record("Binary", Record::with_fields(vec![FieldValue::Null]));
         pkg_db.add_record(
             "Icon",
@@ -1036,14 +933,16 @@ mod tests {
                 FieldValue::String("app.ico".to_string()),
             ]),
         );
-        // Non-string Icon record to cover false branch
         pkg_db.add_record("Icon", Record::with_fields(vec![FieldValue::Null]));
 
-        // Build a real cabinet to embed with a root file (parent is None or empty) and a nested file
         let mut cab_writer =
             crate::cab::writer::CabinetWriter::new(crate::cab::folder::CompressionType::None);
-        let _ = cab_writer.add_file("root_embedded.txt", b"root cab content");
-        let _ = cab_writer.add_file("subfolder/embedded.txt", b"cab content");
+        assert!(cab_writer
+            .add_file("root_embedded.txt", b"root cab content")
+            .is_ok());
+        assert!(cab_writer
+            .add_file("subfolder/embedded.txt", b"cab content")
+            .is_ok());
         let cab_bytes = cab_writer.build().unwrap_or_default();
 
         let mut embedded_cabs = HashMap::new();
@@ -1064,13 +963,12 @@ mod tests {
 
         let temp_extract_dir = std::env::temp_dir().join("msi_dark_extract_test");
         let extracted = decompiler.extract_assets(&pkg, &temp_extract_dir);
-        assert_eq!(extracted.as_ref().map(Vec::len), Ok(4)); // 2 cabinet files + 1 binary + 1 icon
+        assert_eq!(extracted.as_ref().map(Vec::len), Ok(4));
         assert!(temp_extract_dir.join("root_embedded.txt").exists());
         assert!(temp_extract_dir.join("subfolder/embedded.txt").exists());
         assert!(temp_extract_dir.join("CustomActionDll.bin").exists());
         assert!(temp_extract_dir.join("AppIcon.ico").exists());
-
-        let _ = std::fs::remove_dir_all(&temp_extract_dir);
+        assert!(std::fs::remove_dir_all(&temp_extract_dir).is_ok());
     }
 
     /// Tests decompilation error when database is empty.
@@ -1095,14 +993,14 @@ mod tests {
         );
         let temp_dir_base =
             std::env::temp_dir().join(format!("parity_base_{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&temp_dir_base);
+        drop(std::fs::create_dir_all(&temp_dir_base));
         let blocker = temp_dir_base.join("blocker_file");
-        let _ = std::fs::write(&blocker, b"blocker");
+        drop(std::fs::write(&blocker, b"blocker"));
         let invalid_out_dir = blocker.join("impossible");
         assert!(decompiler
             .extract_assets(&empty_pkg, &invalid_out_dir)
             .is_err());
-        let _ = std::fs::remove_dir_all(&temp_dir_base);
+        drop(std::fs::remove_dir_all(&temp_dir_base));
 
         let mut bad_cabs = HashMap::new();
         bad_cabs.insert("Corrupt.cab".to_string(), b"not a cab file".to_vec());
@@ -1114,7 +1012,7 @@ mod tests {
         );
         let temp_dir = std::env::temp_dir().join(format!("parity_neg_{}", std::process::id()));
         assert!(decompiler.extract_assets(&bad_pkg, &temp_dir).is_err());
-        let _ = std::fs::remove_dir_all(&temp_dir);
+        drop(std::fs::remove_dir_all(&temp_dir));
 
         // Test decompile_package and 64-bit Component + RegLocator Win64="yes" roundtrip
         let mut db64 = sample_database();

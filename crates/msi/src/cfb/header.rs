@@ -349,11 +349,80 @@ impl CfbHeader {
         &mut self.difat_table
     }
 
-    /// Parses and rigorously validates a CFB header from a byte slice ([MS-CFB] 2.2).
+    /// Validates the fixed 40-byte preamble of a 512-byte CFB header (`[MS-CFB]` 2.2) and returns its [`CfbVersion`].
     ///
     /// # Arguments
     ///
-    /// * `bytes` - Byte slice containing at least 512 bytes.
+    /// * `bytes` - Header byte slice of at least [`CFB_HEADER_SIZE`] bytes.
+    ///
+    /// # Returns
+    ///
+    /// Validated [`CfbVersion`] (`V3` or `V4`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MsiError`] if signature, CLSID, minor/major version, byte order, shifts, or reserved bytes violate `[MS-CFB]`.
+    fn validate_header_preamble(bytes: &[u8]) -> Result<CfbVersion> {
+        let mut sig = [0u8; 8];
+        sig.copy_from_slice(bytes.get(0..8).unwrap_or_default());
+        if sig != CFB_SIGNATURE {
+            return Err(MsiError::InvalidCfbSignature { found: sig });
+        }
+
+        let mut clsid = [0u8; 16];
+        clsid.copy_from_slice(bytes.get(8..24).unwrap_or_default());
+        if clsid != [0u8; 16] {
+            return Err(MsiError::InvalidCfbClsid { found: clsid });
+        }
+
+        let minor_version = crate::error::read_u16_le(bytes, 24);
+        if minor_version != CFB_MINOR_VERSION {
+            return Err(MsiError::InvalidCfbMinorVersion {
+                found: minor_version,
+            });
+        }
+
+        let major_raw = crate::error::read_u16_le(bytes, 26);
+        let version = match major_raw {
+            3 => CfbVersion::V3,
+            4 => CfbVersion::V4,
+            _ => return Err(MsiError::InvalidCfbMajorVersion { found: major_raw }),
+        };
+
+        let byte_order = crate::error::read_u16_le(bytes, 28);
+        if byte_order != CFB_BYTE_ORDER_LE {
+            return Err(MsiError::InvalidCfbByteOrder { found: byte_order });
+        }
+
+        let sector_shift = crate::error::read_u16_le(bytes, 30);
+        if sector_shift != version.sector_shift() {
+            return Err(MsiError::InvalidCfbSectorShift {
+                major_version: version.major_number(),
+                shift: sector_shift,
+            });
+        }
+
+        let mini_sector_shift = crate::error::read_u16_le(bytes, 32);
+        if mini_sector_shift != CFB_MINI_SECTOR_SHIFT_STANDARD {
+            return Err(MsiError::InvalidCfbMiniSectorShift {
+                shift: mini_sector_shift,
+            });
+        }
+
+        let mut reserved = [0u8; 6];
+        reserved.copy_from_slice(bytes.get(34..40).unwrap_or_default());
+        if reserved != [0u8; 6] {
+            return Err(MsiError::InvalidCfbReserved { found: reserved });
+        }
+
+        Ok(version)
+    }
+
+    /// Parses and validates a 512-byte CFB header (`[MS-CFB]` 2.2).
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - Raw container byte slice starting at offset `0` (must be at least 512 bytes).
     ///
     /// # Returns
     ///
@@ -373,7 +442,6 @@ impl CfbHeader {
     /// - [`MsiError::InvalidCfbReserved`] if reserved 6 bytes are non-zero.
     /// - [`MsiError::InvalidCfbDirectorySectors`] if v3 directory sector count is non-zero.
     /// - [`MsiError::InvalidCfbMiniStreamCutoff`] if mini stream cutoff is not 4096.
-    #[allow(clippy::too_many_lines)]
     pub fn parse(bytes: &[u8]) -> Result<Self> {
         if bytes.len() < CFB_HEADER_SIZE {
             return Err(MsiError::CfbCorrupted {
@@ -385,68 +453,9 @@ impl CfbHeader {
             });
         }
 
-        // 1. Signature (8 bytes)
-        let mut sig = [0u8; 8];
-        sig.copy_from_slice(&bytes[0..8]);
-        if sig != CFB_SIGNATURE {
-            return Err(MsiError::InvalidCfbSignature { found: sig });
-        }
+        let version = Self::validate_header_preamble(bytes)?;
 
-        // 2. Header CLSID (16 bytes, must be all zeroes)
-        let mut clsid = [0u8; 16];
-        clsid.copy_from_slice(&bytes[8..24]);
-        if clsid != [0u8; 16] {
-            return Err(MsiError::InvalidCfbClsid { found: clsid });
-        }
-
-        // 3. Minor Version (2 bytes, must be 0x003E)
-        let minor_version = u16::from_le_bytes([bytes[24], bytes[25]]);
-        if minor_version != CFB_MINOR_VERSION {
-            return Err(MsiError::InvalidCfbMinorVersion {
-                found: minor_version,
-            });
-        }
-
-        // 4. Major Version (2 bytes, must be 3 or 4)
-        let major_raw = u16::from_le_bytes([bytes[26], bytes[27]]);
-        let version = match major_raw {
-            3 => CfbVersion::V3,
-            4 => CfbVersion::V4,
-            _ => return Err(MsiError::InvalidCfbMajorVersion { found: major_raw }),
-        };
-
-        // 5. Byte Order (2 bytes, must be 0xFFFE)
-        let byte_order = u16::from_le_bytes([bytes[28], bytes[29]]);
-        if byte_order != CFB_BYTE_ORDER_LE {
-            return Err(MsiError::InvalidCfbByteOrder { found: byte_order });
-        }
-
-        // 6. Sector Shift (2 bytes, 9 for v3, 12 for v4)
-        let sector_shift = u16::from_le_bytes([bytes[30], bytes[31]]);
-        if sector_shift != version.sector_shift() {
-            return Err(MsiError::InvalidCfbSectorShift {
-                major_version: version.major_number(),
-                shift: sector_shift,
-            });
-        }
-
-        // 7. Mini Sector Shift (2 bytes, must be 6)
-        let mini_sector_shift = u16::from_le_bytes([bytes[32], bytes[33]]);
-        if mini_sector_shift != CFB_MINI_SECTOR_SHIFT_STANDARD {
-            return Err(MsiError::InvalidCfbMiniSectorShift {
-                shift: mini_sector_shift,
-            });
-        }
-
-        // 8. Reserved (6 bytes, must be all zeroes)
-        let mut reserved = [0u8; 6];
-        reserved.copy_from_slice(&bytes[34..40]);
-        if reserved != [0u8; 6] {
-            return Err(MsiError::InvalidCfbReserved { found: reserved });
-        }
-
-        // 9. Number of Directory Sectors (4 bytes; must be 0 if v3)
-        let num_dir_sectors = u32::from_le_bytes([bytes[40], bytes[41], bytes[42], bytes[43]]);
+        let num_dir_sectors = crate::error::read_u32_le(bytes, 40);
         if version == CfbVersion::V3 && num_dir_sectors != 0 {
             return Err(MsiError::InvalidCfbDirectorySectors {
                 major_version: 3,
@@ -454,50 +463,39 @@ impl CfbHeader {
             });
         }
 
-        // 10. Number of FAT Sectors (4 bytes)
-        let num_fat_sectors = u32::from_le_bytes([bytes[44], bytes[45], bytes[46], bytes[47]]);
+        let num_fat_sectors = crate::error::read_u32_le(bytes, 44);
+        let first_dir_sector = SectorId::new(crate::error::read_u32_le(bytes, 48));
+        let transaction_sig = crate::error::read_u32_le(bytes, 52);
 
-        // 11. First Directory Sector Location (4 bytes)
-        let first_dir_sector = SectorId::new(u32::from_le_bytes([
-            bytes[48], bytes[49], bytes[50], bytes[51],
-        ]));
-
-        // 12. Transaction Signature Number (4 bytes)
-        let transaction_sig = u32::from_le_bytes([bytes[52], bytes[53], bytes[54], bytes[55]]);
-
-        // 13. Mini Stream Cutoff Size (4 bytes, must be 4096)
-        let mini_stream_cutoff = u32::from_le_bytes([bytes[56], bytes[57], bytes[58], bytes[59]]);
+        let mini_stream_cutoff = crate::error::read_u32_le(bytes, 56);
         if mini_stream_cutoff != CFB_MINI_STREAM_CUTOFF_STANDARD {
             return Err(MsiError::InvalidCfbMiniStreamCutoff {
                 cutoff: mini_stream_cutoff,
             });
         }
 
-        // 14. First MiniFAT Sector Location (4 bytes)
-        let first_minifat_sector = SectorId::new(u32::from_le_bytes([
-            bytes[60], bytes[61], bytes[62], bytes[63],
-        ]));
+        let first_minifat_sector = SectorId::new(crate::error::read_u32_le(bytes, 60));
+        let num_minifat_sectors = crate::error::read_u32_le(bytes, 64);
+        let first_difat_sector = SectorId::new(crate::error::read_u32_le(bytes, 68));
+        let num_difat_sectors = crate::error::read_u32_le(bytes, 72);
 
-        // 15. Number of MiniFAT Sectors (4 bytes)
-        let num_minifat_sectors = u32::from_le_bytes([bytes[64], bytes[65], bytes[66], bytes[67]]);
-
-        // 16. First DIFAT Sector Location (4 bytes)
-        let first_difat_sector = SectorId::new(u32::from_le_bytes([
-            bytes[68], bytes[69], bytes[70], bytes[71],
-        ]));
-
-        // 17. Number of DIFAT Sectors (4 bytes)
-        let num_difat_sectors = u32::from_le_bytes([bytes[72], bytes[73], bytes[74], bytes[75]]);
-
-        // 18. DIFAT Table (109 entries, 4 bytes each = 436 bytes)
         let mut difat_table = [SectorId::FREE; CFB_HEADER_DIFAT_ENTRIES];
         for (i, entry) in difat_table.iter_mut().enumerate() {
-            let offset = 76 + i * 4;
+            let offset = i.saturating_mul(4).saturating_add(76);
             let val = u32::from_le_bytes([
-                bytes[offset],
-                bytes[offset + 1],
-                bytes[offset + 2],
-                bytes[offset + 3],
+                bytes.get(offset).copied().unwrap_or_default(),
+                bytes
+                    .get(offset.saturating_add(1))
+                    .copied()
+                    .unwrap_or_default(),
+                bytes
+                    .get(offset.saturating_add(2))
+                    .copied()
+                    .unwrap_or_default(),
+                bytes
+                    .get(offset.saturating_add(3))
+                    .copied()
+                    .unwrap_or_default(),
             ]);
             *entry = SectorId::new(val);
         }
@@ -577,8 +575,12 @@ impl CfbHeader {
 
         // 18. DIFAT Table (109 entries)
         for (i, entry) in self.difat_table.iter().enumerate() {
-            let offset = 76 + i * 4;
-            buf[offset..offset + 4].copy_from_slice(&entry.as_u32().to_le_bytes());
+            let offset = i.saturating_mul(4).saturating_add(76);
+            crate::error::slice_copy(
+                buf.as_mut(),
+                offset..offset.saturating_add(4),
+                &entry.as_u32().to_le_bytes(),
+            );
         }
 
         buf

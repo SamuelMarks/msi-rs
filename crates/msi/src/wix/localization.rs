@@ -237,7 +237,7 @@ impl LocalizationCatalog {
 
         while let Some(start_idx) = rest.find("!(loc.") {
             result.push_str(&rest[..start_idx]);
-            let after_prefix = &rest[start_idx + 6..];
+            let after_prefix = &rest[start_idx.saturating_add(6)..];
             if let Some(end_idx) = after_prefix.find(')') {
                 let id = &after_prefix[..end_idx];
                 let resolved =
@@ -246,7 +246,7 @@ impl LocalizationCatalog {
                             message: format!("Unresolved localization string token: '!(loc.{id})'"),
                         })?;
                 result.push_str(&resolved);
-                rest = &after_prefix[end_idx + 1..];
+                rest = &after_prefix[end_idx.saturating_add(1)..];
             } else {
                 result.push_str("!(loc.");
                 rest = after_prefix;
@@ -287,7 +287,10 @@ impl LocalizationCatalog {
 }
 
 #[cfg(test)]
-#[allow(clippy::manual_flatten)]
+#[allow(
+    clippy::manual_flatten,
+    reason = "Explicit pattern match preserves clear error or control-flow handling inside loop"
+)]
 mod tests {
     use super::*;
 

@@ -185,7 +185,7 @@ impl WixExtension for IisExtension {
         let ca_uninstall = "WixIisExecUninstall".to_string();
 
         for ca_name in [&ca_install, &ca_rollback, &ca_uninstall] {
-            let _ = db.add_or_merge_record(
+            drop(db.add_or_merge_record(
                 "CustomAction",
                 Record::with_fields(vec![
                     FieldValue::String(ca_name.clone()),
@@ -193,26 +193,26 @@ impl WixExtension for IisExtension {
                     FieldValue::String("WixIisCA".to_string()),
                     FieldValue::String(ca_name.clone()),
                 ]),
-            );
+            ));
         }
 
-        let _ = db.add_or_merge_record(
+        drop(db.add_or_merge_record(
             "InstallExecuteSequence",
             Record::with_fields(vec![
                 FieldValue::String(ca_install),
                 FieldValue::String(String::new()),
                 FieldValue::Long(6609),
             ]),
-        );
+        ));
 
-        let _ = db.add_or_merge_record(
+        drop(db.add_or_merge_record(
             "InstallExecuteSequence",
             Record::with_fields(vec![
                 FieldValue::String(ca_rollback),
                 FieldValue::String(String::new()),
                 FieldValue::Long(6608),
             ]),
-        );
+        ));
 
         Ok(())
     }
@@ -225,14 +225,20 @@ mod tests {
 
     /// Tests `IisExtension` constructor, traits, identifiers, and supported namespaces.
     #[test]
-    #[allow(clippy::clone_on_copy)]
-    #[allow(clippy::default_constructed_unit_structs)]
+    #[allow(
+        clippy::clone_on_copy,
+        reason = "Explicit clone preserves uniform value semantics at call site"
+    )]
+    #[allow(
+        clippy::default_constructed_unit_structs,
+        reason = "Explicit Default::default() construction matches surrounding builder/test initialization style"
+    )]
     fn test_iis_extension_id_and_namespaces() {
         let ext = IisExtension::new();
         let ext_clone = ext;
-        let _ = ext.clone();
-        let _ = format!("{ext:?}");
-        let _ = IisExtension::default();
+        std::hint::black_box(ext.clone());
+        drop(format!("{ext:?}"));
+        IisExtension::default();
         assert_eq!(ext.id(), "WixIisExtension");
         assert_eq!(ext_clone.id(), "WixIisExtension");
         assert_eq!(ext.supported_namespaces(), &[WIX_IIS_EXTENSION_NAMESPACE]);
@@ -253,15 +259,30 @@ mod tests {
             .unwrap_or_default();
 
         assert!(tables.contains_key("WixIisWebAppPool"));
-        let table = &tables["WixIisWebAppPool"];
+        let table = tables.get("WixIisWebAppPool").cloned().unwrap_or_default();
         assert_eq!(table.records.len(), 1);
 
-        let fields = table.records[0].fields();
-        assert_eq!(fields[0], FieldValue::String("Pool1".to_string()));
-        assert_eq!(fields[1], FieldValue::String("MyPool".to_string()));
-        assert_eq!(fields[2], FieldValue::Long(3));
-        assert_eq!(fields[3], FieldValue::String("v4.0".to_string()));
-        assert_eq!(fields[4], FieldValue::String("cmp1".to_string()));
+        let fields = table.records.first().map_or(&[][..], |r| r.fields());
+        assert_eq!(
+            fields.first().cloned().unwrap_or_default(),
+            FieldValue::String("Pool1".to_string())
+        );
+        assert_eq!(
+            fields.get(1).cloned().unwrap_or_default(),
+            FieldValue::String("MyPool".to_string())
+        );
+        assert_eq!(
+            fields.get(2).cloned().unwrap_or_default(),
+            FieldValue::Long(3)
+        );
+        assert_eq!(
+            fields.get(3).cloned().unwrap_or_default(),
+            FieldValue::String("v4.0".to_string())
+        );
+        assert_eq!(
+            fields.get(4).cloned().unwrap_or_default(),
+            FieldValue::String("cmp1".to_string())
+        );
 
         // Test all other identity options
         for (id, val, code) in [
@@ -274,12 +295,18 @@ mod tests {
             let alt_node = parser.parse(&alt_xml).unwrap_or_default();
             ext.compile_node(&alt_node, None, &mut section, &mut tables)
                 .unwrap_or_default();
-            let rec = tables["WixIisWebAppPool"]
+            let rec = tables
+                .get("WixIisWebAppPool")
+                .cloned()
+                .unwrap_or_default()
                 .records
                 .last()
                 .cloned()
                 .unwrap_or_default();
-            assert_eq!(rec.fields()[2], FieldValue::Long(code));
+            assert_eq!(
+                rec.fields().get(2).cloned().unwrap_or_default(),
+                FieldValue::Long(code)
+            );
         }
     }
 
@@ -297,10 +324,22 @@ mod tests {
         ext.compile_node(&node, None, &mut section, &mut tables)
             .unwrap_or_default();
 
-        let fields = tables["WixIisWebAppPool"].records[0].fields();
-        assert_eq!(fields[1], FieldValue::String("Pool1".to_string())); // Name defaults to Id
-        assert_eq!(fields[2], FieldValue::Long(3)); // default networkService
-        assert_eq!(fields[3], FieldValue::String("v4.0".to_string())); // default runtime
+        let fields = tables
+            .get("WixIisWebAppPool")
+            .and_then(|t| t.records.first())
+            .map_or(&[][..], |r| r.fields());
+        assert_eq!(
+            fields.get(1).cloned().unwrap_or_default(),
+            FieldValue::String("Pool1".to_string())
+        ); // Name defaults to Id
+        assert_eq!(
+            fields.get(2).cloned().unwrap_or_default(),
+            FieldValue::Long(3)
+        ); // default networkService
+        assert_eq!(
+            fields.get(3).cloned().unwrap_or_default(),
+            FieldValue::String("v4.0".to_string())
+        ); // default runtime
     }
 
     /// Tests compiling `<iis:WebSite>` with explicit attributes.
@@ -318,15 +357,30 @@ mod tests {
             .unwrap_or_default();
 
         assert!(tables.contains_key("WixIisWebSite"));
-        let table = &tables["WixIisWebSite"];
+        let table = tables.get("WixIisWebSite").cloned().unwrap_or_default();
         assert_eq!(table.records.len(), 1);
 
-        let fields = table.records[0].fields();
-        assert_eq!(fields[0], FieldValue::String("Site1".to_string()));
-        assert_eq!(fields[1], FieldValue::String("My Site".to_string()));
-        assert_eq!(fields[2], FieldValue::String("INSTALLDIR".to_string()));
-        assert_eq!(fields[3], FieldValue::Long(0)); // auto start no
-        assert_eq!(fields[4], FieldValue::String("cmp1".to_string()));
+        let fields = table.records.first().map_or(&[][..], |r| r.fields());
+        assert_eq!(
+            fields.first().cloned().unwrap_or_default(),
+            FieldValue::String("Site1".to_string())
+        );
+        assert_eq!(
+            fields.get(1).cloned().unwrap_or_default(),
+            FieldValue::String("My Site".to_string())
+        );
+        assert_eq!(
+            fields.get(2).cloned().unwrap_or_default(),
+            FieldValue::String("INSTALLDIR".to_string())
+        );
+        assert_eq!(
+            fields.get(3).cloned().unwrap_or_default(),
+            FieldValue::Long(0)
+        ); // auto start no
+        assert_eq!(
+            fields.get(4).cloned().unwrap_or_default(),
+            FieldValue::String("cmp1".to_string())
+        );
     }
 
     /// Tests compiling `<iis:WebSite>` error conditions when required attributes are missing.
@@ -391,7 +445,7 @@ mod tests {
         assert!(ext.link_database(&mut db).is_ok());
 
         // Add a web site
-        let _ = db.add_or_merge_record(
+        drop(db.add_or_merge_record(
             "WixIisWebSite",
             Record::with_fields(vec![
                 FieldValue::String("Site1".to_string()),
@@ -400,20 +454,21 @@ mod tests {
                 FieldValue::Long(1),
                 FieldValue::String("cmp1".to_string()),
             ]),
-        );
+        ));
 
         assert!(ext.link_database(&mut db).is_ok());
 
         // Verify CustomActions were injected
         assert!(db.tables.contains_key("CustomAction"));
-        let ca_tbl = &db.tables["CustomAction"];
+        let ca_tbl = db.tables.get("CustomAction").cloned().unwrap_or_default();
         assert!(ca_tbl
             .iter()
-            .any(|r| r.fields()[0] == FieldValue::String("WixIisExecInstall".to_string())));
+            .any(|r| r.fields().first().cloned().unwrap_or_default()
+                == FieldValue::String("WixIisExecInstall".to_string())));
 
         // Test with app pool only (covers !has_pool && !has_site false branch where has_pool is true)
         let mut db_pool_only = LinkedDatabase::default();
-        let _ = db_pool_only.add_or_merge_record(
+        drop(db_pool_only.add_or_merge_record(
             "WixIisWebAppPool",
             Record::with_fields(vec![
                 FieldValue::String("Pool1".to_string()),
@@ -422,7 +477,7 @@ mod tests {
                 FieldValue::String("v4.0".to_string()),
                 FieldValue::String("cmp1".to_string()),
             ]),
-        );
+        ));
         assert!(ext.link_database(&mut db_pool_only).is_ok());
         assert!(db_pool_only.tables.contains_key("CustomAction"));
     }

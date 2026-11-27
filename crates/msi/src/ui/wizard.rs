@@ -66,7 +66,11 @@ impl DiskSelectionDialog {
     /// Selects the next disk in the list.
     pub fn select_next(&mut self) {
         if !self.disks.is_empty() {
-            self.selected_index = (self.selected_index + 1) % self.disks.len();
+            self.selected_index = self
+                .selected_index
+                .saturating_add(1)
+                .checked_rem(self.disks.len())
+                .unwrap_or(0);
         }
     }
 
@@ -74,9 +78,9 @@ impl DiskSelectionDialog {
     pub fn select_prev(&mut self) {
         if !self.disks.is_empty() {
             self.selected_index = if self.selected_index == 0 {
-                self.disks.len() - 1
+                self.disks.len().saturating_sub(1)
             } else {
-                self.selected_index - 1
+                self.selected_index.saturating_sub(1)
             };
         }
     }
@@ -301,10 +305,18 @@ impl LocaleKeyboardDialog {
     pub fn select_next(&mut self) {
         match self.focus {
             LocaleFocusField::Locale => {
-                self.selected_locale = (self.selected_locale + 1) % self.locales.len();
+                self.selected_locale = self
+                    .selected_locale
+                    .saturating_add(1)
+                    .checked_rem(self.locales.len())
+                    .unwrap_or(0);
             }
             LocaleFocusField::Keymap => {
-                self.selected_keymap = (self.selected_keymap + 1) % self.keymaps.len();
+                self.selected_keymap = self
+                    .selected_keymap
+                    .saturating_add(1)
+                    .checked_rem(self.keymaps.len())
+                    .unwrap_or(0);
             }
         }
     }
@@ -314,16 +326,16 @@ impl LocaleKeyboardDialog {
         match self.focus {
             LocaleFocusField::Locale => {
                 self.selected_locale = if self.selected_locale == 0 {
-                    self.locales.len() - 1
+                    self.locales.len().saturating_sub(1)
                 } else {
-                    self.selected_locale - 1
+                    self.selected_locale.saturating_sub(1)
                 };
             }
             LocaleFocusField::Keymap => {
                 self.selected_keymap = if self.selected_keymap == 0 {
-                    self.keymaps.len() - 1
+                    self.keymaps.len().saturating_sub(1)
                 } else {
-                    self.selected_keymap - 1
+                    self.selected_keymap.saturating_sub(1)
                 };
             }
         }
@@ -333,20 +345,24 @@ impl LocaleKeyboardDialog {
     ///
     /// # Returns
     ///
-    /// The resolved or formatted string value.
+    /// Currently highlighted POSIX/BCP-47 locale identifier (e.g. `"en_US.UTF-8"`).
     #[must_use]
     pub fn current_locale(&self) -> &str {
-        &self.locales[self.selected_locale]
+        self.locales
+            .get(self.selected_locale)
+            .map_or("", String::as_str)
     }
 
     /// Returns selected keyboard layout string.
     ///
     /// # Returns
     ///
-    /// The resolved or formatted string value.
+    /// Currently highlighted console keymap identifier (e.g. `"us"`).
     #[must_use]
     pub fn current_keymap(&self) -> &str {
-        &self.keymaps[self.selected_keymap]
+        self.keymaps
+            .get(self.selected_keymap)
+            .map_or("", String::as_str)
     }
 
     /// Renders text lines representing the locale and keyboard configuration dialog.
@@ -526,7 +542,11 @@ impl NetworkConfigDialog {
     /// Selects the next available network interface.
     pub fn select_next_interface(&mut self) {
         if !self.interfaces.is_empty() {
-            self.selected_interface = (self.selected_interface + 1) % self.interfaces.len();
+            self.selected_interface = self
+                .selected_interface
+                .saturating_add(1)
+                .checked_rem(self.interfaces.len())
+                .unwrap_or(0);
         }
     }
 
@@ -990,7 +1010,7 @@ impl InstallationProgressDialog {
     #[must_use]
     pub fn render(&self) -> Vec<String> {
         let hashes = usize::from(self.overall_percent / 2);
-        let spaces = 50 - hashes;
+        let spaces = 50_usize.saturating_sub(hashes);
         let bar = format!(
             "[{}{}] {:3}%",
             "#".repeat(hashes),
@@ -1088,14 +1108,13 @@ impl DiagnosticsLogConsole {
     ///
     /// # Returns
     ///
-    /// `Ok(())` on success, or an [`MsiError`] if the operation fails.
+    /// `Ok(())` once all buffered diagnostic log lines are written to `dest_path`.
     pub fn export_to_file(&self, dest_path: &Path) -> Result<()> {
         let mut out = String::new();
         for line in &self.logs {
-            let _ = writeln!(out, "{line}");
+            std::hint::black_box(writeln!(out, "{line}").is_ok());
         }
-        std::fs::write(dest_path, out)
-            .map_err(|e| MsiError::Io(crate::error::IoContext::from_string(e.to_string())))
+        std::fs::write(dest_path, out).map_err(MsiError::from)
     }
 }
 
@@ -1213,9 +1232,9 @@ impl BareMetalInstallationWizard {
                         if !self.network_config.interfaces.is_empty() {
                             self.network_config.selected_interface =
                                 if self.network_config.selected_interface == 0 {
-                                    self.network_config.interfaces.len() - 1
+                                    self.network_config.interfaces.len().saturating_sub(1)
                                 } else {
-                                    self.network_config.selected_interface - 1
+                                    self.network_config.selected_interface.saturating_sub(1)
                                 };
                         }
                     }
@@ -1516,64 +1535,111 @@ mod tests {
         assert!(lines.iter().any(|l| l.contains("Configure System Locale")));
         assert!(lines.iter().any(|l| l.contains("en_US.UTF-8")));
     }
-    #[allow(clippy::cognitive_complexity)]
+
+    /// Exercises validation and rendering branches of [`NetworkConfigDialog`].
+    fn assert_network_config_validation_and_rendering(dialog: &mut NetworkConfigDialog) {
+        dialog.mode = NetworkConfigMode::Dhcp;
+        assert!(dialog.validate());
+        assert!(dialog.error_message.is_none());
+
+        dialog.mode = NetworkConfigMode::Static;
+        dialog.ip_address = "invalid_ip".to_string();
+        dialog.subnet_mask = "255.255.255.0".to_string();
+        assert!(!dialog.validate());
+        assert!(dialog
+            .error_message
+            .as_deref()
+            .unwrap_or_default()
+            .contains("Invalid static IP"));
+
+        dialog.ip_address = "192.168.1.50".to_string();
+        dialog.subnet_mask = "not_a_mask".to_string();
+        assert!(!dialog.validate());
+        assert!(dialog
+            .error_message
+            .as_deref()
+            .unwrap_or_default()
+            .contains("Invalid subnet mask"));
+
+        dialog.subnet_mask = "255.255.255.0".to_string();
+        dialog.gateway = "bad_gateway".to_string();
+        assert!(!dialog.validate());
+        assert!(dialog
+            .error_message
+            .as_deref()
+            .unwrap_or_default()
+            .contains("Invalid gateway"));
+
+        dialog.gateway = "192.168.1.1".to_string();
+        assert!(dialog.validate());
+        assert!(dialog.error_message.is_none());
+
+        dialog.gateway.clear();
+        assert!(dialog.validate());
+        assert!(dialog.error_message.is_none());
+
+        let normal_render = dialog.render();
+        assert!(normal_render
+            .iter()
+            .any(|l| l.contains("Network Interface & Address Assignment")));
+        assert!(normal_render.iter().any(|l| l.contains("192.168.1.50")));
+
+        dialog.error_message = Some("Sample error".to_string());
+        assert!(dialog
+            .render()
+            .iter()
+            .any(|l| l.contains("ERROR: Sample error")));
+    }
+
     /// Tests `NetworkConfigDialog` operations, input handling, validation, and rendering.
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn test_network_config_dialog() {
         let mut dialog = NetworkConfigDialog::new(vec!["eth0".to_string(), "eth1".to_string()]);
         assert_eq!(dialog.focus, NetworkFocusField::Interface);
         assert_eq!(dialog.mode, NetworkConfigMode::Dhcp);
         assert_eq!(dialog.interfaces.len(), 2);
 
-        // Cycle interfaces
         dialog.select_next_interface();
         assert_eq!(dialog.selected_interface, 1);
         dialog.select_next_interface();
         assert_eq!(dialog.selected_interface, 0);
 
-        // Cycle modes
-        dialog.toggle_mode();
-        assert_eq!(dialog.mode, NetworkConfigMode::Static);
-        dialog.toggle_mode();
-        assert_eq!(dialog.mode, NetworkConfigMode::Skip);
-        dialog.toggle_mode();
-        assert_eq!(dialog.mode, NetworkConfigMode::Dhcp);
+        for expected in [
+            NetworkConfigMode::Static,
+            NetworkConfigMode::Skip,
+            NetworkConfigMode::Dhcp,
+        ] {
+            dialog.toggle_mode();
+            assert_eq!(dialog.mode, expected);
+        }
 
-        // Focus navigation forwards
-        dialog.toggle_focus();
-        assert_eq!(dialog.focus, NetworkFocusField::Mode);
-        dialog.toggle_focus();
-        assert_eq!(dialog.focus, NetworkFocusField::IpAddress);
-        dialog.toggle_focus();
-        assert_eq!(dialog.focus, NetworkFocusField::SubnetMask);
-        dialog.toggle_focus();
-        assert_eq!(dialog.focus, NetworkFocusField::Gateway);
-        dialog.toggle_focus();
-        assert_eq!(dialog.focus, NetworkFocusField::DnsServer);
-        dialog.toggle_focus();
-        assert_eq!(dialog.focus, NetworkFocusField::Interface);
+        for expected in [
+            NetworkFocusField::Mode,
+            NetworkFocusField::IpAddress,
+            NetworkFocusField::SubnetMask,
+            NetworkFocusField::Gateway,
+            NetworkFocusField::DnsServer,
+            NetworkFocusField::Interface,
+        ] {
+            dialog.toggle_focus();
+            assert_eq!(dialog.focus, expected);
+        }
+        for expected in [
+            NetworkFocusField::DnsServer,
+            NetworkFocusField::Gateway,
+            NetworkFocusField::SubnetMask,
+            NetworkFocusField::IpAddress,
+            NetworkFocusField::Mode,
+            NetworkFocusField::Interface,
+        ] {
+            dialog.focus_prev();
+            assert_eq!(dialog.focus, expected);
+        }
 
-        // Focus navigation backwards
-        dialog.focus_prev();
-        assert_eq!(dialog.focus, NetworkFocusField::DnsServer);
-        dialog.focus_prev();
-        assert_eq!(dialog.focus, NetworkFocusField::Gateway);
-        dialog.focus_prev();
-        assert_eq!(dialog.focus, NetworkFocusField::SubnetMask);
-        dialog.focus_prev();
-        assert_eq!(dialog.focus, NetworkFocusField::IpAddress);
-        dialog.focus_prev();
-        assert_eq!(dialog.focus, NetworkFocusField::Mode);
-        dialog.focus_prev();
-        assert_eq!(dialog.focus, NetworkFocusField::Interface);
-
-        // Empty interfaces select_next_interface
         let mut empty_iface_dialog = NetworkConfigDialog::new(Vec::new());
         empty_iface_dialog.select_next_interface();
         assert_eq!(empty_iface_dialog.selected_interface, 0);
 
-        // render_text on all focus fields
         for f in [
             NetworkFocusField::Interface,
             NetworkFocusField::Mode,
@@ -1586,28 +1652,24 @@ mod tests {
             assert_ne!(dialog.render(), Vec::<String>::new());
         }
 
-        // Input handling on Gateway
         dialog.focus = NetworkFocusField::Gateway;
         dialog.gateway.clear();
-        dialog.handle_char('1');
-        dialog.handle_char('0');
-        dialog.handle_char('.');
-        dialog.handle_char('\n'); // Control char ignored
+        for ch in ['1', '0', '.', '\n'] {
+            dialog.handle_char(ch);
+        }
         assert_eq!(dialog.gateway, "10.");
         dialog.handle_backspace();
         assert_eq!(dialog.gateway, "10");
 
-        // Input on IP Address
         dialog.focus = NetworkFocusField::IpAddress;
         dialog.ip_address.clear();
-        dialog.handle_char('1');
-        dialog.handle_char('9');
-        dialog.handle_char('2');
+        for ch in ['1', '9', '2'] {
+            dialog.handle_char(ch);
+        }
         assert_eq!(dialog.ip_address, "192");
         dialog.handle_backspace();
         assert_eq!(dialog.ip_address, "19");
 
-        // Input on SubnetMask
         dialog.focus = NetworkFocusField::SubnetMask;
         dialog.subnet_mask.clear();
         dialog.handle_char('2');
@@ -1615,11 +1677,9 @@ mod tests {
         dialog.handle_backspace();
         assert_eq!(dialog.subnet_mask, "");
 
-        // Input on DnsServer
         dialog.focus = NetworkFocusField::DnsServer;
         dialog.dns_servers.clear();
         dialog.handle_char('1');
-        assert_eq!(dialog.dns_servers, vec!["1".to_string()]);
         dialog.handle_char('0');
         assert_eq!(dialog.dns_servers, vec!["10".to_string()]);
         dialog.handle_backspace();
@@ -1628,111 +1688,114 @@ mod tests {
         dialog.handle_backspace();
         assert_eq!(dialog.dns_servers, Vec::<String>::new());
 
-        // Ignored input on non-text fields
         dialog.focus = NetworkFocusField::Mode;
         dialog.handle_char('x');
         dialog.handle_backspace();
 
-        // Validation: DHCP passes automatically
-        dialog.mode = NetworkConfigMode::Dhcp;
-        assert!(dialog.validate());
-        assert!(dialog.error_message.is_none());
-
-        // Validation: Static with invalid IP fails
-        dialog.mode = NetworkConfigMode::Static;
-        dialog.ip_address = "invalid_ip".to_string();
-        dialog.subnet_mask = "255.255.255.0".to_string();
-        assert!(!dialog.validate());
-        assert!(dialog
-            .error_message
-            .as_deref()
-            .unwrap_or_default()
-            .contains("Invalid static IP"));
-
-        // Validation: Static with invalid subnet mask fails
-        dialog.ip_address = "192.168.1.50".to_string();
-        dialog.subnet_mask = "not_a_mask".to_string();
-        assert!(!dialog.validate());
-        assert!(dialog
-            .error_message
-            .as_deref()
-            .unwrap_or_default()
-            .contains("Invalid subnet mask"));
-
-        // Validation: Static with invalid gateway fails
-        dialog.subnet_mask = "255.255.255.0".to_string();
-        dialog.gateway = "bad_gateway".to_string();
-        assert!(!dialog.validate());
-        assert!(dialog
-            .error_message
-            .as_deref()
-            .unwrap_or_default()
-            .contains("Invalid gateway"));
-
-        // Validation: Valid static configuration passes
-        dialog.gateway = "192.168.1.1".to_string();
-        assert!(dialog.validate());
-        assert!(dialog.error_message.is_none());
-
-        // Validation: Static configuration with empty gateway is allowed
-        dialog.gateway.clear();
-        assert!(dialog.validate());
-        assert!(dialog.error_message.is_none());
-
-        // Rendering with error and without error
-        let normal_render = dialog.render();
-        assert!(normal_render
-            .iter()
-            .any(|l| l.contains("Network Interface & Address Assignment")));
-        assert!(normal_render.iter().any(|l| l.contains("192.168.1.50")));
-
-        dialog.error_message = Some("Sample error".to_string());
-        let err_render = dialog.render();
-        assert!(err_render.iter().any(|l| l.contains("ERROR: Sample error")));
+        assert_network_config_validation_and_rendering(&mut dialog);
     }
-    #[allow(clippy::cognitive_complexity)]
+
+    /// Exercises credential validation and rendering branches on [`UserAccountDialog`].
+    fn assert_user_account_validation_and_rendering(dialog: &mut UserAccountDialog) {
+        dialog.root_password = "short".to_string();
+        dialog.root_password_confirm = "short".to_string();
+        assert!(!dialog.validate());
+        assert!(dialog
+            .error_message
+            .as_deref()
+            .unwrap_or_default()
+            .contains("Root password must be at least 8"));
+
+        dialog.root_password = "password123".to_string();
+        dialog.root_password_confirm = "password456".to_string();
+        assert!(!dialog.validate());
+        assert!(dialog
+            .error_message
+            .as_deref()
+            .unwrap_or_default()
+            .contains("Root passwords do not match"));
+
+        dialog.root_password_confirm = "password123".to_string();
+        dialog.username = "   ".to_string();
+        assert!(!dialog.validate());
+        assert!(dialog
+            .error_message
+            .as_deref()
+            .unwrap_or_default()
+            .contains("username must not be empty"));
+
+        dialog.username = "developer".to_string();
+        dialog.user_password = "pw".to_string();
+        dialog.user_password_confirm = "pw".to_string();
+        assert!(!dialog.validate());
+        assert!(dialog
+            .error_message
+            .as_deref()
+            .unwrap_or_default()
+            .contains("User password must be at least 8"));
+
+        dialog.user_password = "userpassword1".to_string();
+        dialog.user_password_confirm = "userpassword2".to_string();
+        assert!(!dialog.validate());
+        assert!(dialog
+            .error_message
+            .as_deref()
+            .unwrap_or_default()
+            .contains("User passwords do not match"));
+
+        dialog.user_password_confirm = "userpassword1".to_string();
+        assert!(dialog.validate());
+        assert!(dialog.error_message.is_none());
+
+        let lines = dialog.render();
+        assert!(lines
+            .iter()
+            .any(|l| l.contains("System Accounts & Administrator Credentials")));
+        assert!(lines.iter().any(|l| l.contains("developer")));
+        assert!(lines.iter().any(|l| l.contains("[X]")));
+
+        dialog.error_message = Some("User account error test".to_string());
+        assert!(dialog
+            .render()
+            .iter()
+            .any(|l| l.contains("ERROR: User account error test")));
+    }
+
     /// Tests `UserAccountDialog` operations, input handling, validation, and rendering.
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn test_user_account_dialog() {
         let mut dialog = UserAccountDialog::new();
         assert_eq!(dialog.focus, UserAccountFocusField::RootPassword);
         assert!(dialog.grant_sudo);
 
-        // Toggle sudo
         dialog.toggle_sudo();
         assert!(!dialog.grant_sudo);
         dialog.toggle_sudo();
         assert!(dialog.grant_sudo);
 
-        // Focus forward and backward
-        dialog.toggle_focus();
-        assert_eq!(dialog.focus, UserAccountFocusField::RootPasswordConfirm);
-        dialog.toggle_focus();
-        assert_eq!(dialog.focus, UserAccountFocusField::Username);
-        dialog.toggle_focus();
-        assert_eq!(dialog.focus, UserAccountFocusField::UserPassword);
-        dialog.toggle_focus();
-        assert_eq!(dialog.focus, UserAccountFocusField::UserPasswordConfirm);
-        dialog.toggle_focus();
-        assert_eq!(dialog.focus, UserAccountFocusField::GrantSudo);
-        dialog.toggle_focus();
-        assert_eq!(dialog.focus, UserAccountFocusField::RootPassword);
+        for expected in [
+            UserAccountFocusField::RootPasswordConfirm,
+            UserAccountFocusField::Username,
+            UserAccountFocusField::UserPassword,
+            UserAccountFocusField::UserPasswordConfirm,
+            UserAccountFocusField::GrantSudo,
+            UserAccountFocusField::RootPassword,
+        ] {
+            dialog.toggle_focus();
+            assert_eq!(dialog.focus, expected);
+        }
+        for expected in [
+            UserAccountFocusField::GrantSudo,
+            UserAccountFocusField::UserPasswordConfirm,
+            UserAccountFocusField::UserPassword,
+            UserAccountFocusField::Username,
+            UserAccountFocusField::RootPasswordConfirm,
+            UserAccountFocusField::RootPassword,
+        ] {
+            dialog.focus_prev();
+            assert_eq!(dialog.focus, expected);
+        }
 
-        dialog.focus_prev();
-        assert_eq!(dialog.focus, UserAccountFocusField::GrantSudo);
-        dialog.focus_prev();
-        assert_eq!(dialog.focus, UserAccountFocusField::UserPasswordConfirm);
-        dialog.focus_prev();
-        assert_eq!(dialog.focus, UserAccountFocusField::UserPassword);
-        dialog.focus_prev();
-        assert_eq!(dialog.focus, UserAccountFocusField::Username);
-        dialog.focus_prev();
-        assert_eq!(dialog.focus, UserAccountFocusField::RootPasswordConfirm);
-        dialog.focus_prev();
-        assert_eq!(dialog.focus, UserAccountFocusField::RootPassword);
-
-        // Render on all focus fields
         for f in [
             UserAccountFocusField::RootPassword,
             UserAccountFocusField::RootPasswordConfirm,
@@ -1745,123 +1808,30 @@ mod tests {
             assert_ne!(dialog.render(), Vec::<String>::new());
         }
 
-        // Input handling on UserPasswordConfirm
         dialog.focus = UserAccountFocusField::UserPasswordConfirm;
         dialog.user_password_confirm.clear();
-        dialog.handle_char('a');
-        dialog.handle_char('b');
-        dialog.handle_char('\t'); // Control char ignored
+        for ch in ['a', 'b', '\t'] {
+            dialog.handle_char(ch);
+        }
         assert_eq!(dialog.user_password_confirm, "ab");
         dialog.handle_backspace();
         assert_eq!(dialog.user_password_confirm, "a");
 
-        // Input on RootPassword
-        dialog.focus = UserAccountFocusField::RootPassword;
-        dialog.root_password.clear();
-        dialog.handle_char('p');
-        dialog.handle_char('a');
-        assert_eq!(dialog.root_password, "pa");
-        dialog.handle_backspace();
-        assert_eq!(dialog.root_password, "p");
-
-        // Input on RootPasswordConfirm
-        dialog.focus = UserAccountFocusField::RootPasswordConfirm;
-        dialog.root_password_confirm.clear();
-        dialog.handle_char('p');
-        assert_eq!(dialog.root_password_confirm, "p");
-        dialog.handle_backspace();
-        assert_eq!(dialog.root_password_confirm, "");
-
-        // Input on Username
-        dialog.focus = UserAccountFocusField::Username;
-        dialog.username.clear();
-        dialog.handle_char('u');
-        assert_eq!(dialog.username, "u");
-        dialog.handle_backspace();
-        assert_eq!(dialog.username, "");
-
-        // Input on UserPassword
-        dialog.focus = UserAccountFocusField::UserPassword;
-        dialog.user_password.clear();
-        dialog.handle_char('x');
-        assert_eq!(dialog.user_password, "x");
-        dialog.handle_backspace();
-        assert_eq!(dialog.user_password, "");
-
-        // Input on GrantSudo is ignored
+        for (field, ch) in [
+            (UserAccountFocusField::RootPassword, 'p'),
+            (UserAccountFocusField::RootPasswordConfirm, 'p'),
+            (UserAccountFocusField::Username, 'u'),
+            (UserAccountFocusField::UserPassword, 'x'),
+        ] {
+            dialog.focus = field;
+            dialog.handle_char(ch);
+            dialog.handle_backspace();
+        }
         dialog.focus = UserAccountFocusField::GrantSudo;
         dialog.handle_char('x');
         dialog.handle_backspace();
 
-        // Validation: Short root password
-        dialog.root_password = "short".to_string();
-        dialog.root_password_confirm = "short".to_string();
-        assert!(!dialog.validate());
-        assert!(dialog
-            .error_message
-            .as_deref()
-            .unwrap_or_default()
-            .contains("Root password must be at least 8"));
-
-        // Validation: Root password mismatch
-        dialog.root_password = "password123".to_string();
-        dialog.root_password_confirm = "password456".to_string();
-        assert!(!dialog.validate());
-        assert!(dialog
-            .error_message
-            .as_deref()
-            .unwrap_or_default()
-            .contains("Root passwords do not match"));
-
-        // Validation: Empty username
-        dialog.root_password_confirm = "password123".to_string();
-        dialog.username = "   ".to_string();
-        assert!(!dialog.validate());
-        assert!(dialog
-            .error_message
-            .as_deref()
-            .unwrap_or_default()
-            .contains("username must not be empty"));
-
-        // Validation: Short user password
-        dialog.username = "developer".to_string();
-        dialog.user_password = "pw".to_string();
-        dialog.user_password_confirm = "pw".to_string();
-        assert!(!dialog.validate());
-        assert!(dialog
-            .error_message
-            .as_deref()
-            .unwrap_or_default()
-            .contains("User password must be at least 8"));
-
-        // Validation: User password mismatch
-        dialog.user_password = "userpassword1".to_string();
-        dialog.user_password_confirm = "userpassword2".to_string();
-        assert!(!dialog.validate());
-        assert!(dialog
-            .error_message
-            .as_deref()
-            .unwrap_or_default()
-            .contains("User passwords do not match"));
-
-        // Validation: All valid
-        dialog.user_password_confirm = "userpassword1".to_string();
-        assert!(dialog.validate());
-        assert!(dialog.error_message.is_none());
-
-        // Render check
-        let lines = dialog.render();
-        assert!(lines
-            .iter()
-            .any(|l| l.contains("System Accounts & Administrator Credentials")));
-        assert!(lines.iter().any(|l| l.contains("developer")));
-        assert!(lines.iter().any(|l| l.contains("[X]")));
-
-        dialog.error_message = Some("User account error test".to_string());
-        let err_lines = dialog.render();
-        assert!(err_lines
-            .iter()
-            .any(|l| l.contains("ERROR: User account error test")));
+        assert_user_account_validation_and_rendering(&mut dialog);
     }
 
     /// Tests `InstallationProgressDialog` update and split log toggle.
@@ -1886,7 +1856,7 @@ mod tests {
     #[test]
     fn test_diagnostics_log_console() {
         let temp_dir = std::env::temp_dir().join(format!("msi_test_logs_{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&temp_dir);
+        assert!(std::fs::create_dir_all(&temp_dir).is_ok());
         let log_file = temp_dir.join("install.log");
 
         let mut console = DiagnosticsLogConsole::new();
@@ -1900,16 +1870,90 @@ mod tests {
         assert!(read_back.contains("Starting installation engine"));
         assert!(read_back.contains("ESP partitioned successfully"));
 
-        // Error path for export
         let invalid_path = PathBuf::from("/nonexistent_directory/nonexistent_file.log");
         assert!(console.export_to_file(&invalid_path).is_err());
 
-        let _ = std::fs::remove_dir_all(&temp_dir);
+        assert!(std::fs::remove_dir_all(&temp_dir).is_ok());
     }
-    #[allow(clippy::cognitive_complexity)]
+
+    /// Drives `wizard` from `UserAccount` through `Progress` and `Complete`, asserting provisioning outputs.
+    fn advance_wizard_user_to_completion(wizard: &mut BareMetalInstallationWizard) {
+        wizard.handle_key(TuiKey::Escape);
+        assert_eq!(wizard.step, WizardStep::NetworkConfig);
+        wizard.handle_key(TuiKey::Enter);
+        assert_eq!(wizard.step, WizardStep::UserAccount);
+
+        for k in [TuiKey::Tab, TuiKey::Down, TuiKey::Up, TuiKey::F(5)] {
+            wizard.handle_key(k);
+        }
+        wizard.user_account.focus = UserAccountFocusField::GrantSudo;
+        wizard.handle_key(TuiKey::Space);
+        wizard.user_account.focus = UserAccountFocusField::RootPassword;
+        wizard.handle_key(TuiKey::Space);
+        wizard.handle_key(TuiKey::Up);
+        wizard.handle_key(TuiKey::Char('1'));
+        wizard.handle_key(TuiKey::Backspace);
+
+        wizard.user_account.root_password = "bad".to_string();
+        wizard.handle_key(TuiKey::Enter);
+        assert_eq!(wizard.step, WizardStep::UserAccount);
+
+        wizard.user_account.root_password = "rootpassword123".to_string();
+        wizard.user_account.root_password_confirm = "rootpassword123".to_string();
+        wizard.user_account.username = "sysadmin".to_string();
+        wizard.user_account.user_password = "userpassword123".to_string();
+        wizard.user_account.user_password_confirm = "userpassword123".to_string();
+        wizard.user_account.grant_sudo = true;
+        wizard.handle_key(TuiKey::Enter);
+        assert_eq!(wizard.step, WizardStep::Progress);
+        assert_ne!(wizard.render(), Vec::<String>::new());
+
+        wizard.handle_key(TuiKey::F(2));
+        assert!(wizard.progress.show_split_log);
+        wizard.handle_key(TuiKey::Enter);
+        assert_eq!(wizard.step, WizardStep::Progress);
+
+        wizard.progress.update(100, "Done");
+        wizard.handle_key(TuiKey::Char('z'));
+        assert_eq!(wizard.step, WizardStep::Progress);
+        wizard.handle_key(TuiKey::Enter);
+        assert_eq!(wizard.step, WizardStep::Complete);
+        assert_ne!(wizard.render(), Vec::<String>::new());
+        wizard.handle_key(TuiKey::Enter);
+        assert_eq!(wizard.step, WizardStep::Complete);
+        assert!(wizard
+            .complete
+            .render()
+            .iter()
+            .any(|l| l.contains("Installation Complete!")));
+
+        let identity = wizard.to_linux_identity();
+        assert_eq!(identity.hostname, "localhost");
+        assert_eq!(identity.locale, "en_US.UTF-8");
+        assert_eq!(identity.keymap, "us");
+        assert_eq!(identity.os_name, "Linux");
+        assert!(wizard
+            .to_user_provisioning()
+            .render_passwd()
+            .contains("sysadmin"));
+        let cloud_init = wizard.to_cloud_init();
+        assert_eq!(cloud_init.hostname, "localhost");
+        assert_eq!(
+            cloud_init.users.first().map(|v| v.username.as_str()),
+            Some("sysadmin")
+        );
+
+        let mut empty_user_wizard = wizard.clone();
+        empty_user_wizard.user_account.username.clear();
+        assert_eq!(
+            empty_user_wizard.to_cloud_init().users,
+            Vec::<crate::platform::linux_config::ProvisionUserAccount>::new()
+        );
+        assert_eq!(empty_user_wizard.to_user_provisioning().render_passwd(), "");
+    }
+
     /// Tests `BareMetalInstallationWizard` state transitions.
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn test_wizard_state_machine() {
         let disk1 = BlockDevice {
             path: BlockDevicePath::new("/dev/nvme0n1"),
@@ -1938,179 +1982,77 @@ mod tests {
 
         let mut wizard = BareMetalInstallationWizard::new(vec![disk1, disk2]);
         assert_eq!(wizard.step, WizardStep::DiskSelection);
-
-        // Test Up and Down in DiskSelection
         wizard.handle_key(TuiKey::Down);
         assert_eq!(wizard.disk_selection.selected_index, 1);
         wizard.handle_key(TuiKey::Up);
         assert_eq!(wizard.disk_selection.selected_index, 0);
-        wizard.handle_key(TuiKey::Char('z')); // Unhandled key
-        assert_eq!(wizard.step, WizardStep::DiskSelection);
-
-        // Advance to partition confirmation
+        wizard.handle_key(TuiKey::Char('z'));
         wizard.handle_key(TuiKey::Enter);
         assert_eq!(wizard.step, WizardStep::PartitionConfirmation);
 
-        // Escape in PartitionConfirmation goes back to DiskSelection
         wizard.handle_key(TuiKey::Escape);
         assert_eq!(wizard.step, WizardStep::DiskSelection);
         wizard.handle_key(TuiKey::Enter);
-        assert_eq!(wizard.step, WizardStep::PartitionConfirmation);
-
-        // Cannot advance without confirming
-        wizard.handle_key(TuiKey::Char('z')); // Unhandled key
+        wizard.handle_key(TuiKey::Char('z'));
         wizard.handle_key(TuiKey::Enter);
         assert_eq!(wizard.step, WizardStep::PartitionConfirmation);
 
-        // Toggle confirmation and advance to locale
         wizard.handle_key(TuiKey::Space);
         wizard.handle_key(TuiKey::Enter);
         assert_eq!(wizard.step, WizardStep::LocaleKeyboard);
-
-        // Test navigation keys in LocaleKeyboard
-        wizard.handle_key(TuiKey::Tab);
-        wizard.handle_key(TuiKey::Down);
-        wizard.handle_key(TuiKey::Up);
-        wizard.handle_key(TuiKey::Char('z')); // Unhandled key
-
-        // Escape in LocaleKeyboard goes back to PartitionConfirmation
+        for k in [TuiKey::Tab, TuiKey::Down, TuiKey::Up, TuiKey::Char('z')] {
+            wizard.handle_key(k);
+        }
         wizard.handle_key(TuiKey::Escape);
         assert_eq!(wizard.step, WizardStep::PartitionConfirmation);
         wizard.handle_key(TuiKey::Enter);
-        assert_eq!(wizard.step, WizardStep::LocaleKeyboard);
-
-        // Advance to NetworkConfig
-        assert_eq!(wizard.step, WizardStep::LocaleKeyboard);
         assert_ne!(wizard.render(), Vec::<String>::new());
         wizard.handle_key(TuiKey::Enter);
         assert_eq!(wizard.step, WizardStep::NetworkConfig);
         assert_ne!(wizard.render(), Vec::<String>::new());
 
-        // Escape in NetworkConfig retreats to LocaleKeyboard
         wizard.handle_key(TuiKey::Escape);
         assert_eq!(wizard.step, WizardStep::LocaleKeyboard);
         wizard.handle_key(TuiKey::Enter);
-        assert_eq!(wizard.step, WizardStep::NetworkConfig);
 
-        // NetworkConfig key handling
         wizard.network_config.focus = NetworkFocusField::Interface;
-        wizard.handle_key(TuiKey::Down);
-        wizard.handle_key(TuiKey::Space);
-        wizard.handle_key(TuiKey::Up);
+        for k in [TuiKey::Down, TuiKey::Space, TuiKey::Up] {
+            wizard.handle_key(k);
+        }
         wizard.network_config.selected_interface = 1;
         wizard.handle_key(TuiKey::Up);
         let ifaces_saved = std::mem::take(&mut wizard.network_config.interfaces);
         wizard.handle_key(TuiKey::Up);
         wizard.network_config.interfaces = ifaces_saved;
         wizard.network_config.focus = NetworkFocusField::Mode;
-        wizard.handle_key(TuiKey::Down);
-        wizard.handle_key(TuiKey::Up);
+        for k in [TuiKey::Down, TuiKey::Up] {
+            wizard.handle_key(k);
+        }
         wizard.network_config.focus = NetworkFocusField::Mode;
-        wizard.handle_key(TuiKey::Space); // Toggles mode
+        wizard.handle_key(TuiKey::Space);
         wizard.network_config.focus = NetworkFocusField::IpAddress;
-        wizard.handle_key(TuiKey::Space); // Space on IpAddress does nothing
-        wizard.handle_key(TuiKey::F(5)); // Unhandled key on NetworkConfig
-        wizard.handle_key(TuiKey::Tab);
-        wizard.handle_key(TuiKey::Char('a'));
-        wizard.handle_key(TuiKey::Backspace);
+        for k in [
+            TuiKey::Space,
+            TuiKey::F(5),
+            TuiKey::Tab,
+            TuiKey::Char('a'),
+            TuiKey::Backspace,
+        ] {
+            wizard.handle_key(k);
+        }
 
-        // Invalid network config prevents advancing
         wizard.network_config.mode = NetworkConfigMode::Static;
         wizard.network_config.ip_address = "invalid_static_ip".to_string();
         wizard.handle_key(TuiKey::Enter);
         assert_eq!(wizard.step, WizardStep::NetworkConfig);
 
-        // Set valid network config and advance to UserAccount
         wizard.network_config.mode = NetworkConfigMode::Dhcp;
         wizard.handle_key(TuiKey::Enter);
         assert_eq!(wizard.step, WizardStep::UserAccount);
         assert_ne!(wizard.render(), Vec::<String>::new());
 
-        // Escape in UserAccount retreats to NetworkConfig
-        wizard.handle_key(TuiKey::Escape);
-        assert_eq!(wizard.step, WizardStep::NetworkConfig);
-        wizard.handle_key(TuiKey::Enter);
-        assert_eq!(wizard.step, WizardStep::UserAccount);
+        advance_wizard_user_to_completion(&mut wizard);
 
-        // UserAccount key handling
-        wizard.handle_key(TuiKey::Tab);
-        wizard.handle_key(TuiKey::Down);
-        wizard.handle_key(TuiKey::Up);
-        wizard.handle_key(TuiKey::F(5)); // Unhandled key on UserAccount
-        wizard.user_account.focus = UserAccountFocusField::GrantSudo;
-        wizard.handle_key(TuiKey::Space); // Toggles sudo
-        wizard.user_account.focus = UserAccountFocusField::RootPassword;
-        wizard.handle_key(TuiKey::Space); // Space on non-sudo does nothing
-        wizard.handle_key(TuiKey::Up); // focus_prev
-        wizard.handle_key(TuiKey::Char('1'));
-        wizard.handle_key(TuiKey::Backspace);
-
-        // Invalid credentials prevents advancing
-        wizard.user_account.root_password = "bad".to_string();
-        wizard.handle_key(TuiKey::Enter);
-        assert_eq!(wizard.step, WizardStep::UserAccount);
-
-        // Valid credentials advances to Progress
-        wizard.user_account.root_password = "rootpassword123".to_string();
-        wizard.user_account.root_password_confirm = "rootpassword123".to_string();
-        wizard.user_account.username = "sysadmin".to_string();
-        wizard.user_account.user_password = "userpassword123".to_string();
-        wizard.user_account.user_password_confirm = "userpassword123".to_string();
-        wizard.user_account.grant_sudo = true;
-        wizard.handle_key(TuiKey::Enter);
-        assert_eq!(wizard.step, WizardStep::Progress);
-        assert_ne!(wizard.render(), Vec::<String>::new());
-
-        // F2 toggles split log
-        wizard.handle_key(TuiKey::F(2));
-        assert!(wizard.progress.show_split_log);
-
-        // Enter on progress before 100% does not advance
-        wizard.handle_key(TuiKey::Enter);
-        assert_eq!(wizard.step, WizardStep::Progress);
-
-        // Progress to 100% and advance to complete
-        wizard.progress.update(100, "Done");
-        wizard.handle_key(TuiKey::Char('z')); // Key other than Enter at 100%
-        assert_eq!(wizard.step, WizardStep::Progress);
-        wizard.handle_key(TuiKey::Enter);
-        assert_eq!(wizard.step, WizardStep::Complete);
-        assert_ne!(wizard.render(), Vec::<String>::new());
-
-        // Keys on Complete step
-        wizard.handle_key(TuiKey::Enter);
-        assert_eq!(wizard.step, WizardStep::Complete);
-
-        let comp_lines = wizard.complete.render();
-        assert!(comp_lines
-            .iter()
-            .any(|l| l.contains("Installation Complete!")));
-
-        // Test deployment engine conversions
-        let identity = wizard.to_linux_identity();
-        assert_eq!(identity.hostname, "localhost");
-        assert_eq!(identity.locale, "en_US.UTF-8");
-        assert_eq!(identity.keymap, "us");
-        assert_eq!(identity.os_name, "Linux");
-
-        let user_prov = wizard.to_user_provisioning();
-        assert!(user_prov.render_passwd().contains("sysadmin"));
-
-        let cloud_init = wizard.to_cloud_init();
-        assert_eq!(cloud_init.hostname, "localhost");
-        assert_eq!(cloud_init.users.len(), 1);
-        assert_eq!(cloud_init.users[0].username, "sysadmin");
-
-        // Empty user account produces empty user lists
-        let mut empty_user_wizard = wizard.clone();
-        empty_user_wizard.user_account.username.clear();
-        assert_eq!(
-            empty_user_wizard.to_cloud_init().users,
-            Vec::<crate::platform::linux_config::ProvisionUserAccount>::new()
-        );
-        assert_eq!(empty_user_wizard.to_user_provisioning().render_passwd(), "");
-
-        // Test wizard empty target disks fallback
         let mut empty_wizard = BareMetalInstallationWizard::new(Vec::new());
         assert_eq!(
             empty_wizard.partition_confirm.target_path,

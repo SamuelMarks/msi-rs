@@ -709,9 +709,10 @@ impl SystemConfigOperations for StandardActionEngine {
         value: &RegistryValue,
     ) -> Result<()> {
         if key.trim().is_empty() {
-            return Err(MsiError::SystemConfigurationError(
-                "Registry key path cannot be empty".to_string(),
-            ));
+            return Err(MsiError::SystemConfiguration {
+                component: "registry",
+                reason: "Registry key path cannot be empty".to_string(),
+            });
         }
         let reg_root = RegistryRoot::from_u32(root)?;
         let name_opt = (!name.is_empty()).then_some(name);
@@ -724,9 +725,10 @@ impl SystemConfigOperations for StandardActionEngine {
 
     fn remove_registry_value(&self, root: u32, key: &str, name: &str) -> Result<()> {
         if key.trim().is_empty() {
-            return Err(MsiError::SystemConfigurationError(
-                "Registry key path cannot be empty".to_string(),
-            ));
+            return Err(MsiError::SystemConfiguration {
+                component: "registry",
+                reason: "Registry key path cannot be empty".to_string(),
+            });
         }
         let reg_root = RegistryRoot::from_u32(root)?;
         let name_opt = (!name.is_empty()).then_some(name);
@@ -739,9 +741,10 @@ impl SystemConfigOperations for StandardActionEngine {
 
     fn write_environment_string(&self, name: &str, value: &str, system_wide: bool) -> Result<()> {
         if name.trim().is_empty() {
-            return Err(MsiError::SystemConfigurationError(
-                "Environment variable name cannot be empty".to_string(),
-            ));
+            return Err(MsiError::SystemConfiguration {
+                component: "env",
+                reason: "Environment variable name cannot be empty".to_string(),
+            });
         }
         let (root, key) = if system_wide {
             (
@@ -760,9 +763,10 @@ impl SystemConfigOperations for StandardActionEngine {
 
     fn remove_environment_string(&self, name: &str, system_wide: bool) -> Result<()> {
         if name.trim().is_empty() {
-            return Err(MsiError::SystemConfigurationError(
-                "Environment variable name cannot be empty".to_string(),
-            ));
+            return Err(MsiError::SystemConfiguration {
+                component: "env",
+                reason: "Environment variable name cannot be empty".to_string(),
+            });
         }
         let (root, key) = if system_wide {
             (
@@ -787,9 +791,10 @@ impl SystemConfigOperations for StandardActionEngine {
         value: &str,
     ) -> Result<()> {
         if section.trim().is_empty() || key.trim().is_empty() {
-            return Err(MsiError::SystemConfigurationError(
-                "INI section and key cannot be empty".to_string(),
-            ));
+            return Err(MsiError::SystemConfiguration {
+                component: "ini",
+                reason: "INI section and key cannot be empty".to_string(),
+            });
         }
         let existing = if file_path.exists() {
             fs::read_to_string(file_path).map_err(crate::error::IoContext)?
@@ -811,9 +816,10 @@ impl SystemConfigOperations for StandardActionEngine {
 
     fn remove_ini_value(&self, file_path: &Path, section: &str, key: &str) -> Result<()> {
         if section.trim().is_empty() || key.trim().is_empty() {
-            return Err(MsiError::SystemConfigurationError(
-                "INI section and key cannot be empty".to_string(),
-            ));
+            return Err(MsiError::SystemConfiguration {
+                component: "ini",
+                reason: "INI section and key cannot be empty".to_string(),
+            });
         }
         if !file_path.exists() {
             return Ok(());
@@ -833,9 +839,10 @@ impl SystemConfigOperations for StandardActionEngine {
 impl SystemServiceOperations for StandardActionEngine {
     fn install_service(&self, def: &ServiceDefinition) -> Result<()> {
         if def.name.trim().is_empty() || def.exec_start.as_os_str().is_empty() {
-            return Err(MsiError::SystemdError(
-                "Service name and executable path cannot be empty".to_string(),
-            ));
+            return Err(MsiError::Daemon {
+                daemon: "systemd",
+                reason: "Service name and executable path cannot be empty".to_string(),
+            });
         }
         let unit_content = match self.target_os {
             TargetOs::Linux => def.generate_systemd_unit(),
@@ -872,18 +879,20 @@ impl SystemServiceOperations for StandardActionEngine {
 
     fn control_service(&self, name: &str, start: bool, stop: bool) -> Result<()> {
         if name.trim().is_empty() {
-            return Err(MsiError::SystemdError(
-                "Service name cannot be empty".to_string(),
-            ));
+            return Err(MsiError::Daemon {
+                daemon: "systemd",
+                reason: "Service name cannot be empty".to_string(),
+            });
         }
         let mut guard = self
             .services
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some((_, running)) = guard.get_mut(name) else {
-            return Err(MsiError::SystemdError(format!(
-                "Service '{name}' is not installed"
-            )));
+            return Err(MsiError::Daemon {
+                daemon: "systemd",
+                reason: format!("Service '{name}' is not installed"),
+            });
         };
         if stop {
             *running = false;
@@ -897,9 +906,10 @@ impl SystemServiceOperations for StandardActionEngine {
 
     fn delete_service(&self, name: &str) -> Result<()> {
         if name.trim().is_empty() {
-            return Err(MsiError::SystemdError(
-                "Service name cannot be empty".to_string(),
-            ));
+            return Err(MsiError::Daemon {
+                daemon: "systemd",
+                reason: "Service name cannot be empty".to_string(),
+            });
         }
         let removed = self
             .services
@@ -907,9 +917,10 @@ impl SystemServiceOperations for StandardActionEngine {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(name);
         if removed.is_none() {
-            return Err(MsiError::SystemdError(format!(
-                "Service '{name}' is not installed"
-            )));
+            return Err(MsiError::Daemon {
+                daemon: "systemd",
+                reason: format!("Service '{name}' is not installed"),
+            });
         }
         let svc_key = format!(r"SYSTEM\CurrentControlSet\Services\{name}");
         let mut reg = self
@@ -923,12 +934,7 @@ impl SystemServiceOperations for StandardActionEngine {
     }
 
     fn install_driver(&self, inf_path: &Path) -> Result<()> {
-        let inf_text = fs::read_to_string(inf_path).map_err(|e| {
-            MsiError::Io(crate::error::IoContext::from_string(format!(
-                "Failed reading driver INF '{}': {e}",
-                inf_path.display()
-            )))
-        })?;
+        let inf_text = fs::read_to_string(inf_path)?;
         let descriptor = DriverInf::parse_inf(&inf_text)?;
         let drv_key = format!(
             r"SYSTEM\CurrentControlSet\Control\Class\{}",
@@ -950,16 +956,18 @@ impl SystemServiceOperations for StandardActionEngine {
 impl SpecializedRegistrationOperations for StandardActionEngine {
     fn install_odbc(&self, driver: &str, attributes: &str) -> Result<()> {
         if driver.trim().is_empty() || attributes.trim().is_empty() {
-            return Err(MsiError::OdbcConfigError(
-                "ODBC driver and attributes cannot be empty".to_string(),
-            ));
+            return Err(MsiError::OdbcConfig {
+                driver: driver.to_string(),
+                reason: "ODBC driver and attributes cannot be empty".to_string(),
+            });
         }
         let mut attr_map = HashMap::new();
         for pair in attributes.split(';').filter(|s| !s.trim().is_empty()) {
             let Some((k, v)) = pair.split_once('=') else {
-                return Err(MsiError::OdbcConfigError(format!(
-                    "Invalid ODBC attribute pair '{pair}' (expected KEY=VALUE)"
-                )));
+                return Err(MsiError::OdbcConfig {
+                    driver: driver.to_string(),
+                    reason: format!("Invalid ODBC attribute pair '{pair}' (expected KEY=VALUE)"),
+                });
             };
             attr_map.insert(k.trim().to_string(), v.trim().to_string());
         }
@@ -987,9 +995,10 @@ impl SpecializedRegistrationOperations for StandardActionEngine {
 
     fn remove_odbc(&self, driver: &str) -> Result<()> {
         if driver.trim().is_empty() {
-            return Err(MsiError::OdbcConfigError(
-                "ODBC driver name cannot be empty".to_string(),
-            ));
+            return Err(MsiError::OdbcConfig {
+                driver: String::new(),
+                reason: "ODBC driver name cannot be empty".to_string(),
+            });
         }
         let removed = self
             .odbc_entries
@@ -997,9 +1006,10 @@ impl SpecializedRegistrationOperations for StandardActionEngine {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(driver);
         let Some(attrs) = removed else {
-            return Err(MsiError::OdbcConfigError(format!(
-                "ODBC entry '{driver}' is not registered"
-            )));
+            return Err(MsiError::OdbcConfig {
+                driver: driver.to_string(),
+                reason: format!("ODBC entry '{driver}' is not registered"),
+            });
         };
         let odbc_key = format!(r"SOFTWARE\ODBC\ODBC.INI\{driver}");
         let mut reg = self
@@ -1015,9 +1025,10 @@ impl SpecializedRegistrationOperations for StandardActionEngine {
 
     fn install_odbc_driver(&self, driver: &str, path_in: &str) -> Result<()> {
         if driver.trim().is_empty() || path_in.trim().is_empty() {
-            return Err(MsiError::OdbcConfigError(
-                "ODBC driver name and path cannot be empty".to_string(),
-            ));
+            return Err(MsiError::OdbcConfig {
+                driver: driver.to_string(),
+                reason: "ODBC driver name and path cannot be empty".to_string(),
+            });
         }
         let drv_key = format!(r"SOFTWARE\ODBC\ODBCINST.INI\{driver}");
         self.registry
@@ -1034,9 +1045,10 @@ impl SpecializedRegistrationOperations for StandardActionEngine {
 
     fn install_odbc_translator(&self, translator: &str, path_in: &str) -> Result<()> {
         if translator.trim().is_empty() || path_in.trim().is_empty() {
-            return Err(MsiError::OdbcConfigError(
-                "ODBC translator name and path cannot be empty".to_string(),
-            ));
+            return Err(MsiError::OdbcConfig {
+                driver: translator.to_string(),
+                reason: "ODBC translator name and path cannot be empty".to_string(),
+            });
         }
         let trans_key = format!(r"SOFTWARE\ODBC\ODBCINST.INI\{translator}");
         self.registry
@@ -1052,7 +1064,9 @@ impl SpecializedRegistrationOperations for StandardActionEngine {
     }
 
     fn register_font(&self, font_title: &str, font_file: &Path) -> Result<()> {
-        let mgr = FontManager;
+        let font_staging =
+            std::env::temp_dir().join(format!("msi-std-fonts-{}", std::process::id()));
+        let mgr = FontManager::with_font_dir(font_staging);
         let name = FontName::new(font_title);
         let file = FontFile::new(font_file);
         mgr.register_font(&name, &file)?;
@@ -1069,7 +1083,9 @@ impl SpecializedRegistrationOperations for StandardActionEngine {
     }
 
     fn unregister_font(&self, font_title: &str, font_file: &Path) -> Result<()> {
-        let mgr = FontManager;
+        let font_staging =
+            std::env::temp_dir().join(format!("msi-std-fonts-{}", std::process::id()));
+        let mgr = FontManager::with_font_dir(font_staging);
         let name = FontName::new(font_title);
         let file = FontFile::new(font_file);
         mgr.unregister_font(&name, &file)?;
@@ -1091,9 +1107,10 @@ impl SpecializedRegistrationOperations for StandardActionEngine {
         icon: Option<&Path>,
     ) -> Result<()> {
         if progid.trim().is_empty() {
-            return Err(MsiError::SystemConfigurationError(
-                "ProgId cannot be empty".to_string(),
-            ));
+            return Err(MsiError::ComRegistration {
+                target: String::new(),
+                reason: "ProgId cannot be empty".to_string(),
+            });
         }
         let mut reg = self
             .registry
@@ -1120,10 +1137,10 @@ impl SpecializedRegistrationOperations for StandardActionEngine {
 
     fn register_typelib(&self, tlb_path: &Path) -> Result<()> {
         if !tlb_path.exists() {
-            return Err(MsiError::SystemConfigurationError(format!(
-                "TypeLib file does not exist: {}",
-                tlb_path.display()
-            )));
+            return Err(MsiError::ComRegistration {
+                target: tlb_path.display().to_string(),
+                reason: format!("TypeLib file does not exist: {}", tlb_path.display()),
+            });
         }
         let file_name = tlb_path
             .file_name()
@@ -1180,9 +1197,10 @@ impl SpecializedRegistrationOperations for StandardActionEngine {
 
     fn publish_components(&self, component_id: &str, qualifier: &str, appdata: &str) -> Result<()> {
         if component_id.trim().is_empty() || qualifier.trim().is_empty() {
-            return Err(MsiError::SystemConfigurationError(
-                "Component ID and qualifier cannot be empty".to_string(),
-            ));
+            return Err(MsiError::SystemConfiguration {
+                component: "publish_components",
+                reason: "Component ID and qualifier cannot be empty".to_string(),
+            });
         }
         let key = format!(
             r"SOFTWARE\Microsoft\Windows\CurrentVersion\Installer\UserData\S-1-5-18\Components\{component_id}"
@@ -1201,9 +1219,10 @@ impl SpecializedRegistrationOperations for StandardActionEngine {
 
     fn publish_features(&self, feature_id: &str) -> Result<()> {
         if feature_id.trim().is_empty() {
-            return Err(MsiError::SystemConfigurationError(
-                "Feature ID cannot be empty".to_string(),
-            ));
+            return Err(MsiError::SystemConfiguration {
+                component: "publish_features",
+                reason: "Feature ID cannot be empty".to_string(),
+            });
         }
         self.registry
             .write()
@@ -1219,9 +1238,10 @@ impl SpecializedRegistrationOperations for StandardActionEngine {
 
     fn isolate_components(&self, component_id: &str, app_path: &Path) -> Result<()> {
         if component_id.trim().is_empty() || app_path.as_os_str().is_empty() {
-            return Err(MsiError::SystemConfigurationError(
-                "Component ID and application path cannot be empty".to_string(),
-            ));
+            return Err(MsiError::SystemConfiguration {
+                component: "isolate_components",
+                reason: "Component ID and application path cannot be empty".to_string(),
+            });
         }
         let local_marker = Path::new(&format!("{}.local", app_path.display())).to_path_buf();
         if local_marker
@@ -1244,7 +1264,10 @@ impl SpecializedRegistrationOperations for StandardActionEngine {
 }
 
 #[cfg(test)]
-#[allow(clippy::redundant_clone)]
+#[allow(
+    clippy::redundant_clone,
+    reason = "Separate owned value retained across multiple independent test or state mutations"
+)]
 mod tests {
     use super::*;
     use std::path::PathBuf;
@@ -1267,9 +1290,9 @@ mod tests {
     fn test_remove_file_permission_denied() {
         let op = StandardActionEngine::host();
         let temp_dir = std::env::temp_dir().join("msi_test_remove_file_is_dir");
-        let _ = fs::create_dir_all(&temp_dir);
+        drop(fs::create_dir_all(&temp_dir));
         assert!(op.remove_file(&temp_dir).is_err());
-        let _ = fs::remove_dir_all(&temp_dir);
+        drop(fs::remove_dir_all(&temp_dir));
     }
 
     #[test]
@@ -1282,30 +1305,30 @@ mod tests {
 
         let dst = dir.path().join("dest").join("dest.txt");
         engine.install_file(&src, &dst)?;
-        assert!(dst.exists());
-        assert_eq!(
+        crate::check!(dst.exists());
+        crate::check_eq!(
             fs::read_to_string(&dst).map_err(crate::error::IoContext)?,
             "test content"
         );
 
         let dup = dir.path().join("dest").join("dup.txt");
         engine.duplicate_file(&dst, &dup)?;
-        assert!(dup.exists());
+        crate::check!(dup.exists());
 
         let mov = dir.path().join("dest").join("mov.txt");
         engine.move_file(&dup, &mov)?;
-        assert!(mov.exists());
-        assert!(!dup.exists());
+        crate::check!(mov.exists());
+        crate::check!(!dup.exists());
 
         engine.remove_file(&mov)?;
-        assert!(!mov.exists());
+        crate::check!(!mov.exists());
 
         let folder = dir.path().join("new_folder");
         engine.create_folder(&folder)?;
-        assert!(folder.exists());
+        crate::check!(folder.exists());
 
         engine.remove_folder(&folder)?;
-        assert!(!folder.exists());
+        crate::check!(!folder.exists());
         Ok(())
     }
 
@@ -1316,15 +1339,15 @@ mod tests {
         let invalid_src = PathBuf::from("/invalid/non/existent/path/src.txt");
         let invalid_dst = PathBuf::from("/invalid/non/existent/path/dst.txt");
 
-        assert!(engine.install_file(&invalid_src, &invalid_dst).is_err());
-        assert!(engine.duplicate_file(&invalid_src, &invalid_dst).is_err());
-        assert!(engine.move_file(&invalid_src, &invalid_dst).is_err());
+        crate::check!(engine.install_file(&invalid_src, &invalid_dst).is_err());
+        crate::check!(engine.duplicate_file(&invalid_src, &invalid_dst).is_err());
+        crate::check!(engine.move_file(&invalid_src, &invalid_dst).is_err());
 
         let dir = tempdir().map_err(crate::error::IoContext)?;
         let folder = dir.path().join("non_empty");
         engine.create_folder(&folder)?;
         fs::write(folder.join("file.txt"), "data").map_err(crate::error::IoContext)?;
-        assert!(engine.remove_folder(&folder).is_err());
+        crate::check!(engine.remove_folder(&folder).is_err());
         Ok(())
     }
 
@@ -1334,36 +1357,36 @@ mod tests {
         let val = RegistryValue::Sz("test".to_string());
 
         // Validation errors
-        assert!(engine.write_registry_value(0, "", "name", &val).is_err());
-        assert!(engine
+        crate::check!(engine.write_registry_value(0, "", "name", &val).is_err());
+        crate::check!(engine
             .write_registry_value(99, "key", "name", &val)
             .is_err());
-        assert!(engine.remove_registry_value(0, "", "name").is_err());
-        assert!(engine.remove_registry_value(99, "key", "name").is_err());
-        assert!(engine.get_registry_value(99, "key", None).is_err());
+        crate::check!(engine.remove_registry_value(0, "", "name").is_err());
+        crate::check!(engine.remove_registry_value(99, "key", "name").is_err());
+        crate::check!(engine.get_registry_value(99, "key", None).is_err());
 
         // Registry round-trip
         engine.write_registry_value(2, "Software/Acme", "InstallDir", &val)?;
-        assert_eq!(
+        crate::check_eq!(
             engine.get_registry_value(2, "Software/Acme", Some("InstallDir"))?,
             Some(val.clone())
         );
         engine.remove_registry_value(2, "Software/Acme", "InstallDir")?;
-        assert_eq!(
+        crate::check_eq!(
             engine.get_registry_value(2, "Software/Acme", Some("InstallDir"))?,
             None
         );
 
         // Environment strings (per-user and machine-wide)
-        assert!(engine.write_environment_string("", "val", false).is_err());
-        assert!(engine.remove_environment_string("", false).is_err());
+        crate::check!(engine.write_environment_string("", "val", false).is_err());
+        crate::check!(engine.remove_environment_string("", false).is_err());
         engine.write_environment_string("ACME_HOME", "/opt/acme", false)?;
-        assert_eq!(
+        crate::check_eq!(
             engine.get_registry_value(1, "Environment", Some("ACME_HOME"))?,
             Some(RegistryValue::Sz("/opt/acme".to_string()))
         );
         engine.remove_environment_string("ACME_HOME", false)?;
-        assert_eq!(
+        crate::check_eq!(
             engine.get_registry_value(1, "Environment", Some("ACME_HOME"))?,
             None
         );
@@ -1380,33 +1403,33 @@ mod tests {
 
         // INI operations
         let ini_path = dir.path().join("sub").join("config.ini");
-        assert!(engine.write_ini_value(&ini_path, "", "k", "v").is_err());
-        assert!(engine.remove_ini_value(&ini_path, "", "k").is_err());
+        crate::check!(engine.write_ini_value(&ini_path, "", "k", "v").is_err());
+        crate::check!(engine.remove_ini_value(&ini_path, "", "k").is_err());
         // Removing from non-existent INI is a no-op
         engine.remove_ini_value(&ini_path, "sect", "k")?;
 
         engine.write_ini_value(&ini_path, "Database", "Port", "5432")?;
         engine.write_ini_value(&ini_path, "Database", "Host", "localhost")?;
         let content = fs::read_to_string(&ini_path).map_err(crate::error::IoContext)?;
-        assert!(content.contains("[Database]"));
-        assert!(content.contains("Port=5432"));
-        assert!(content.contains("Host=localhost"));
+        crate::check!(content.contains("[Database]"));
+        crate::check!(content.contains("Port=5432"));
+        crate::check!(content.contains("Host=localhost"));
 
         engine.remove_ini_value(&ini_path, "Database", "Port")?;
         let updated = fs::read_to_string(&ini_path).map_err(crate::error::IoContext)?;
-        assert!(!updated.contains("Port=5432"));
-        assert!(updated.contains("Host=localhost"));
+        crate::check!(!updated.contains("Port=5432"));
+        crate::check!(updated.contains("Host=localhost"));
 
         // Write INI error when path is a directory
-        assert!(engine
+        crate::check!(engine
             .write_ini_value(dir.path(), "Section", "Key", "Val")
             .is_err());
-        assert!(engine
+        crate::check!(engine
             .remove_ini_value(dir.path(), "Section", "Key")
             .is_err());
         let file_blocker = dir.path().join("blocker");
         fs::write(&file_blocker, "x").map_err(crate::error::IoContext)?;
-        assert!(engine
+        crate::check!(engine
             .write_ini_value(&file_blocker.join("child.ini"), "S", "K", "V")
             .is_err());
 
@@ -1423,26 +1446,29 @@ mod tests {
         let is_root = unsafe { libc::geteuid() == 0 };
         #[cfg(not(unix))]
         let is_root = false;
-        assert_eq!(
+        crate::check_eq!(
             engine.write_ini_value(&ro_ini, "Sec", "K2", "V2").is_ok(),
             is_root
         );
-        assert_eq!(
+        crate::check_eq!(
             engine.remove_ini_value(&ro_ini, "Sec", "K").is_ok(),
             is_root
         );
         let mut restore_perms = fs::metadata(&ro_ini)
             .map_err(crate::error::IoContext)?
             .permissions();
-        #[allow(clippy::permissions_set_readonly_false)]
+        #[allow(
+            clippy::permissions_set_readonly_false,
+            reason = "Cross-platform test cleanup and archive staging clear read-only bit before removal or overwrite"
+        )]
         restore_perms.set_readonly(false);
         fs::set_permissions(&ro_ini, restore_perms).map_err(crate::error::IoContext)?;
 
         // Relative filename without parent directory component
-        assert!(engine
+        crate::check!(engine
             .write_ini_value(Path::new("/"), "Sec", "K", "V")
             .is_err());
-        assert!(engine
+        crate::check!(engine
             .isolate_components(
                 "{COMP-1}",
                 &dir.path().join("missing_parent_dir").join("app.exe")
@@ -1466,25 +1492,25 @@ mod tests {
         ] {
             let engine = StandardActionEngine::new(os);
             engine.install_service(&def)?;
-            assert_eq!(engine.service_state("acme_svc"), Some(true));
+            crate::check_eq!(engine.service_state("acme_svc"), Some(true));
             engine.control_service("acme_svc", false, true)?;
-            assert_eq!(engine.service_state("acme_svc"), Some(false));
+            crate::check_eq!(engine.service_state("acme_svc"), Some(false));
             engine.control_service("acme_svc", true, false)?;
-            assert_eq!(engine.service_state("acme_svc"), Some(true));
+            crate::check_eq!(engine.service_state("acme_svc"), Some(true));
             engine.delete_service("acme_svc")?;
-            assert_eq!(engine.service_state("acme_svc"), None);
+            crate::check_eq!(engine.service_state("acme_svc"), None);
         }
 
         let engine = StandardActionEngine::host();
         let bad_def = ServiceDefinition::new("", "");
-        assert!(engine.install_service(&bad_def).is_err());
-        assert!(engine.control_service("", true, false).is_err());
-        assert!(engine.control_service("missing_svc", true, false).is_err());
-        assert!(engine.delete_service("").is_err());
-        assert!(engine.delete_service("missing_svc").is_err());
+        crate::check!(engine.install_service(&bad_def).is_err());
+        crate::check!(engine.control_service("", true, false).is_err());
+        crate::check!(engine.control_service("missing_svc", true, false).is_err());
+        crate::check!(engine.delete_service("").is_err());
+        crate::check!(engine.delete_service("missing_svc").is_err());
 
         // Driver INF test
-        assert!(engine
+        crate::check!(engine
             .install_driver(&PathBuf::from("/nonexistent.inf"))
             .is_err());
         let inf_path = dir.path().join("netdrv.inf");
@@ -1496,7 +1522,7 @@ mod tests {
         engine.install_driver(&inf_path)?;
         let drv_key = r"SYSTEM\CurrentControlSet\Control\Class\Net";
         let provider_val = engine.get_registry_value(2, drv_key, Some("Provider"))?;
-        assert_eq!(
+        crate::check_eq!(
             provider_val,
             Some(RegistryValue::Sz("AcmeCorp".to_string()))
         );
@@ -1509,22 +1535,22 @@ mod tests {
         let engine = StandardActionEngine::host();
 
         // ODBC DSN & driver & translator
-        assert!(engine.install_odbc("", "DSN=Test").is_err());
-        assert!(engine.install_odbc("PostgreSQL", "invalid_attr").is_err());
+        crate::check!(engine.install_odbc("", "DSN=Test").is_err());
+        crate::check!(engine.install_odbc("PostgreSQL", "invalid_attr").is_err());
         engine.install_odbc("PostgreSQL", "DSN=PgDsn;Port=5432")?;
-        assert!(engine.remove_odbc("").is_err());
-        assert!(engine.remove_odbc("UnknownDriver").is_err());
+        crate::check!(engine.remove_odbc("").is_err());
+        crate::check!(engine.remove_odbc("UnknownDriver").is_err());
         engine.remove_odbc("PostgreSQL")?;
 
-        assert!(engine.install_odbc_driver("", "/usr/lib").is_err());
+        crate::check!(engine.install_odbc_driver("", "/usr/lib").is_err());
         engine.install_odbc_driver("PostgreSQL", "/usr/lib/psqlodbcw.so")?;
-        assert!(engine.install_odbc_translator("", "/usr/lib").is_err());
+        crate::check!(engine.install_odbc_translator("", "/usr/lib").is_err());
         engine.install_odbc_translator("PgTranslator", "/usr/lib/pgtrans.so")?;
 
         // Fonts
         let missing_font = dir.path().join("missing.ttf");
-        assert!(engine.register_font("Arial", &missing_font).is_err());
-        assert!(engine.unregister_font("Arial", &missing_font).is_err());
+        crate::check!(engine.register_font("Arial", &missing_font).is_err());
+        crate::check!(engine.unregister_font("Arial", &missing_font).is_err());
 
         let font_path = dir.path().join("arial.ttf");
         fs::write(&font_path, b"TTF_DATA").map_err(crate::error::IoContext)?;
@@ -1532,39 +1558,39 @@ mod tests {
         engine.unregister_font("Arial", &font_path)?;
 
         // ProgId & TypeLib
-        assert!(engine.register_progid_info("", "Desc", None).is_err());
+        crate::check!(engine.register_progid_info("", "Desc", None).is_err());
         engine.register_progid_info("Acme.Document.1", "Acme Document", Some(&font_path))?;
-        assert!(engine.register_typelib(&missing_font).is_err());
+        crate::check!(engine.register_typelib(&missing_font).is_err());
         engine.register_typelib(&font_path)?;
 
         // BindImage with valid minimal PE
         let mut pe_data = vec![0u8; 512];
-        pe_data[0] = b'M';
-        pe_data[1] = b'Z';
-        pe_data[0x3C] = 0x80;
-        pe_data[0x80..0x84].copy_from_slice(b"PE\0\0");
-        pe_data[0x84..0x86].copy_from_slice(&0x014Cu16.to_le_bytes());
-        pe_data[0x86..0x88].copy_from_slice(&1u16.to_le_bytes());
-        pe_data[0x94..0x96].copy_from_slice(&0x00E0u16.to_le_bytes());
-        pe_data[0x96..0x98].copy_from_slice(&0x0102u16.to_le_bytes());
-        pe_data[0x98..0x9A].copy_from_slice(&0x010Bu16.to_le_bytes());
-        pe_data[0xF4..0xF8].copy_from_slice(&16u32.to_le_bytes());
+        crate::error::slice_set(pe_data.as_mut(), 0, b'M');
+        crate::error::slice_set(pe_data.as_mut(), 1, b'Z');
+        crate::error::slice_set(pe_data.as_mut(), 0x3C, 0x80);
+        crate::error::slice_copy(pe_data.as_mut(), 0x80..0x84, b"PE\0\0");
+        crate::error::slice_copy(pe_data.as_mut(), 0x84..0x86, &0x014Cu16.to_le_bytes());
+        crate::error::slice_copy(pe_data.as_mut(), 0x86..0x88, &1u16.to_le_bytes());
+        crate::error::slice_copy(pe_data.as_mut(), 0x94..0x96, &0x00E0u16.to_le_bytes());
+        crate::error::slice_copy(pe_data.as_mut(), 0x96..0x98, &0x0102u16.to_le_bytes());
+        crate::error::slice_copy(pe_data.as_mut(), 0x98..0x9A, &0x010Bu16.to_le_bytes());
+        crate::error::slice_copy(pe_data.as_mut(), 0xF4..0xF8, &16u32.to_le_bytes());
         let pe_path = dir.path().join("app.exe");
         fs::write(&pe_path, &pe_data).map_err(crate::error::IoContext)?;
         engine.bind_image(&pe_path)?;
 
         // PublishComponents, PublishFeatures, IsolateComponents
-        assert!(engine.publish_components("", "q", "d").is_err());
+        crate::check!(engine.publish_components("", "q", "d").is_err());
         engine.publish_components("{COMP-1}", "1033", "AppData")?;
-        assert!(engine.publish_features("").is_err());
+        crate::check!(engine.publish_features("").is_err());
         engine.publish_features("MainFeature")?;
-        assert!(engine.isolate_components("", &pe_path).is_err());
+        crate::check!(engine.isolate_components("", &pe_path).is_err());
         engine.isolate_components("{COMP-1}", &pe_path)?;
-        assert!(dir.path().join("app.exe.local").exists());
+        crate::check!(dir.path().join("app.exe.local").exists());
         let blocked_app = dir.path().join("blocked.exe");
         let blocked_local = dir.path().join("blocked.exe.local");
         fs::create_dir_all(&blocked_local).map_err(crate::error::IoContext)?;
-        assert!(engine.isolate_components("{COMP-1}", &blocked_app).is_err());
+        crate::check!(engine.isolate_components("{COMP-1}", &blocked_app).is_err());
 
         // SelfReg / SelfUnreg across Windows and POSIX
         let win_engine = StandardActionEngine::new(TargetOs::Windows);
@@ -1578,8 +1604,8 @@ mod tests {
             TargetOs::SunOs,
         ] {
             let posix_engine = StandardActionEngine::new(posix_os);
-            assert!(posix_engine.self_register_module(&pe_path).is_err());
-            assert!(posix_engine.self_unregister_module(&pe_path).is_err());
+            crate::check!(posix_engine.self_register_module(&pe_path).is_err());
+            crate::check!(posix_engine.self_unregister_module(&pe_path).is_err());
         }
         Ok(())
     }
@@ -1588,27 +1614,46 @@ mod tests {
     fn test_install_and_move_file_edge_cases() -> Result<()> {
         let engine = StandardActionEngine::host();
         let eng_dbg = format!("{engine:?}");
-        assert!(eng_dbg.contains("StandardActionEngine"));
+        crate::check!(eng_dbg.contains("StandardActionEngine"));
         let src = Path::new("dummy_src");
         let dest = Path::new("");
-        assert!(engine.install_file(src, dest).is_err());
-        assert!(engine.move_file(src, dest).is_err());
+        crate::check!(engine.install_file(src, dest).is_err());
+        crate::check!(engine.move_file(src, dest).is_err());
 
         let dir = tempdir().map_err(crate::error::IoContext)?;
         let file = dir.path().join("file.txt");
         fs::write(&file, "data").map_err(crate::error::IoContext)?;
         let bad_dest = file.join("invalid_dir").join("dest.txt");
-        assert!(engine.install_file(&file, &bad_dest).is_err());
-        assert!(engine.move_file(&file, &bad_dest).is_err());
+        crate::check!(engine.install_file(&file, &bad_dest).is_err());
+        crate::check!(engine.move_file(&file, &bad_dest).is_err());
 
         // Cannot create a folder if a file exists at the exact path
-        assert!(engine.create_folder(&file).is_err());
+        crate::check!(engine.create_folder(&file).is_err());
 
         // Remove an empty folder and a non-existent folder
         let empty_sub = dir.path().join("empty_sub");
         engine.create_folder(&empty_sub)?;
         engine.remove_folder(&empty_sub)?;
         engine.remove_folder(&dir.path().join("non_existent"))?;
+
+        // Cover remove_ini_value on missing section and register_progid without icon
+        let ini_path = dir.path().join("sample.ini");
+        engine.write_ini_value(&ini_path, "PresentSection", "K", "V")?;
+        engine.remove_ini_value(&ini_path, "AbsentSection", "K")?;
+        engine.register_progid_info("Sample.ProgId.NoIcon", "Description Only", None)?;
+
+        crate::check!(engine.write_ini_value(&ini_path, "Sec", "", "V").is_err());
+        crate::check!(engine.remove_ini_value(&ini_path, "Sec", "").is_err());
+        let empty_exec_svc = ServiceDefinition::new("ValidSvc", "");
+        crate::check!(engine.install_service(&empty_exec_svc).is_err());
+        crate::check!(engine.install_odbc("Drv", "").is_err());
+        crate::check!(engine.install_odbc_driver("Drv", "").is_err());
+        crate::check!(engine.install_odbc_translator("Tr", "").is_err());
+        crate::check!(engine.publish_components("Comp1", "", "App").is_err());
+        crate::check!(engine.isolate_components("Comp1", Path::new("")).is_err());
+        crate::check!(engine
+            .isolate_components("Comp1", Path::new("bare_app.exe"))
+            .is_ok());
         Ok(())
     }
 }

@@ -34,7 +34,7 @@ use std::path::PathBuf;
 fn create_test_dir(prefix: &str) -> Result<PathBuf> {
     let p = std::env::temp_dir().join(format!("libscript_verify_{prefix}_{}", std::process::id()));
     if p.exists() {
-        let _ = fs::remove_dir_all(&p);
+        drop(fs::remove_dir_all(&p));
     }
     fs::create_dir_all(&p)?;
     Ok(p)
@@ -105,12 +105,12 @@ fn test_verify_build_msi_dual_fragments() -> Result<()> {
     };
     build_opts.execute()?;
 
-    assert!(out_msi.exists());
+    msi::check!(out_msi.exists());
     let pkg = Package::open(&out_msi)?;
-    assert_eq!(pkg.metadata().product_name(), "DualFragApp");
-    assert_eq!(pkg.database().get_records("File").len(), 1);
+    msi::check_eq!(pkg.metadata().product_name(), "DualFragApp");
+    msi::check_eq!(pkg.database().get_records("File").len(), 1);
 
-    let _ = fs::remove_dir_all(&temp);
+    drop(fs::remove_dir_all(&temp));
     Ok(())
 }
 
@@ -136,14 +136,14 @@ fn test_verify_harvest_payload_dropin() -> Result<()> {
         harvester.harvest_directory(&payload_dir, "ServicePayloadGroup", "INSTALLFOLDER")?;
     fs::write(&out_xml, &xml_content)?;
 
-    assert!(out_xml.exists());
-    assert!(xml_content.contains(r#"ComponentGroup Id="ServicePayloadGroup""#));
-    assert!(xml_content.contains(r#"DirectoryRef Id="INSTALLFOLDER""#));
-    assert!(xml_content.contains("README.txt"));
-    assert!(xml_content.contains("service.exe"));
-    assert!(xml_content.contains("Guid="));
+    msi::check!(out_xml.exists());
+    msi::check!(xml_content.contains(r#"ComponentGroup Id="ServicePayloadGroup""#));
+    msi::check!(xml_content.contains(r#"DirectoryRef Id="INSTALLFOLDER""#));
+    msi::check!(xml_content.contains("README.txt"));
+    msi::check!(xml_content.contains("service.exe"));
+    msi::check!(xml_content.contains("Guid="));
 
-    let _ = fs::remove_dir_all(&temp);
+    drop(fs::remove_dir_all(&temp));
     Ok(())
 }
 
@@ -214,13 +214,13 @@ fn test_verify_standalone_component_packaging() -> Result<()> {
         };
         build.execute()?;
 
-        assert!(out_msi.exists());
+        msi::check!(out_msi.exists());
         let pkg = Package::open(&out_msi)?;
-        assert_eq!(pkg.metadata().product_name(), name);
-        assert_eq!(pkg.metadata().manufacturer(), "LibScript");
+        msi::check_eq!(pkg.metadata().product_name(), name);
+        msi::check_eq!(pkg.metadata().manufacturer(), "LibScript");
     }
 
-    let _ = fs::remove_dir_all(&temp);
+    drop(fs::remove_dir_all(&temp));
     Ok(())
 }
 
@@ -241,9 +241,9 @@ fn test_verify_silent_unattended_deployment_with_forwarded_props() -> Result<()>
     context.set_property("PROP_MYSQL_ROOT_PASSWORD", "SecretPassword123");
     context.set_property("MsiHiddenProperties", "PROP_MYSQL_ROOT_PASSWORD");
 
-    assert_eq!(context.get_property("AGREE_ALL_LICENSES"), Some("1"));
-    assert_eq!(context.get_property("PROP_MYSQL_PORT"), Some("3307"));
-    assert_eq!(
+    msi::check_eq!(context.get_property("AGREE_ALL_LICENSES"), Some("1"));
+    msi::check_eq!(context.get_property("PROP_MYSQL_PORT"), Some("3307"));
+    msi::check_eq!(
         context.get_property("PROP_MYSQL_ROOT_PASSWORD"),
         Some("SecretPassword123")
     );
@@ -252,7 +252,7 @@ fn test_verify_silent_unattended_deployment_with_forwarded_props() -> Result<()>
     let formatted = context.format_string(
         "Connecting on port [PROP_MYSQL_PORT] with pass [PROP_MYSQL_ROOT_PASSWORD]",
     )?;
-    assert_eq!(
+    msi::check_eq!(
         formatted,
         "Connecting on port 3307 with pass SecretPassword123"
     );
@@ -343,12 +343,12 @@ fn test_verify_offline_airgapped_multi_cab_partitions() -> Result<()> {
     };
     build.execute()?;
 
-    assert!(out_msi.exists());
+    msi::check!(out_msi.exists());
     let pkg = Package::open(&out_msi)?;
     let media_records = pkg.database().get_records("Media");
-    assert_eq!(media_records.len(), 4);
+    msi::check_eq!(media_records.len(), 4);
 
-    let _ = fs::remove_dir_all(&temp);
+    drop(fs::remove_dir_all(&temp));
     Ok(())
 }
 
@@ -366,14 +366,14 @@ fn test_verify_atomic_rollback_on_custom_action_failure() -> Result<()> {
     let mut executor = LiveWorkerExecutor::new(&quarantine, "test_session");
     // Pre-create file mode operation
     executor.write_file_atomic(&target_file, b"New Install Payload", None)?;
-    assert!(target_file.exists());
+    msi::check!(target_file.exists());
 
     // Simulate custom action failure triggering rollback unwinding
     executor.rollback()?;
 
     // Target file must be purged by rollback unwinding
-    assert!(!target_file.exists());
+    msi::check!(!target_file.exists());
 
-    let _ = fs::remove_dir_all(&temp);
+    drop(fs::remove_dir_all(&temp));
     Ok(())
 }

@@ -474,8 +474,13 @@ mod tests {
             );
             if m == EscalationMethod::OsascriptAdmin {
                 assert_eq!(spec.program, "osascript");
-                assert_eq!(spec.args[0], "-e");
-                assert!(spec.args[1].contains("with administrator privileges"));
+                assert_eq!(spec.args.first().cloned().unwrap_or_default(), "-e");
+                assert!(spec
+                    .args
+                    .get(1)
+                    .cloned()
+                    .unwrap_or_default()
+                    .contains("with administrator privileges"));
             }
         }
     }

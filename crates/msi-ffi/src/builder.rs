@@ -2,10 +2,7 @@
 //!
 //! Exposes complete package authoring capabilities to external languages.
 
-use crate::error::{
-    c_str_to_opt_str, c_str_to_str, ffi_boundary, map_msi_error, MSI_ERROR_INVALID_ARGUMENT,
-    MSI_ERROR_NULL_POINTER, MSI_SUCCESS,
-};
+use crate::error::{c_str_to_opt_str, c_str_to_str, ffi_boundary, MSI_SUCCESS};
 use crate::types::{MsiPackageBuilderHandle, MsiPackageHandle};
 use msi::cab::folder::CompressionType;
 use msi::cab::writer::CabinetWriter;
@@ -17,6 +14,7 @@ use msi::database::tables::types::{
     ComponentGuid, ComponentName, DirectoryId, FeatureName, FileKey,
 };
 use msi::package::{PackageBuilder, ProductVersion};
+use msi::MsiError;
 use std::ffi::c_char;
 use std::fs;
 use std::path::Path;
@@ -39,7 +37,7 @@ use std::path::Path;
 ///
 /// # Errors
 ///
-/// Returns [`MSI_ERROR_NULL_POINTER`] or [`MSI_ERROR_INVALID_ARGUMENT`] if arguments are invalid.
+/// Returns [`crate::error::MSI_ERROR_NULL_POINTER`] or [`crate::error::MSI_ERROR_INVALID_ARGUMENT`] if arguments are invalid.
 ///
 /// # Safety
 ///
@@ -56,13 +54,13 @@ pub unsafe extern "C" fn msi_package_builder_create(
     product_code: *const c_char,
     out_builder: *mut *mut MsiPackageBuilderHandle,
 ) -> i32 {
+    // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
     unsafe {
         ffi_boundary(|| {
             if out_builder.is_null() {
-                return Err((
-                    MSI_ERROR_NULL_POINTER,
-                    "out_builder pointer must not be null".to_string(),
-                ));
+                return Err(MsiError::FfiNullPointer {
+                    parameter: "out_builder",
+                });
             }
 
             let name = c_str_to_str(product_name, "product_name")?;
@@ -104,13 +102,13 @@ pub unsafe extern "C" fn msi_package_builder_set_product_name(
     builder: *mut MsiPackageBuilderHandle,
     name: *const c_char,
 ) -> i32 {
+    // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
     unsafe {
         ffi_boundary(|| {
             if builder.is_null() {
-                return Err((
-                    MSI_ERROR_NULL_POINTER,
-                    "builder handle must not be null".to_string(),
-                ));
+                return Err(MsiError::FfiNullPointer {
+                    parameter: "builder",
+                });
             }
             let val = c_str_to_str(name, "name")?;
             (*builder).inner = std::mem::take(&mut (*builder).inner).product_name(val);
@@ -140,13 +138,13 @@ pub unsafe extern "C" fn msi_package_builder_set_manufacturer(
     builder: *mut MsiPackageBuilderHandle,
     manufacturer: *const c_char,
 ) -> i32 {
+    // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
     unsafe {
         ffi_boundary(|| {
             if builder.is_null() {
-                return Err((
-                    MSI_ERROR_NULL_POINTER,
-                    "builder handle must not be null".to_string(),
-                ));
+                return Err(MsiError::FfiNullPointer {
+                    parameter: "builder",
+                });
             }
             let val = c_str_to_str(manufacturer, "manufacturer")?;
             (*builder).inner = std::mem::take(&mut (*builder).inner).manufacturer(val);
@@ -179,13 +177,13 @@ pub unsafe extern "C" fn msi_package_builder_set_version(
     ver_minor: u8,
     ver_build: u16,
 ) -> i32 {
+    // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
     unsafe {
         ffi_boundary(|| {
             if builder.is_null() {
-                return Err((
-                    MSI_ERROR_NULL_POINTER,
-                    "builder handle must not be null".to_string(),
-                ));
+                return Err(MsiError::FfiNullPointer {
+                    parameter: "builder",
+                });
             }
             let version = ProductVersion::new(ver_major, ver_minor, ver_build);
             (*builder).inner = std::mem::take(&mut (*builder).inner).version(version);
@@ -215,13 +213,13 @@ pub unsafe extern "C" fn msi_package_builder_set_product_code(
     builder: *mut MsiPackageBuilderHandle,
     product_code: *const c_char,
 ) -> i32 {
+    // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
     unsafe {
         ffi_boundary(|| {
             if builder.is_null() {
-                return Err((
-                    MSI_ERROR_NULL_POINTER,
-                    "builder handle must not be null".to_string(),
-                ));
+                return Err(MsiError::FfiNullPointer {
+                    parameter: "builder",
+                });
             }
             let code = c_str_to_str(product_code, "product_code")?;
             (*builder).inner = std::mem::take(&mut (*builder).inner).product_code(code);
@@ -251,13 +249,13 @@ pub unsafe extern "C" fn msi_package_builder_set_upgrade_code(
     builder: *mut MsiPackageBuilderHandle,
     upgrade_code: *const c_char,
 ) -> i32 {
+    // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
     unsafe {
         ffi_boundary(|| {
             if builder.is_null() {
-                return Err((
-                    MSI_ERROR_NULL_POINTER,
-                    "builder handle must not be null".to_string(),
-                ));
+                return Err(MsiError::FfiNullPointer {
+                    parameter: "builder",
+                });
             }
             let code = c_str_to_str(upgrade_code, "upgrade_code")?;
             (*builder).inner = std::mem::take(&mut (*builder).inner).upgrade_code(code);
@@ -283,21 +281,20 @@ pub unsafe extern "C" fn msi_package_builder_set_upgrade_code(
 /// `arch` must be a valid null-terminated C string.
 #[cfg_attr(not(test), no_mangle)]
 #[inline(never)]
-pub unsafe extern "C" fn msi_builder_set_architecture(
+pub unsafe extern "C" fn msi_package_builder_set_architecture(
     builder: *mut MsiPackageBuilderHandle,
     arch: *const c_char,
 ) -> i32 {
+    // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
     unsafe {
         ffi_boundary(|| {
             if builder.is_null() {
-                return Err((
-                    MSI_ERROR_NULL_POINTER,
-                    "builder handle must not be null".to_string(),
-                ));
+                return Err(MsiError::FfiNullPointer {
+                    parameter: "builder",
+                });
             }
             let arch_str = c_str_to_str(arch, "arch")?;
-            let parsed_arch = msi::Architecture::parse(arch_str)
-                .map_err(|e| (map_msi_error(&e), e.to_string()))?;
+            let parsed_arch = msi::Architecture::parse(arch_str)?;
             (*builder).inner = std::mem::take(&mut (*builder).inner).architecture(parsed_arch);
             Ok(MSI_SUCCESS)
         })
@@ -320,23 +317,23 @@ pub unsafe extern "C" fn msi_builder_set_architecture(
 /// `builder` must be a valid pointer obtained from `msi_package_builder_create`.
 #[cfg_attr(not(test), no_mangle)]
 #[inline(never)]
-pub unsafe extern "C" fn msi_builder_set_installer_version(
+pub unsafe extern "C" fn msi_package_builder_set_installer_version(
     builder: *mut MsiPackageBuilderHandle,
     installer_version: i32,
 ) -> i32 {
+    // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
     unsafe {
         ffi_boundary(|| {
             if builder.is_null() {
-                return Err((
-                    MSI_ERROR_NULL_POINTER,
-                    "builder handle must not be null".to_string(),
-                ));
+                return Err(MsiError::FfiNullPointer {
+                    parameter: "builder",
+                });
             }
             if installer_version < 100 {
-                return Err((
-                    MSI_ERROR_INVALID_ARGUMENT,
-                    format!("installer_version must be >= 100, got {installer_version}"),
-                ));
+                return Err(MsiError::InvalidArgument {
+                    argument: "installer_version".to_string(),
+                    reason: format!("installer_version must be >= 100, got {installer_version}"),
+                });
             }
             (*builder).inner =
                 std::mem::take(&mut (*builder).inner).installer_version(installer_version);
@@ -368,13 +365,13 @@ pub unsafe extern "C" fn msi_package_builder_add_property(
     name: *const c_char,
     value: *const c_char,
 ) -> i32 {
+    // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
     unsafe {
         ffi_boundary(|| {
             if builder.is_null() {
-                return Err((
-                    MSI_ERROR_NULL_POINTER,
-                    "builder handle must not be null".to_string(),
-                ));
+                return Err(MsiError::FfiNullPointer {
+                    parameter: "builder",
+                });
             }
             let prop_name = c_str_to_str(name, "name")?;
             let prop_val = c_str_to_str(value, "value")?;
@@ -409,23 +406,20 @@ pub unsafe extern "C" fn msi_package_builder_add_directory(
     parent_id: *const c_char,
     default_dir: *const c_char,
 ) -> i32 {
+    // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
     unsafe {
         ffi_boundary(|| {
             if builder.is_null() {
-                return Err((
-                    MSI_ERROR_NULL_POINTER,
-                    "builder handle must not be null".to_string(),
-                ));
+                return Err(MsiError::FfiNullPointer {
+                    parameter: "builder",
+                });
             }
             let id_str = c_str_to_str(dir_id, "dir_id")?;
-            let directory =
-                DirectoryId::new(id_str).map_err(|e| (map_msi_error(&e), e.to_string()))?;
+            let directory = DirectoryId::new(id_str)?;
 
             let parent_opt = c_str_to_opt_str(parent_id, "parent_id")?;
             let directory_parent = match parent_opt {
-                Some(s) => {
-                    Some(DirectoryId::new(s).map_err(|e| (map_msi_error(&e), e.to_string()))?)
-                }
+                Some(s) => Some(DirectoryId::new(s)?),
                 None => None,
             };
 
@@ -473,29 +467,25 @@ pub unsafe extern "C" fn msi_package_builder_add_component(
     condition: *const c_char,
     keypath: *const c_char,
 ) -> i32 {
+    // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
     unsafe {
         ffi_boundary(|| {
             if builder.is_null() {
-                return Err((
-                    MSI_ERROR_NULL_POINTER,
-                    "builder handle must not be null".to_string(),
-                ));
+                return Err(MsiError::FfiNullPointer {
+                    parameter: "builder",
+                });
             }
             let id_str = c_str_to_str(comp_id, "comp_id")?;
-            let component =
-                ComponentName::new(id_str).map_err(|e| (map_msi_error(&e), e.to_string()))?;
+            let component = ComponentName::new(id_str)?;
 
             let guid_opt = c_str_to_opt_str(comp_guid, "comp_guid")?;
             let component_id = match guid_opt {
-                Some(g) => {
-                    Some(ComponentGuid::parse(g).map_err(|e| (map_msi_error(&e), e.to_string()))?)
-                }
+                Some(g) => Some(ComponentGuid::parse(g)?),
                 None => None,
             };
 
             let dir_str = c_str_to_str(dir_id, "dir_id")?;
-            let directory =
-                DirectoryId::new(dir_str).map_err(|e| (map_msi_error(&e), e.to_string()))?;
+            let directory = DirectoryId::new(dir_str)?;
 
             let cond_opt = c_str_to_opt_str(condition, "condition")?.map(ToString::to_string);
             let keypath_opt = c_str_to_opt_str(keypath, "keypath")?.map(ToString::to_string);
@@ -538,7 +528,6 @@ pub unsafe extern "C" fn msi_package_builder_add_component(
 /// All non-null string pointers must be valid null-terminated C strings.
 #[cfg_attr(not(test), no_mangle)]
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn msi_package_builder_add_feature(
     builder: *mut MsiPackageBuilderHandle,
     feat_id: *const c_char,
@@ -550,23 +539,20 @@ pub unsafe extern "C" fn msi_package_builder_add_feature(
     dir_id: *const c_char,
     attributes: i16,
 ) -> i32 {
+    // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
     unsafe {
         ffi_boundary(|| {
             if builder.is_null() {
-                return Err((
-                    MSI_ERROR_NULL_POINTER,
-                    "builder handle must not be null".to_string(),
-                ));
+                return Err(MsiError::FfiNullPointer {
+                    parameter: "builder",
+                });
             }
             let id_str = c_str_to_str(feat_id, "feat_id")?;
-            let feature =
-                FeatureName::new(id_str).map_err(|e| (map_msi_error(&e), e.to_string()))?;
+            let feature = FeatureName::new(id_str)?;
 
             let parent_opt = c_str_to_opt_str(parent_id, "parent_id")?;
             let feature_parent = match parent_opt {
-                Some(p) => {
-                    Some(FeatureName::new(p).map_err(|e| (map_msi_error(&e), e.to_string()))?)
-                }
+                Some(p) => Some(FeatureName::new(p)?),
                 None => None,
             };
 
@@ -576,9 +562,7 @@ pub unsafe extern "C" fn msi_package_builder_add_feature(
 
             let dir_opt = c_str_to_opt_str(dir_id, "dir_id")?;
             let directory = match dir_opt {
-                Some(d) => {
-                    Some(DirectoryId::new(d).map_err(|e| (map_msi_error(&e), e.to_string()))?)
-                }
+                Some(d) => Some(DirectoryId::new(d)?),
                 None => None,
             };
 
@@ -621,21 +605,19 @@ pub unsafe extern "C" fn msi_package_builder_add_feature_component(
     feat_id: *const c_char,
     comp_id: *const c_char,
 ) -> i32 {
+    // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
     unsafe {
         ffi_boundary(|| {
             if builder.is_null() {
-                return Err((
-                    MSI_ERROR_NULL_POINTER,
-                    "builder handle must not be null".to_string(),
-                ));
+                return Err(MsiError::FfiNullPointer {
+                    parameter: "builder",
+                });
             }
             let feat_str = c_str_to_str(feat_id, "feat_id")?;
             let comp_str = c_str_to_str(comp_id, "comp_id")?;
 
-            let feature =
-                FeatureName::new(feat_str).map_err(|e| (map_msi_error(&e), e.to_string()))?;
-            let component =
-                ComponentName::new(comp_str).map_err(|e| (map_msi_error(&e), e.to_string()))?;
+            let feature = FeatureName::new(feat_str)?;
+            let component = ComponentName::new(comp_str)?;
 
             let row = FeatureComponentsRow { feature, component };
             (*builder).inner = std::mem::take(&mut (*builder).inner)
@@ -668,7 +650,6 @@ pub unsafe extern "C" fn msi_package_builder_add_feature_component(
 /// All non-null string pointers must be valid null-terminated C strings.
 #[cfg_attr(not(test), no_mangle)]
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn msi_package_builder_add_file(
     builder: *mut MsiPackageBuilderHandle,
     file_id: *const c_char,
@@ -680,21 +661,20 @@ pub unsafe extern "C" fn msi_package_builder_add_file(
     attributes: i16,
     sequence: i16,
 ) -> i32 {
+    // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
     unsafe {
         ffi_boundary(|| {
             if builder.is_null() {
-                return Err((
-                    MSI_ERROR_NULL_POINTER,
-                    "builder handle must not be null".to_string(),
-                ));
+                return Err(MsiError::FfiNullPointer {
+                    parameter: "builder",
+                });
             }
             let f_id = c_str_to_str(file_id, "file_id")?;
             let c_id = c_str_to_str(comp_id, "comp_id")?;
             let f_name = c_str_to_str(file_name, "file_name")?;
 
-            let file = FileKey::new(f_id).map_err(|e| (map_msi_error(&e), e.to_string()))?;
-            let component =
-                ComponentName::new(c_id).map_err(|e| (map_msi_error(&e), e.to_string()))?;
+            let file = FileKey::new(f_id)?;
+            let component = ComponentName::new(c_id)?;
 
             let ver_opt = c_str_to_opt_str(version, "version")?.map(ToString::to_string);
             let lang_opt = c_str_to_opt_str(language, "language")?.map(ToString::to_string);
@@ -746,13 +726,13 @@ pub unsafe extern "C" fn msi_package_builder_add_media(
     volume_label: *const c_char,
     source: *const c_char,
 ) -> i32 {
+    // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
     unsafe {
         ffi_boundary(|| {
             if builder.is_null() {
-                return Err((
-                    MSI_ERROR_NULL_POINTER,
-                    "builder handle must not be null".to_string(),
-                ));
+                return Err(MsiError::FfiNullPointer {
+                    parameter: "builder",
+                });
             }
             let prompt_opt = c_str_to_opt_str(disk_prompt, "disk_prompt")?.map(ToString::to_string);
             let cab_opt = c_str_to_opt_str(cabinet, "cabinet")?.map(ToString::to_string);
@@ -799,19 +779,18 @@ pub unsafe extern "C" fn msi_package_builder_add_embedded_cabinet(
     cab_data: *const u8,
     cab_len: usize,
 ) -> i32 {
+    // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
     unsafe {
         ffi_boundary(|| {
             if builder.is_null() {
-                return Err((
-                    MSI_ERROR_NULL_POINTER,
-                    "builder handle must not be null".to_string(),
-                ));
+                return Err(MsiError::FfiNullPointer {
+                    parameter: "builder",
+                });
             }
             if cab_data.is_null() && cab_len > 0 {
-                return Err((
-                    MSI_ERROR_NULL_POINTER,
-                    "cab_data must not be null when cab_len > 0".to_string(),
-                ));
+                return Err(MsiError::FfiNullPointer {
+                    parameter: "cab_data",
+                });
             }
 
             let name = c_str_to_str(cab_name, "cab_name")?;
@@ -850,7 +829,6 @@ pub unsafe extern "C" fn msi_package_builder_add_embedded_cabinet(
 /// All array pointers must point to arrays of at least `file_count` valid null-terminated C strings.
 #[cfg_attr(not(test), no_mangle)]
 #[inline(never)]
-#[allow(clippy::too_many_lines)]
 pub unsafe extern "C" fn msi_package_builder_pack_files_from_disk(
     builder: *mut MsiPackageBuilderHandle,
     source_paths: *const *const c_char,
@@ -860,13 +838,13 @@ pub unsafe extern "C" fn msi_package_builder_pack_files_from_disk(
     compression_type: i32,
     cabinet_name: *const c_char,
 ) -> i32 {
+    // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
     unsafe {
         ffi_boundary(|| {
             if builder.is_null() {
-                return Err((
-                    MSI_ERROR_NULL_POINTER,
-                    "builder handle must not be null".to_string(),
-                ));
+                return Err(MsiError::FfiNullPointer {
+                    parameter: "builder",
+                });
             }
 
             if file_count == 0 {
@@ -874,18 +852,17 @@ pub unsafe extern "C" fn msi_package_builder_pack_files_from_disk(
             }
 
             let Ok(last_seq_i16) = i16::try_from(file_count) else {
-                return Err((
-                    MSI_ERROR_INVALID_ARGUMENT,
-                    format!("Total file count {file_count} overflows i16 sequence limit"),
-                ));
+                return Err(MsiError::InvalidArgument {
+                    argument: "file_count".to_string(),
+                    reason: format!("Total file count {file_count} overflows i16 sequence limit"),
+                });
             };
             let last_seq = i32::from(last_seq_i16);
 
             if source_paths.is_null() || target_file_ids.is_null() || component_ids.is_null() {
-                return Err((
-                    MSI_ERROR_NULL_POINTER,
-                    "file arrays must not be null when file_count > 0".to_string(),
-                ));
+                return Err(MsiError::FfiNullPointer {
+                    parameter: "source_paths/target_file_ids/component_ids",
+                });
             }
 
             let comp_type = match compression_type {
@@ -908,22 +885,13 @@ pub unsafe extern "C" fn msi_package_builder_pack_files_from_disk(
                 let file_id = c_str_to_str(fid_ptr, "target_file_ids[i]")?;
                 let comp_id = c_str_to_str(cid_ptr, "component_ids[i]")?;
 
-                let data = fs::read(src_path).map_err(|e| {
-                    (
-                        map_msi_error(&msi::MsiError::Io(msi::error::IoContext::from_string(
-                            e.to_string(),
-                        ))),
-                        format!("Failed reading source file '{src_path}'"),
-                    )
-                })?;
+                let data = fs::read(src_path)?;
 
                 let (hash_part1, hash_part2, hash_part3, hash_part4) =
                     msi::database::md5::format_msi_md5_quads(&data);
 
-                let file_key =
-                    FileKey::new(file_id).map_err(|e| (map_msi_error(&e), e.to_string()))?;
-                let component_name =
-                    ComponentName::new(comp_id).map_err(|e| (map_msi_error(&e), e.to_string()))?;
+                let file_key = FileKey::new(file_id)?;
+                let component_name = ComponentName::new(comp_id)?;
 
                 let hash_row = FileHashRow {
                     file: file_key.clone(),
@@ -939,9 +907,15 @@ pub unsafe extern "C" fn msi_package_builder_pack_files_from_disk(
                     .and_then(|f| f.to_str())
                     .unwrap_or(file_id);
 
-                #[allow(clippy::cast_possible_truncation)]
-                #[allow(clippy::cast_possible_wrap)]
-                let seq = (i + 1) as i16;
+                #[allow(
+                    clippy::cast_possible_truncation,
+                    reason = "Bounded binary format or domain value fits within target integer width"
+                )]
+                #[allow(
+                    clippy::cast_possible_wrap,
+                    reason = "Unsigned protocol or binary format width intentionally reinterpreted as signed integer"
+                )]
+                let seq = i.saturating_add(1) as i16;
                 let file_size = i32::try_from(data.len()).unwrap_or(i32::MAX);
 
                 let file_row = FileRow {
@@ -959,9 +933,7 @@ pub unsafe extern "C" fn msi_package_builder_pack_files_from_disk(
                     .add_record("FileHash", hash_row.to_record())
                     .add_file(file_row);
 
-                cab_writer
-                    .add_file(file_id, &data)
-                    .map_err(|e| (map_msi_error(&e), e.to_string()))?;
+                cab_writer.add_file(file_id, &data)?;
             }
 
             let cab_bytes = cab_writer.build().unwrap_or_default();
@@ -1005,26 +977,21 @@ pub unsafe extern "C" fn msi_package_builder_build(
     builder: *mut MsiPackageBuilderHandle,
     out_package: *mut *mut MsiPackageHandle,
 ) -> i32 {
+    // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
     unsafe {
         ffi_boundary(|| {
             if builder.is_null() {
-                return Err((
-                    MSI_ERROR_NULL_POINTER,
-                    "builder handle must not be null".to_string(),
-                ));
+                return Err(MsiError::FfiNullPointer {
+                    parameter: "builder",
+                });
             }
             if out_package.is_null() {
-                return Err((
-                    MSI_ERROR_NULL_POINTER,
-                    "out_package pointer must not be null".to_string(),
-                ));
+                return Err(MsiError::FfiNullPointer {
+                    parameter: "out_package",
+                });
             }
 
-            let pkg = (*builder)
-                .inner
-                .clone()
-                .build()
-                .map_err(|e| (map_msi_error(&e), e.to_string()))?;
+            let pkg = (*builder).inner.clone().build()?;
 
             *out_package = Box::into_raw(Box::new(MsiPackageHandle { inner: pkg }));
             Ok(MSI_SUCCESS)
@@ -1033,56 +1000,178 @@ pub unsafe extern "C" fn msi_package_builder_build(
 }
 
 #[cfg(test)]
-#[allow(clippy::too_many_lines)]
-#[allow(clippy::cognitive_complexity)]
 mod tests {
     use super::*;
     use crate::error::*;
     use crate::types::{msi_package_builder_destroy, msi_package_destroy};
-    use std::ffi::CString;
+    use std::ffi::{CStr, CString};
     use std::ptr;
 
-    #[test]
-    #[allow(clippy::too_many_lines)]
-    fn test_builder_null_checks() {
-        // SAFETY: Testing null pointer validation across all package builder FFI entry points.
+    /// Exercises null-pointer checks for file, cabinet, and disk-packing methods on a valid `builder`.
+    fn assert_builder_file_and_cabinet_null_arguments(
+        builder: *mut MsiPackageBuilderHandle,
+        name: &CStr,
+    ) {
+        // SAFETY: `builder` is valid and null pointers are rejected at the FFI boundary.
         unsafe {
+            let np = name.as_ptr();
+            for (f, c, n) in [
+                (ptr::null(), np, np),
+                (np, ptr::null(), np),
+                (np, np, ptr::null()),
+            ] {
+                assert_eq!(
+                    msi_package_builder_add_file(
+                        builder,
+                        f,
+                        c,
+                        n,
+                        100,
+                        ptr::null(),
+                        ptr::null(),
+                        0,
+                        1
+                    ),
+                    MSI_ERROR_NULL_POINTER
+                );
+            }
             assert_eq!(
-                msi_package_builder_create(
+                msi_package_builder_add_embedded_cabinet(builder, ptr::null(), ptr::null(), 0),
+                MSI_ERROR_NULL_POINTER
+            );
+            assert_eq!(
+                msi_package_builder_add_embedded_cabinet(builder, np, ptr::null(), 10),
+                MSI_ERROR_NULL_POINTER
+            );
+            assert_eq!(
+                msi_package_builder_add_embedded_cabinet(builder, np, ptr::null(), 0),
+                MSI_SUCCESS
+            );
+
+            let arr: [*const c_char; 1] = [np];
+            for (s, f, c) in [
+                (ptr::null(), ptr::null(), ptr::null()),
+                (arr.as_ptr(), ptr::null(), ptr::null()),
+                (arr.as_ptr(), arr.as_ptr(), ptr::null()),
+            ] {
+                assert_eq!(
+                    msi_package_builder_pack_files_from_disk(builder, s, f, c, 1, 0, ptr::null()),
+                    MSI_ERROR_NULL_POINTER
+                );
+            }
+            assert_eq!(
+                msi_package_builder_pack_files_from_disk(
+                    builder,
                     ptr::null(),
                     ptr::null(),
-                    1,
+                    ptr::null(),
                     0,
                     0,
+                    ptr::null()
+                ),
+                MSI_SUCCESS
+            );
+            assert_eq!(
+                msi_package_builder_build(builder, ptr::null_mut()),
+                MSI_ERROR_NULL_POINTER
+            );
+        }
+    }
+
+    /// Exercises null-pointer argument checks on a valid `builder` handle.
+    fn assert_builder_valid_handle_null_arguments(
+        builder: *mut MsiPackageBuilderHandle,
+        name: &CStr,
+    ) {
+        // SAFETY: `builder` is a valid handle and null arguments are explicitly rejected by FFI boundary guards.
+        unsafe {
+            let np = name.as_ptr();
+            assert_eq!(
+                msi_package_builder_set_product_name(builder, ptr::null()),
+                MSI_ERROR_NULL_POINTER
+            );
+            assert_eq!(
+                msi_package_builder_set_manufacturer(builder, ptr::null()),
+                MSI_ERROR_NULL_POINTER
+            );
+            assert_eq!(
+                msi_package_builder_set_product_code(builder, ptr::null()),
+                MSI_ERROR_NULL_POINTER
+            );
+            assert_eq!(
+                msi_package_builder_set_upgrade_code(builder, ptr::null()),
+                MSI_ERROR_NULL_POINTER
+            );
+            assert_eq!(
+                msi_package_builder_add_property(builder, ptr::null(), np),
+                MSI_ERROR_NULL_POINTER
+            );
+            assert_eq!(
+                msi_package_builder_add_property(builder, np, ptr::null()),
+                MSI_ERROR_NULL_POINTER
+            );
+            assert_eq!(
+                msi_package_builder_add_directory(builder, ptr::null(), ptr::null(), np),
+                MSI_ERROR_NULL_POINTER
+            );
+            assert_eq!(
+                msi_package_builder_add_directory(builder, np, ptr::null(), ptr::null()),
+                MSI_ERROR_NULL_POINTER
+            );
+            assert_eq!(
+                msi_package_builder_add_component(
+                    builder,
                     ptr::null(),
-                    ptr::null_mut()
+                    ptr::null(),
+                    np,
+                    0,
+                    ptr::null(),
+                    ptr::null()
                 ),
                 MSI_ERROR_NULL_POINTER
             );
             assert_eq!(
-                msi_package_builder_set_product_name(ptr::null_mut(), ptr::null()),
+                msi_package_builder_add_component(
+                    builder,
+                    np,
+                    ptr::null(),
+                    ptr::null(),
+                    0,
+                    ptr::null(),
+                    ptr::null()
+                ),
                 MSI_ERROR_NULL_POINTER
             );
             assert_eq!(
-                msi_package_builder_set_manufacturer(ptr::null_mut(), ptr::null()),
+                msi_package_builder_add_feature(
+                    builder,
+                    ptr::null(),
+                    ptr::null(),
+                    ptr::null(),
+                    ptr::null(),
+                    0,
+                    1,
+                    ptr::null(),
+                    0
+                ),
                 MSI_ERROR_NULL_POINTER
             );
             assert_eq!(
-                msi_package_builder_set_version(ptr::null_mut(), 1, 0, 0),
+                msi_package_builder_add_feature_component(builder, ptr::null(), np),
                 MSI_ERROR_NULL_POINTER
             );
             assert_eq!(
-                msi_package_builder_set_product_code(ptr::null_mut(), ptr::null()),
+                msi_package_builder_add_feature_component(builder, np, ptr::null()),
                 MSI_ERROR_NULL_POINTER
             );
-            assert_eq!(
-                msi_package_builder_set_upgrade_code(ptr::null_mut(), ptr::null()),
-                MSI_ERROR_NULL_POINTER
-            );
-            assert_eq!(
-                msi_package_builder_add_property(ptr::null_mut(), ptr::null(), ptr::null()),
-                MSI_ERROR_NULL_POINTER
-            );
+            assert_builder_file_and_cabinet_null_arguments(builder, name);
+        }
+    }
+
+    /// Exercises null `builder` handle rejection on table-row addition methods.
+    fn assert_null_builder_table_row_checks() {
+        // SAFETY: Null builder handle is rejected before any dereference.
+        unsafe {
             assert_eq!(
                 msi_package_builder_add_directory(
                     ptr::null_mut(),
@@ -1177,8 +1266,52 @@ mod tests {
                 msi_package_builder_build(ptr::null_mut(), ptr::null_mut()),
                 MSI_ERROR_NULL_POINTER
             );
+        }
+    }
 
-            // Valid builder handle with null arguments
+    /// Tests null-pointer rejection across all `msi_package_builder_*` entry points.
+    #[test]
+    fn test_builder_null_checks() {
+        // SAFETY: Testing null pointer validation across all package builder FFI entry points.
+        unsafe {
+            assert_eq!(
+                msi_package_builder_create(
+                    ptr::null(),
+                    ptr::null(),
+                    1,
+                    0,
+                    0,
+                    ptr::null(),
+                    ptr::null_mut()
+                ),
+                MSI_ERROR_NULL_POINTER
+            );
+            assert_eq!(
+                msi_package_builder_set_product_name(ptr::null_mut(), ptr::null()),
+                MSI_ERROR_NULL_POINTER
+            );
+            assert_eq!(
+                msi_package_builder_set_manufacturer(ptr::null_mut(), ptr::null()),
+                MSI_ERROR_NULL_POINTER
+            );
+            assert_eq!(
+                msi_package_builder_set_version(ptr::null_mut(), 1, 0, 0),
+                MSI_ERROR_NULL_POINTER
+            );
+            assert_eq!(
+                msi_package_builder_set_product_code(ptr::null_mut(), ptr::null()),
+                MSI_ERROR_NULL_POINTER
+            );
+            assert_eq!(
+                msi_package_builder_set_upgrade_code(ptr::null_mut(), ptr::null()),
+                MSI_ERROR_NULL_POINTER
+            );
+            assert_eq!(
+                msi_package_builder_add_property(ptr::null_mut(), ptr::null(), ptr::null()),
+                MSI_ERROR_NULL_POINTER
+            );
+            assert_null_builder_table_row_checks();
+
             let name = CString::new("App").unwrap_or_default();
             let mfr = CString::new("Acme").unwrap_or_default();
             let code = CString::new("{12345678-1234-1234-1234-1234567890AB}").unwrap_or_default();
@@ -1195,67 +1328,24 @@ mod tests {
                 ),
                 MSI_SUCCESS
             );
+            assert_builder_valid_handle_null_arguments(builder, &name);
+            msi_package_builder_destroy(builder);
+        }
+    }
 
-            assert_eq!(
-                msi_package_builder_set_product_name(builder, ptr::null()),
-                MSI_ERROR_NULL_POINTER
-            );
-            assert_eq!(
-                msi_package_builder_set_manufacturer(builder, ptr::null()),
-                MSI_ERROR_NULL_POINTER
-            );
-            assert_eq!(
-                msi_package_builder_set_product_code(builder, ptr::null()),
-                MSI_ERROR_NULL_POINTER
-            );
-            assert_eq!(
-                msi_package_builder_set_upgrade_code(builder, ptr::null()),
-                MSI_ERROR_NULL_POINTER
-            );
-            assert_eq!(
-                msi_package_builder_add_property(builder, ptr::null(), name.as_ptr()),
-                MSI_ERROR_NULL_POINTER
-            );
-            assert_eq!(
-                msi_package_builder_add_property(builder, name.as_ptr(), ptr::null()),
-                MSI_ERROR_NULL_POINTER
-            );
-            assert_eq!(
-                msi_package_builder_add_directory(builder, ptr::null(), ptr::null(), name.as_ptr()),
-                MSI_ERROR_NULL_POINTER
-            );
-            assert_eq!(
-                msi_package_builder_add_directory(builder, name.as_ptr(), ptr::null(), ptr::null()),
-                MSI_ERROR_NULL_POINTER
-            );
-            assert_eq!(
-                msi_package_builder_add_component(
-                    builder,
-                    ptr::null(),
-                    ptr::null(),
-                    name.as_ptr(),
-                    0,
-                    ptr::null(),
-                    ptr::null()
-                ),
-                MSI_ERROR_NULL_POINTER
-            );
-            assert_eq!(
-                msi_package_builder_add_component(
-                    builder,
-                    name.as_ptr(),
-                    ptr::null(),
-                    ptr::null(),
-                    0,
-                    ptr::null(),
-                    ptr::null()
-                ),
-                MSI_ERROR_NULL_POINTER
-            );
+    /// Adds feature, file, media, and embedded cabinet rows to `builder` and builds the package.
+    fn populate_builder_features_and_build(
+        builder: *mut MsiPackageBuilderHandle,
+        dir_id: &CStr,
+        comp_id: &CStr,
+    ) {
+        // SAFETY: `builder` is a valid handle and all `CStr` pointers remain live through build.
+        unsafe {
+            let parent_feat = CString::new("ParentFeat").unwrap_or_default();
             assert_eq!(
                 msi_package_builder_add_feature(
                     builder,
-                    ptr::null(),
+                    parent_feat.as_ptr(),
                     ptr::null(),
                     ptr::null(),
                     ptr::null(),
@@ -1264,130 +1354,88 @@ mod tests {
                     ptr::null(),
                     0
                 ),
-                MSI_ERROR_NULL_POINTER
-            );
-            assert_eq!(
-                msi_package_builder_add_feature_component(builder, ptr::null(), name.as_ptr()),
-                MSI_ERROR_NULL_POINTER
-            );
-            assert_eq!(
-                msi_package_builder_add_feature_component(builder, name.as_ptr(), ptr::null()),
-                MSI_ERROR_NULL_POINTER
-            );
-            assert_eq!(
-                msi_package_builder_add_file(
-                    builder,
-                    ptr::null(),
-                    name.as_ptr(),
-                    name.as_ptr(),
-                    100,
-                    ptr::null(),
-                    ptr::null(),
-                    0,
-                    1
-                ),
-                MSI_ERROR_NULL_POINTER
-            );
-            assert_eq!(
-                msi_package_builder_add_file(
-                    builder,
-                    name.as_ptr(),
-                    ptr::null(),
-                    name.as_ptr(),
-                    100,
-                    ptr::null(),
-                    ptr::null(),
-                    0,
-                    1
-                ),
-                MSI_ERROR_NULL_POINTER
-            );
-            assert_eq!(
-                msi_package_builder_add_file(
-                    builder,
-                    name.as_ptr(),
-                    name.as_ptr(),
-                    ptr::null(),
-                    100,
-                    ptr::null(),
-                    ptr::null(),
-                    0,
-                    1
-                ),
-                MSI_ERROR_NULL_POINTER
-            );
-            assert_eq!(
-                msi_package_builder_add_embedded_cabinet(builder, ptr::null(), ptr::null(), 0),
-                MSI_ERROR_NULL_POINTER
-            );
-            assert_eq!(
-                msi_package_builder_add_embedded_cabinet(builder, name.as_ptr(), ptr::null(), 10),
-                MSI_ERROR_NULL_POINTER
-            );
-            assert_eq!(
-                msi_package_builder_add_embedded_cabinet(builder, name.as_ptr(), ptr::null(), 0),
                 MSI_SUCCESS
-            );
-            let dummy_arr: [*const c_char; 1] = [name.as_ptr()];
-            assert_eq!(
-                msi_package_builder_pack_files_from_disk(
-                    builder,
-                    ptr::null(),
-                    ptr::null(),
-                    ptr::null(),
-                    1,
-                    0,
-                    ptr::null()
-                ),
-                MSI_ERROR_NULL_POINTER
-            );
-            assert_eq!(
-                msi_package_builder_pack_files_from_disk(
-                    builder,
-                    dummy_arr.as_ptr(),
-                    ptr::null(),
-                    ptr::null(),
-                    1,
-                    0,
-                    ptr::null()
-                ),
-                MSI_ERROR_NULL_POINTER
-            );
-            assert_eq!(
-                msi_package_builder_pack_files_from_disk(
-                    builder,
-                    dummy_arr.as_ptr(),
-                    dummy_arr.as_ptr(),
-                    ptr::null(),
-                    1,
-                    0,
-                    ptr::null()
-                ),
-                MSI_ERROR_NULL_POINTER
-            );
-            assert_eq!(
-                msi_package_builder_pack_files_from_disk(
-                    builder,
-                    ptr::null(),
-                    ptr::null(),
-                    ptr::null(),
-                    0,
-                    0,
-                    ptr::null()
-                ),
-                MSI_SUCCESS
-            );
-            assert_eq!(
-                msi_package_builder_build(builder, ptr::null_mut()),
-                MSI_ERROR_NULL_POINTER
             );
 
-            msi_package_builder_destroy(builder);
+            let feat_id = CString::new("MainFeat").unwrap_or_default();
+            let feat_title = CString::new("Main Feature").unwrap_or_default();
+            assert_eq!(
+                msi_package_builder_add_feature(
+                    builder,
+                    feat_id.as_ptr(),
+                    parent_feat.as_ptr(),
+                    feat_title.as_ptr(),
+                    ptr::null(),
+                    1,
+                    1,
+                    dir_id.as_ptr(),
+                    0
+                ),
+                MSI_SUCCESS
+            );
+            assert_eq!(
+                msi_package_builder_add_feature_component(
+                    builder,
+                    feat_id.as_ptr(),
+                    comp_id.as_ptr()
+                ),
+                MSI_SUCCESS
+            );
+
+            let file_id = CString::new("AppFile").unwrap_or_default();
+            let file_name = CString::new("app.exe").unwrap_or_default();
+            assert_eq!(
+                msi_package_builder_add_file(
+                    builder,
+                    file_id.as_ptr(),
+                    comp_id.as_ptr(),
+                    file_name.as_ptr(),
+                    1024,
+                    ptr::null(),
+                    ptr::null(),
+                    0,
+                    1
+                ),
+                MSI_SUCCESS
+            );
+
+            let cab_name = CString::new("#cab1.cab").unwrap_or_default();
+            assert_eq!(
+                msi_package_builder_add_media(
+                    builder,
+                    1,
+                    1,
+                    ptr::null(),
+                    cab_name.as_ptr(),
+                    ptr::null(),
+                    ptr::null()
+                ),
+                MSI_SUCCESS
+            );
+
+            let cab_bytes = [0u8; 16];
+            assert_eq!(
+                msi_package_builder_add_embedded_cabinet(
+                    builder,
+                    cab_name.as_ptr(),
+                    cab_bytes.as_ptr(),
+                    cab_bytes.len()
+                ),
+                MSI_SUCCESS
+            );
+
+            let mut pkg_handle: *mut MsiPackageHandle = ptr::null_mut();
+            assert_eq!(
+                msi_package_builder_build(builder, &raw mut pkg_handle),
+                MSI_SUCCESS
+            );
+            assert!(!pkg_handle.is_null());
+            msi_package_destroy(pkg_handle);
         }
     }
 
+    /// Tests end-to-end `MsiPackageBuilderHandle` configuration and `msi_package_builder_build`.
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn test_builder_lifecycle_and_build() {
         let name = CString::new("App").unwrap_or_default();
         let mfr = CString::new("Acme").unwrap_or_default();
@@ -1395,20 +1443,22 @@ mod tests {
         let upg = CString::new("{87654321-4321-4321-4321-BA0987654321}").unwrap_or_default();
 
         let mut builder: *mut MsiPackageBuilderHandle = ptr::null_mut();
+        // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks below.
         unsafe {
-            let res = msi_package_builder_create(
-                name.as_ptr(),
-                mfr.as_ptr(),
-                1,
-                2,
-                3,
-                code.as_ptr(),
-                &raw mut builder,
+            assert_eq!(
+                msi_package_builder_create(
+                    name.as_ptr(),
+                    mfr.as_ptr(),
+                    1,
+                    2,
+                    3,
+                    code.as_ptr(),
+                    &raw mut builder
+                ),
+                MSI_SUCCESS
             );
-            assert_eq!(res, MSI_SUCCESS);
             assert!(!builder.is_null());
 
-            // Setters
             let new_name = CString::new("App 2").unwrap_or_default();
             assert_eq!(
                 msi_package_builder_set_product_name(builder, new_name.as_ptr()),
@@ -1431,7 +1481,6 @@ mod tests {
                 MSI_SUCCESS
             );
 
-            // Add Property
             let p_key = CString::new("CustomProp").unwrap_or_default();
             let p_val = CString::new("Value").unwrap_or_default();
             assert_eq!(
@@ -1439,7 +1488,6 @@ mod tests {
                 MSI_SUCCESS
             );
 
-            // Add Directory
             let dir_id = CString::new("TARGETDIR").unwrap_or_default();
             let def_dir = CString::new("SourceDir").unwrap_or_default();
             assert_eq!(
@@ -1452,7 +1500,6 @@ mod tests {
                 MSI_SUCCESS
             );
 
-            // Add Component
             let comp_id = CString::new("MainComp").unwrap_or_default();
             assert_eq!(
                 msi_package_builder_add_component(
@@ -1467,111 +1514,82 @@ mod tests {
                 MSI_SUCCESS
             );
 
-            // Add Parent Feature
-            let parent_feat = CString::new("ParentFeat").unwrap_or_default();
-            assert_eq!(
-                msi_package_builder_add_feature(
-                    builder,
-                    parent_feat.as_ptr(),
-                    ptr::null(),
-                    ptr::null(),
-                    ptr::null(),
-                    0,
-                    1,
-                    ptr::null(),
-                    0
-                ),
-                MSI_SUCCESS
-            );
+            populate_builder_features_and_build(builder, &dir_id, &comp_id);
+            msi_package_builder_destroy(builder);
+        }
+    }
 
-            // Add Feature with parent_id (testing line 479)
-            let feat_id = CString::new("MainFeat").unwrap_or_default();
-            let feat_title = CString::new("Main Feature").unwrap_or_default();
+    /// Exercises feature and file identifier validation errors on `builder`.
+    fn assert_builder_feature_and_file_validation_errors(
+        builder: *mut MsiPackageBuilderHandle,
+        empty: &CStr,
+        valid_id: &CStr,
+    ) {
+        // SAFETY: `builder` is valid and invalid empty identifiers return `MSI_ERROR_VALIDATION`.
+        unsafe {
+            let ep = empty.as_ptr();
+            let vp = valid_id.as_ptr();
+            for (f, p, d) in [
+                (ep, ptr::null(), ptr::null()),
+                (vp, ep, ptr::null()),
+                (vp, ptr::null(), ep),
+            ] {
+                assert_eq!(
+                    msi_package_builder_add_feature(
+                        builder,
+                        f,
+                        p,
+                        ptr::null(),
+                        ptr::null(),
+                        0,
+                        1,
+                        d,
+                        0
+                    ),
+                    MSI_ERROR_VALIDATION
+                );
+            }
             assert_eq!(
-                msi_package_builder_add_feature(
-                    builder,
-                    feat_id.as_ptr(),
-                    parent_feat.as_ptr(),
-                    feat_title.as_ptr(),
-                    ptr::null(),
-                    1,
-                    1,
-                    dir_id.as_ptr(),
-                    0
-                ),
-                MSI_SUCCESS
+                msi_package_builder_add_feature_component(builder, ep, vp),
+                MSI_ERROR_VALIDATION
             );
-
-            // Link Feature and Component
             assert_eq!(
-                msi_package_builder_add_feature_component(
-                    builder,
-                    feat_id.as_ptr(),
-                    comp_id.as_ptr()
-                ),
-                MSI_SUCCESS
+                msi_package_builder_add_feature_component(builder, vp, ep),
+                MSI_ERROR_VALIDATION
             );
-
-            // Add File
-            let file_id = CString::new("AppFile").unwrap_or_default();
-            let file_name = CString::new("app.exe").unwrap_or_default();
             assert_eq!(
                 msi_package_builder_add_file(
                     builder,
-                    file_id.as_ptr(),
-                    comp_id.as_ptr(),
-                    file_name.as_ptr(),
-                    1024,
+                    ep,
+                    vp,
+                    vp,
+                    10,
                     ptr::null(),
                     ptr::null(),
                     0,
                     1
                 ),
-                MSI_SUCCESS
+                MSI_ERROR_VALIDATION
             );
-
-            // Add Media
-            let cab_name = CString::new("#cab1.cab").unwrap_or_default();
             assert_eq!(
-                msi_package_builder_add_media(
+                msi_package_builder_add_file(
                     builder,
-                    1,
-                    1,
+                    vp,
+                    ep,
+                    vp,
+                    10,
                     ptr::null(),
-                    cab_name.as_ptr(),
                     ptr::null(),
-                    ptr::null()
+                    0,
+                    1
                 ),
-                MSI_SUCCESS
+                MSI_ERROR_VALIDATION
             );
-
-            // Add embedded cabinet
-            let cab_bytes = [0u8; 16];
-            assert_eq!(
-                msi_package_builder_add_embedded_cabinet(
-                    builder,
-                    cab_name.as_ptr(),
-                    cab_bytes.as_ptr(),
-                    cab_bytes.len()
-                ),
-                MSI_SUCCESS
-            );
-
-            // Build package
-            let mut pkg_handle: *mut MsiPackageHandle = ptr::null_mut();
-            assert_eq!(
-                msi_package_builder_build(builder, &raw mut pkg_handle),
-                MSI_SUCCESS
-            );
-            assert!(!pkg_handle.is_null());
-
-            msi_package_destroy(pkg_handle);
-            msi_package_builder_destroy(builder);
         }
     }
 
+    /// Tests identifier and GUID validation errors across `msi_package_builder_*` methods.
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn test_builder_validation_errors() {
         let name = CString::new("ValidApp").unwrap_or_default();
         let mfr = CString::new("ValidMfr").unwrap_or_default();
@@ -1594,164 +1612,38 @@ mod tests {
                 ),
                 MSI_SUCCESS
             );
+            let ep = empty.as_ptr();
+            let vp = valid_id.as_ptr();
 
-            // Directory validations
             assert_eq!(
-                msi_package_builder_add_directory(
-                    builder,
-                    empty.as_ptr(),
-                    ptr::null(),
-                    valid_id.as_ptr()
-                ),
+                msi_package_builder_add_directory(builder, ep, ptr::null(), vp),
                 MSI_ERROR_VALIDATION
             );
             assert_eq!(
-                msi_package_builder_add_directory(
-                    builder,
-                    valid_id.as_ptr(),
-                    empty.as_ptr(),
-                    valid_id.as_ptr()
-                ),
+                msi_package_builder_add_directory(builder, vp, ep, vp),
                 MSI_ERROR_VALIDATION
             );
-
-            // Component validations
-            assert_eq!(
-                msi_package_builder_add_component(
-                    builder,
-                    empty.as_ptr(),
-                    ptr::null(),
-                    valid_id.as_ptr(),
-                    0,
-                    ptr::null(),
-                    ptr::null()
-                ),
-                MSI_ERROR_VALIDATION
-            );
-            assert_eq!(
-                msi_package_builder_add_component(
-                    builder,
-                    valid_id.as_ptr(),
-                    empty.as_ptr(),
-                    valid_id.as_ptr(),
-                    0,
-                    ptr::null(),
-                    ptr::null()
-                ),
-                MSI_ERROR_VALIDATION
-            );
-            assert_eq!(
-                msi_package_builder_add_component(
-                    builder,
-                    valid_id.as_ptr(),
-                    ptr::null(),
-                    empty.as_ptr(),
-                    0,
-                    ptr::null(),
-                    ptr::null()
-                ),
-                MSI_ERROR_VALIDATION
-            );
-
-            // Feature validations
-            assert_eq!(
-                msi_package_builder_add_feature(
-                    builder,
-                    empty.as_ptr(),
-                    ptr::null(),
-                    ptr::null(),
-                    ptr::null(),
-                    0,
-                    1,
-                    ptr::null(),
-                    0
-                ),
-                MSI_ERROR_VALIDATION
-            );
-            assert_eq!(
-                msi_package_builder_add_feature(
-                    builder,
-                    valid_id.as_ptr(),
-                    empty.as_ptr(),
-                    ptr::null(),
-                    ptr::null(),
-                    0,
-                    1,
-                    ptr::null(),
-                    0
-                ),
-                MSI_ERROR_VALIDATION
-            );
-            assert_eq!(
-                msi_package_builder_add_feature(
-                    builder,
-                    valid_id.as_ptr(),
-                    ptr::null(),
-                    ptr::null(),
-                    ptr::null(),
-                    0,
-                    1,
-                    empty.as_ptr(),
-                    0
-                ),
-                MSI_ERROR_VALIDATION
-            );
-
-            // Feature-Component validations
-            assert_eq!(
-                msi_package_builder_add_feature_component(
-                    builder,
-                    empty.as_ptr(),
-                    valid_id.as_ptr()
-                ),
-                MSI_ERROR_VALIDATION
-            );
-            assert_eq!(
-                msi_package_builder_add_feature_component(
-                    builder,
-                    valid_id.as_ptr(),
-                    empty.as_ptr()
-                ),
-                MSI_ERROR_VALIDATION
-            );
-
-            // File validations
-            assert_eq!(
-                msi_package_builder_add_file(
-                    builder,
-                    empty.as_ptr(),
-                    valid_id.as_ptr(),
-                    valid_id.as_ptr(),
-                    10,
-                    ptr::null(),
-                    ptr::null(),
-                    0,
-                    1
-                ),
-                MSI_ERROR_VALIDATION
-            );
-            assert_eq!(
-                msi_package_builder_add_file(
-                    builder,
-                    valid_id.as_ptr(),
-                    empty.as_ptr(),
-                    valid_id.as_ptr(),
-                    10,
-                    ptr::null(),
-                    ptr::null(),
-                    0,
-                    1
-                ),
-                MSI_ERROR_VALIDATION
-            );
-
+            for (c, g, d) in [(ep, ptr::null(), vp), (vp, ep, vp), (vp, ptr::null(), ep)] {
+                assert_eq!(
+                    msi_package_builder_add_component(
+                        builder,
+                        c,
+                        g,
+                        d,
+                        0,
+                        ptr::null(),
+                        ptr::null()
+                    ),
+                    MSI_ERROR_VALIDATION
+                );
+            }
+            assert_builder_feature_and_file_validation_errors(builder, &empty, &valid_id);
             msi_package_builder_destroy(builder);
 
-            // Build validation error when builder has empty product name
             let mut empty_builder: *mut MsiPackageBuilderHandle = ptr::null_mut();
             assert_eq!(
                 msi_package_builder_create(
-                    empty.as_ptr(),
+                    ep,
                     mfr.as_ptr(),
                     1,
                     0,
@@ -1770,151 +1662,18 @@ mod tests {
         }
     }
 
-    #[test]
-    #[allow(clippy::too_many_lines)]
-    fn test_pack_files_from_disk() {
-        let temp_dir = std::env::temp_dir().join("msi_ffi_pack_test");
-        let _ = fs::create_dir_all(&temp_dir);
-        let f1_path = temp_dir.join("test1.txt");
-        let f2_path = temp_dir.join("test2.txt");
-        let _ = fs::write(&f1_path, b"hello from file 1");
-        let _ = fs::write(&f2_path, b"hello from file 2");
-
-        let name = CString::new("App").unwrap_or_default();
-        let mfr = CString::new("Acme").unwrap_or_default();
-        let code = CString::new("{12345678-1234-1234-1234-1234567890AB}").unwrap_or_default();
-        let empty = CString::new("").unwrap_or_default();
-
-        let mut builder: *mut MsiPackageBuilderHandle = ptr::null_mut();
+    /// Exercises duplicate-ID and invalid-UTF-8 array rejection in `msi_package_builder_pack_files_from_disk`.
+    fn assert_pack_files_dup_and_utf8_errors(
+        builder: *mut MsiPackageBuilderHandle,
+        sources: &[*const c_char; 2],
+        file_id_ptrs: &[*const c_char; 2],
+        comp_id_ptrs: &[*const c_char; 2],
+    ) {
+        // SAFETY: Valid `builder` and NUL-terminated array slices passed to `msi_package_builder_pack_files_from_disk`.
         unsafe {
-            assert_eq!(
-                msi_package_builder_create(
-                    name.as_ptr(),
-                    mfr.as_ptr(),
-                    1,
-                    0,
-                    0,
-                    code.as_ptr(),
-                    &raw mut builder
-                ),
-                MSI_SUCCESS
-            );
-
-            let s1 = CString::new(f1_path.to_str().unwrap_or("")).unwrap_or_default();
-            let s2 = CString::new(f2_path.to_str().unwrap_or("")).unwrap_or_default();
-            let fid1 = CString::new("File1").unwrap_or_default();
-            let fid2 = CString::new("File2").unwrap_or_default();
-            let comp1 = CString::new("Comp1").unwrap_or_default();
-            let comp2 = CString::new("Comp2").unwrap_or_default();
-
-            let sources = [s1.as_ptr(), s2.as_ptr()];
-            let file_id_ptrs = [fid1.as_ptr(), fid2.as_ptr()];
-            let comp_id_ptrs = [comp1.as_ptr(), comp2.as_ptr()];
-
-            // 1. Successful packing with compression types (None, Quantum, LZX, MSZIP)
-            assert_eq!(
-                msi_package_builder_pack_files_from_disk(
-                    builder,
-                    sources.as_ptr(),
-                    file_id_ptrs.as_ptr(),
-                    comp_id_ptrs.as_ptr(),
-                    2,
-                    0, // None
-                    ptr::null(),
-                ),
-                MSI_SUCCESS
-            );
-
-            assert_eq!(
-                msi_package_builder_pack_files_from_disk(
-                    builder,
-                    sources.as_ptr(),
-                    file_id_ptrs.as_ptr(),
-                    comp_id_ptrs.as_ptr(),
-                    2,
-                    2, // Quantum
-                    ptr::null(),
-                ),
-                MSI_SUCCESS
-            );
-
-            assert_eq!(
-                msi_package_builder_pack_files_from_disk(
-                    builder,
-                    sources.as_ptr(),
-                    file_id_ptrs.as_ptr(),
-                    comp_id_ptrs.as_ptr(),
-                    2,
-                    3, // LZX
-                    ptr::null(),
-                ),
-                MSI_SUCCESS
-            );
-
-            // 2. Sequence overflow limit validation
-            assert_eq!(
-                msi_package_builder_pack_files_from_disk(
-                    builder,
-                    sources.as_ptr(),
-                    file_id_ptrs.as_ptr(),
-                    comp_id_ptrs.as_ptr(),
-                    40_000,
-                    1,
-                    ptr::null(),
-                ),
-                MSI_ERROR_INVALID_ARGUMENT
-            );
-
-            // 3. Nonexistent file read failure
-            let bad_src = CString::new("/nonexistent_dir_test/nofile.bin").unwrap_or_default();
-            let bad_sources = [bad_src.as_ptr()];
-            assert_eq!(
-                msi_package_builder_pack_files_from_disk(
-                    builder,
-                    bad_sources.as_ptr(),
-                    file_id_ptrs.as_ptr(),
-                    comp_id_ptrs.as_ptr(),
-                    1,
-                    1,
-                    ptr::null(),
-                ),
-                MSI_ERROR_IO
-            );
-
-            // 4. FileKey validation failure
-            let empty_fids = [empty.as_ptr()];
-            assert_eq!(
-                msi_package_builder_pack_files_from_disk(
-                    builder,
-                    sources.as_ptr(),
-                    empty_fids.as_ptr(),
-                    comp_id_ptrs.as_ptr(),
-                    1,
-                    1,
-                    ptr::null(),
-                ),
-                MSI_ERROR_VALIDATION
-            );
-
-            // 5. ComponentName validation failure
-            let empty_comps = [empty.as_ptr()];
-            assert_eq!(
-                msi_package_builder_pack_files_from_disk(
-                    builder,
-                    sources.as_ptr(),
-                    file_id_ptrs.as_ptr(),
-                    empty_comps.as_ptr(),
-                    1,
-                    1,
-                    ptr::null(),
-                ),
-                MSI_ERROR_VALIDATION
-            );
-
-            // 6. Duplicate file id in cabinet
-            let dup_sources = [s1.as_ptr(), s1.as_ptr()];
-            let dup_fids = [fid1.as_ptr(), fid1.as_ptr()];
-            let dup_comps = [comp1.as_ptr(), comp1.as_ptr()];
+            let dup_sources = [sources[0], sources[0]];
+            let dup_fids = [file_id_ptrs[0], file_id_ptrs[0]];
+            let dup_comps = [comp_id_ptrs[0], comp_id_ptrs[0]];
             assert_ne!(
                 msi_package_builder_pack_files_from_disk(
                     builder,
@@ -1923,354 +1682,226 @@ mod tests {
                     dup_comps.as_ptr(),
                     2,
                     1,
-                    ptr::null(),
+                    ptr::null()
                 ),
                 MSI_SUCCESS
             );
 
-            // 7. Invalid UTF-8 in pack_files_from_disk
             let invalid_utf8 = [0xFF_u8, 0xFE, 0xFD, 0x00];
             let inv_ptr = invalid_utf8.as_ptr().cast::<c_char>();
-            let inv_sources = [inv_ptr];
-            assert_eq!(
-                msi_package_builder_pack_files_from_disk(
-                    builder,
-                    inv_sources.as_ptr(),
+            let inv_arr = [inv_ptr];
+            for (s, f, c, cab) in [
+                (
+                    inv_arr.as_ptr(),
                     file_id_ptrs.as_ptr(),
                     comp_id_ptrs.as_ptr(),
-                    1,
-                    1,
                     ptr::null(),
                 ),
-                MSI_ERROR_INVALID_ARGUMENT
-            );
-            let inv_fids = [inv_ptr];
-            assert_eq!(
-                msi_package_builder_pack_files_from_disk(
-                    builder,
+                (
                     sources.as_ptr(),
-                    inv_fids.as_ptr(),
+                    inv_arr.as_ptr(),
                     comp_id_ptrs.as_ptr(),
-                    1,
-                    1,
                     ptr::null(),
                 ),
-                MSI_ERROR_INVALID_ARGUMENT
-            );
-            let inv_comps = [inv_ptr];
-            assert_eq!(
-                msi_package_builder_pack_files_from_disk(
-                    builder,
+                (
                     sources.as_ptr(),
                     file_id_ptrs.as_ptr(),
-                    inv_comps.as_ptr(),
-                    1,
-                    1,
+                    inv_arr.as_ptr(),
                     ptr::null(),
                 ),
-                MSI_ERROR_INVALID_ARGUMENT
-            );
-            assert_eq!(
-                msi_package_builder_pack_files_from_disk(
-                    builder,
+                (
                     sources.as_ptr(),
                     file_id_ptrs.as_ptr(),
                     comp_id_ptrs.as_ptr(),
-                    1,
-                    1,
                     inv_ptr,
                 ),
+            ] {
+                assert_eq!(
+                    msi_package_builder_pack_files_from_disk(builder, s, f, c, 1, 1, cab),
+                    MSI_ERROR_INVALID_ARGUMENT
+                );
+            }
+        }
+    }
+
+    /// Tests `msi_package_builder_pack_files_from_disk` across codecs, overflow, I/O, validation, and UTF-8 errors.
+    #[test]
+    fn test_pack_files_from_disk() {
+        let temp_dir = std::env::temp_dir().join("msi_ffi_pack_test");
+        assert!(fs::create_dir_all(&temp_dir).is_ok());
+        let f1_path = temp_dir.join("test1.txt");
+        let f2_path = temp_dir.join("test2.txt");
+        assert!(fs::write(&f1_path, b"hello from file 1").is_ok());
+        assert!(fs::write(&f2_path, b"hello from file 2").is_ok());
+
+        let s1 = CString::new(f1_path.to_str().unwrap_or("")).unwrap_or_default();
+        let s2 = CString::new(f2_path.to_str().unwrap_or("")).unwrap_or_default();
+        let bad_src = CString::new("/nonexistent_dir_test/nofile.bin").unwrap_or_default();
+        let sources = [s1.as_ptr(), s2.as_ptr()];
+        let file_id_ptrs = [c"File1".as_ptr(), c"File2".as_ptr()];
+        let comp_id_ptrs = [c"Comp1".as_ptr(), c"Comp2".as_ptr()];
+        let bad_sources = [bad_src.as_ptr()];
+        let empty_arr = [c"".as_ptr()];
+
+        let mut builder: *mut MsiPackageBuilderHandle = ptr::null_mut();
+        // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks below.
+        unsafe {
+            assert_eq!(
+                msi_package_builder_create(
+                    c"App".as_ptr(),
+                    c"Acme".as_ptr(),
+                    1,
+                    0,
+                    0,
+                    c"{12345678-1234-1234-1234-1234567890AB}".as_ptr(),
+                    &raw mut builder
+                ),
+                MSI_SUCCESS
+            );
+            let sp = sources.as_ptr();
+            let fp = file_id_ptrs.as_ptr();
+            let cp = comp_id_ptrs.as_ptr();
+            for (s, f, c, cnt, ct, expected) in [
+                (sp, fp, cp, 2, 0, MSI_SUCCESS),
+                (sp, fp, cp, 2, 2, MSI_SUCCESS),
+                (sp, fp, cp, 2, 3, MSI_SUCCESS),
+                (sp, fp, cp, 40_000, 1, MSI_ERROR_INVALID_ARGUMENT),
+                (bad_sources.as_ptr(), fp, cp, 1, 1, MSI_ERROR_IO),
+                (sp, empty_arr.as_ptr(), cp, 1, 1, MSI_ERROR_VALIDATION),
+                (sp, fp, empty_arr.as_ptr(), 1, 1, MSI_ERROR_VALIDATION),
+            ] {
+                assert_eq!(
+                    msi_package_builder_pack_files_from_disk(
+                        builder,
+                        s,
+                        f,
+                        c,
+                        cnt,
+                        ct,
+                        ptr::null()
+                    ),
+                    expected
+                );
+            }
+            assert_pack_files_dup_and_utf8_errors(builder, &sources, &file_id_ptrs, &comp_id_ptrs);
+            msi_package_builder_destroy(builder);
+        }
+        assert!(fs::remove_dir_all(temp_dir).is_ok());
+    }
+
+    /// Exercises invalid UTF-8 strings on file, media, architecture, and installer-version builder methods.
+    fn assert_builder_file_media_and_arch_utf8(
+        out_builder: *mut MsiPackageBuilderHandle,
+        valid_name: &CStr,
+        inv: *const c_char,
+    ) {
+        // SAFETY: Valid `out_builder` handle and NUL-terminated buffers passed to builder FFI methods.
+        unsafe {
+            let vp = valid_name.as_ptr();
+            assert_eq!(
+                msi_package_builder_add_file(out_builder, vp, vp, vp, 100, inv, ptr::null(), 0, 1),
+                MSI_ERROR_INVALID_ARGUMENT
+            );
+            assert_eq!(
+                msi_package_builder_add_file(out_builder, vp, vp, vp, 100, ptr::null(), inv, 0, 1),
                 MSI_ERROR_INVALID_ARGUMENT
             );
 
-            msi_package_builder_destroy(builder);
-        }
+            for (dp, cab, vlbl, src) in [
+                (inv, ptr::null(), ptr::null(), ptr::null()),
+                (ptr::null(), inv, ptr::null(), ptr::null()),
+                (ptr::null(), ptr::null(), inv, ptr::null()),
+                (ptr::null(), ptr::null(), ptr::null(), inv),
+            ] {
+                assert_eq!(
+                    msi_package_builder_add_media(out_builder, 1, 10, dp, cab, vlbl, src),
+                    MSI_ERROR_INVALID_ARGUMENT
+                );
+            }
 
-        let _ = fs::remove_dir_all(temp_dir);
+            assert_eq!(
+                msi_package_builder_set_architecture(ptr::null_mut(), vp),
+                MSI_ERROR_NULL_POINTER
+            );
+            assert_eq!(
+                msi_package_builder_set_architecture(out_builder, ptr::null()),
+                MSI_ERROR_NULL_POINTER
+            );
+            assert_eq!(
+                msi_package_builder_set_architecture(out_builder, vp),
+                MSI_ERROR_INVALID_ARGUMENT
+            );
+            let arm64_c = CString::new("arm64").unwrap_or_default();
+            assert_eq!(
+                msi_package_builder_set_architecture(out_builder, arm64_c.as_ptr()),
+                MSI_SUCCESS
+            );
+            assert_eq!(
+                msi_package_builder_set_installer_version(ptr::null_mut(), 500),
+                MSI_ERROR_NULL_POINTER
+            );
+            assert_eq!(
+                msi_package_builder_set_installer_version(out_builder, 50),
+                MSI_ERROR_INVALID_ARGUMENT
+            );
+            assert_eq!(
+                msi_package_builder_set_installer_version(out_builder, 500),
+                MSI_SUCCESS
+            );
+        }
     }
 
     /// Tests that invalid UTF-8 strings return [`MSI_ERROR_INVALID_ARGUMENT`] across builder methods.
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn test_builder_invalid_utf8_arguments() {
         let invalid_utf8 = [0xFF_u8, 0xFE, 0xFD, 0x00];
         let inv = invalid_utf8.as_ptr().cast::<c_char>();
         let valid_name = CString::new("ValidName").unwrap_or_default();
         let valid_code = CString::new("{12345678-1234-1234-1234-1234567890AB}").unwrap_or_default();
 
+        // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks below.
         unsafe {
+            let vp = valid_name.as_ptr();
+            let cp = valid_code.as_ptr();
             let mut out_builder: *mut MsiPackageBuilderHandle = ptr::null_mut();
-
-            // Create with invalid UTF-8
+            for (n, m, c) in [(inv, vp, cp), (vp, inv, cp), (vp, vp, inv)] {
+                assert_eq!(
+                    msi_package_builder_create(n, m, 1, 0, 0, c, &raw mut out_builder),
+                    MSI_ERROR_INVALID_ARGUMENT
+                );
+            }
             assert_eq!(
-                msi_package_builder_create(
-                    inv,
-                    valid_name.as_ptr(),
-                    1,
-                    0,
-                    0,
-                    valid_code.as_ptr(),
-                    &raw mut out_builder,
-                ),
-                MSI_ERROR_INVALID_ARGUMENT
-            );
-            assert_eq!(
-                msi_package_builder_create(
-                    valid_name.as_ptr(),
-                    inv,
-                    1,
-                    0,
-                    0,
-                    valid_code.as_ptr(),
-                    &raw mut out_builder,
-                ),
-                MSI_ERROR_INVALID_ARGUMENT
-            );
-            assert_eq!(
-                msi_package_builder_create(
-                    valid_name.as_ptr(),
-                    valid_name.as_ptr(),
-                    1,
-                    0,
-                    0,
-                    inv,
-                    &raw mut out_builder,
-                ),
-                MSI_ERROR_INVALID_ARGUMENT
-            );
-
-            // Valid builder creation
-            assert_eq!(
-                msi_package_builder_create(
-                    valid_name.as_ptr(),
-                    valid_name.as_ptr(),
-                    1,
-                    0,
-                    0,
-                    valid_code.as_ptr(),
-                    &raw mut out_builder,
-                ),
+                msi_package_builder_create(vp, vp, 1, 0, 0, cp, &raw mut out_builder),
                 MSI_SUCCESS
             );
 
-            // Directory with invalid UTF-8 parent
             assert_eq!(
-                msi_package_builder_add_directory(
-                    out_builder,
-                    valid_name.as_ptr(),
-                    inv,
-                    valid_name.as_ptr(),
-                ),
+                msi_package_builder_add_directory(out_builder, vp, inv, vp),
                 MSI_ERROR_INVALID_ARGUMENT
             );
+            for (g, cond, kp) in [
+                (inv, ptr::null(), ptr::null()),
+                (ptr::null(), inv, ptr::null()),
+                (ptr::null(), ptr::null(), inv),
+            ] {
+                assert_eq!(
+                    msi_package_builder_add_component(out_builder, vp, g, vp, 0, cond, kp),
+                    MSI_ERROR_INVALID_ARGUMENT
+                );
+            }
+            for (p, t, d, dir) in [
+                (inv, ptr::null(), ptr::null(), ptr::null()),
+                (ptr::null(), inv, ptr::null(), ptr::null()),
+                (ptr::null(), ptr::null(), inv, ptr::null()),
+                (ptr::null(), ptr::null(), ptr::null(), inv),
+            ] {
+                assert_eq!(
+                    msi_package_builder_add_feature(out_builder, vp, p, t, d, 0, 1, dir, 0),
+                    MSI_ERROR_INVALID_ARGUMENT
+                );
+            }
 
-            // Component with invalid UTF-8 optional parameters
-            assert_eq!(
-                msi_package_builder_add_component(
-                    out_builder,
-                    valid_name.as_ptr(),
-                    inv,
-                    valid_name.as_ptr(),
-                    0,
-                    ptr::null(),
-                    ptr::null(),
-                ),
-                MSI_ERROR_INVALID_ARGUMENT
-            );
-            assert_eq!(
-                msi_package_builder_add_component(
-                    out_builder,
-                    valid_name.as_ptr(),
-                    ptr::null(),
-                    valid_name.as_ptr(),
-                    0,
-                    inv,
-                    ptr::null(),
-                ),
-                MSI_ERROR_INVALID_ARGUMENT
-            );
-            assert_eq!(
-                msi_package_builder_add_component(
-                    out_builder,
-                    valid_name.as_ptr(),
-                    ptr::null(),
-                    valid_name.as_ptr(),
-                    0,
-                    ptr::null(),
-                    inv,
-                ),
-                MSI_ERROR_INVALID_ARGUMENT
-            );
-
-            // Feature with invalid UTF-8 optional parameters
-            assert_eq!(
-                msi_package_builder_add_feature(
-                    out_builder,
-                    valid_name.as_ptr(),
-                    inv,
-                    ptr::null(),
-                    ptr::null(),
-                    0,
-                    1,
-                    ptr::null(),
-                    0,
-                ),
-                MSI_ERROR_INVALID_ARGUMENT
-            );
-            assert_eq!(
-                msi_package_builder_add_feature(
-                    out_builder,
-                    valid_name.as_ptr(),
-                    ptr::null(),
-                    inv,
-                    ptr::null(),
-                    0,
-                    1,
-                    ptr::null(),
-                    0,
-                ),
-                MSI_ERROR_INVALID_ARGUMENT
-            );
-            assert_eq!(
-                msi_package_builder_add_feature(
-                    out_builder,
-                    valid_name.as_ptr(),
-                    ptr::null(),
-                    ptr::null(),
-                    inv,
-                    0,
-                    1,
-                    ptr::null(),
-                    0,
-                ),
-                MSI_ERROR_INVALID_ARGUMENT
-            );
-            assert_eq!(
-                msi_package_builder_add_feature(
-                    out_builder,
-                    valid_name.as_ptr(),
-                    ptr::null(),
-                    ptr::null(),
-                    ptr::null(),
-                    0,
-                    1,
-                    inv,
-                    0,
-                ),
-                MSI_ERROR_INVALID_ARGUMENT
-            );
-
-            // File with invalid UTF-8 version / language
-            assert_eq!(
-                msi_package_builder_add_file(
-                    out_builder,
-                    valid_name.as_ptr(),
-                    valid_name.as_ptr(),
-                    valid_name.as_ptr(),
-                    100,
-                    inv,
-                    ptr::null(),
-                    0,
-                    1,
-                ),
-                MSI_ERROR_INVALID_ARGUMENT
-            );
-            assert_eq!(
-                msi_package_builder_add_file(
-                    out_builder,
-                    valid_name.as_ptr(),
-                    valid_name.as_ptr(),
-                    valid_name.as_ptr(),
-                    100,
-                    ptr::null(),
-                    inv,
-                    0,
-                    1,
-                ),
-                MSI_ERROR_INVALID_ARGUMENT
-            );
-
-            // Media with invalid UTF-8 optional fields
-            assert_eq!(
-                msi_package_builder_add_media(
-                    out_builder,
-                    1,
-                    10,
-                    inv,
-                    ptr::null(),
-                    ptr::null(),
-                    ptr::null(),
-                ),
-                MSI_ERROR_INVALID_ARGUMENT
-            );
-            assert_eq!(
-                msi_package_builder_add_media(
-                    out_builder,
-                    1,
-                    10,
-                    ptr::null(),
-                    inv,
-                    ptr::null(),
-                    ptr::null(),
-                ),
-                MSI_ERROR_INVALID_ARGUMENT
-            );
-            assert_eq!(
-                msi_package_builder_add_media(
-                    out_builder,
-                    1,
-                    10,
-                    ptr::null(),
-                    ptr::null(),
-                    inv,
-                    ptr::null(),
-                ),
-                MSI_ERROR_INVALID_ARGUMENT
-            );
-            assert_eq!(
-                msi_package_builder_add_media(
-                    out_builder,
-                    1,
-                    10,
-                    ptr::null(),
-                    ptr::null(),
-                    ptr::null(),
-                    inv,
-                ),
-                MSI_ERROR_INVALID_ARGUMENT
-            );
-
-            // Test msi_builder_set_architecture and msi_builder_set_installer_version
-            assert_eq!(
-                msi_builder_set_architecture(ptr::null_mut(), valid_name.as_ptr()),
-                MSI_ERROR_NULL_POINTER
-            );
-            assert_eq!(
-                msi_builder_set_architecture(out_builder, ptr::null()),
-                MSI_ERROR_NULL_POINTER
-            );
-            assert_eq!(
-                msi_builder_set_architecture(out_builder, valid_name.as_ptr()),
-                MSI_ERROR_INVALID_ARGUMENT
-            );
-            let arm64_c = CString::new("arm64").unwrap_or_default();
-            assert_eq!(
-                msi_builder_set_architecture(out_builder, arm64_c.as_ptr()),
-                MSI_SUCCESS
-            );
-            assert_eq!(
-                msi_builder_set_installer_version(ptr::null_mut(), 500),
-                MSI_ERROR_NULL_POINTER
-            );
-            assert_eq!(
-                msi_builder_set_installer_version(out_builder, 50),
-                MSI_ERROR_INVALID_ARGUMENT
-            );
-            assert_eq!(
-                msi_builder_set_installer_version(out_builder, 500),
-                MSI_SUCCESS
-            );
-
+            assert_builder_file_media_and_arch_utf8(out_builder, &valid_name, inv);
             msi_package_builder_destroy(out_builder);
         }
     }

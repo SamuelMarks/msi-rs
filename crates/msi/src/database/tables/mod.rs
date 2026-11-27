@@ -2,10 +2,12 @@
 //!
 //! Grounded directly in the official Windows Installer SDK table schema reference.
 
+pub mod bitflags;
 pub mod chainer;
 pub mod com;
 pub mod config;
 pub mod core;
+pub mod domain;
 pub mod file_mgmt;
 pub mod posix;
 pub mod record;
@@ -16,10 +18,12 @@ pub mod ui;
 /// Validation schema
 pub mod validation;
 
+pub use bitflags::*;
 pub use chainer::*;
 pub use com::*;
 pub use config::*;
 pub use core::*;
+pub use domain::*;
 pub use file_mgmt::*;
 pub use posix::*;
 pub use record::*;
@@ -147,7 +151,7 @@ pub fn all_standard_schemas() -> Vec<TableSchema> {
 ///
 /// # Returns
 ///
-/// An instance of this struct, or an appropriate return type.
+/// `Ok(())` once all standard MSI table schemas are registered in `catalog`.
 pub fn populate_standard_tables(catalog: &mut DatabaseCatalog) -> Result<()> {
     for schema in all_standard_schemas() {
         catalog.add_table(schema)?;

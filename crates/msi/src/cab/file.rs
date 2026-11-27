@@ -33,6 +33,179 @@ pub const _A_SYSTEM: u16 = ATTR_SYSTEM;
 pub const _A_ARCH: u16 = ATTR_ARCHIVE;
 
 use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// Sanitized, canonicalized archive-relative path guaranteed free of directory traversal,
+/// root prefixes, Windows drive designators, NUL bytes, and empty segments.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SafeRelativePath {
+    /// Normalized forward-slash separated relative path (`a/b/c.txt`).
+    normalized: String,
+    /// Individual validated path segments (`["a", "b", "c.txt"]`).
+    segments: Vec<String>,
+}
+
+impl SafeRelativePath {
+    /// Parses and validates an untrusted archive or staging filename into a [`SafeRelativePath`].
+    ///
+    /// Backslashes (`\`) are normalized to forward slashes (`/`). Leading slashes, empty paths,
+    /// NUL characters, `.` or `..` segments, and Windows drive prefixes (`C:`) are rejected.
+    ///
+    /// # Arguments
+    ///
+    /// * `raw` - Untrusted relative entry path from a cabinet, WIM, or INF manifest.
+    ///
+    /// # Returns
+    ///
+    /// Validated [`SafeRelativePath`] instance.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MsiError::PathTraversal`] if `raw` is empty, absolute, drive-prefixed,
+    /// contains NUL bytes, or contains `.` / `..` / empty path segments.
+    pub fn parse(raw: &str) -> Result<Self> {
+        if raw.is_empty() {
+            return Err(MsiError::PathTraversal {
+                entry: raw.to_string(),
+                reason: "path must not be empty".to_string(),
+            });
+        }
+        if raw.contains('\0') {
+            return Err(MsiError::PathTraversal {
+                entry: raw.to_string(),
+                reason: "path contains NUL byte".to_string(),
+            });
+        }
+        if raw.starts_with('/') || raw.starts_with('\\') {
+            return Err(MsiError::PathTraversal {
+                entry: raw.to_string(),
+                reason: "path must not be absolute".to_string(),
+            });
+        }
+        let bytes = raw.as_bytes();
+        if bytes.len() >= 2
+            && crate::error::slice_get(bytes, 0)?.is_ascii_alphabetic()
+            && bytes.get(1).copied().unwrap_or_default() == b':'
+        {
+            return Err(MsiError::PathTraversal {
+                entry: raw.to_string(),
+                reason: "path must not contain a Windows drive prefix".to_string(),
+            });
+        }
+
+        let canonical = raw.replace('\\', "/");
+        let mut segments = Vec::new();
+        for part in canonical.split('/') {
+            if part.is_empty() || part == "." || part == ".." || part.contains(':') {
+                return Err(MsiError::PathTraversal {
+                    entry: raw.to_string(),
+                    reason: format!("disallowed path segment '{part}'"),
+                });
+            }
+            segments.push(part.to_string());
+        }
+
+        Ok(Self {
+            normalized: segments.join("/"),
+            segments,
+        })
+    }
+
+    /// Returns the normalized forward-slash relative path string.
+    ///
+    /// # Returns
+    ///
+    /// Normalized relative path slice.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.normalized
+    }
+
+    /// Returns the validated individual path segments.
+    ///
+    /// # Returns
+    ///
+    /// Slice of path component strings.
+    #[must_use]
+    pub fn segments(&self) -> &[String] {
+        &self.segments
+    }
+
+    /// Safely resolves and writes `data` beneath `dest_root`, creating intermediate directories
+    /// while rejecting any pre-existing symlink along parent components or the target path.
+    ///
+    /// # Arguments
+    ///
+    /// * `dest_root` - Trusted destination root directory on disk.
+    /// * `data` - File payload bytes to write.
+    ///
+    /// # Returns
+    ///
+    /// Full destination [`PathBuf`] written on disk.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MsiError::PathTraversal`] if an intermediate or target component is a symlink,
+    /// or [`MsiError::Io`] if directory creation or file writing fails.
+    pub fn write_under(&self, dest_root: &Path, data: &[u8]) -> Result<PathBuf> {
+        fs::create_dir_all(dest_root)?;
+        if fs::symlink_metadata(dest_root)?.file_type().is_symlink() {
+            return Err(MsiError::PathTraversal {
+                entry: self.normalized.clone(),
+                reason: "destination root is a symbolic link".to_string(),
+            });
+        }
+
+        let mut current = dest_root.to_path_buf();
+        let parent_count = self.segments.len().saturating_sub(1);
+        for seg in self.segments.get(..parent_count).unwrap_or_default() {
+            current.push(seg);
+            match fs::symlink_metadata(&current) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        return Err(MsiError::PathTraversal {
+                            entry: self.normalized.clone(),
+                            reason: format!("intermediate component '{seg}' is a symbolic link"),
+                        });
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    fs::create_dir_all(&current)?;
+                }
+                Err(e) => return Err(MsiError::from(e)),
+            }
+        }
+
+        current.push(crate::error::slice_get(&self.segments, parent_count)?);
+        if let Ok(meta) = fs::symlink_metadata(&current) {
+            if meta.file_type().is_symlink() {
+                return Err(MsiError::PathTraversal {
+                    entry: self.normalized.clone(),
+                    reason: "target destination path is a symbolic link".to_string(),
+                });
+            }
+        }
+
+        fs::write(&current, data)?;
+        Ok(current)
+    }
+}
+
+impl fmt::Display for SafeRelativePath {
+    /// Formats this [`SafeRelativePath`] using forward-slash separators.
+    ///
+    /// # Arguments
+    ///
+    /// * `f` - Standard formatter sink.
+    ///
+    /// # Returns
+    ///
+    /// [`fmt::Result`] indicating formatting outcome.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.normalized)
+    }
+}
 
 /// Strongly typed file sequence number, enforcing 1-based indexing as mandated by Windows Installer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -43,11 +216,15 @@ impl FileSequence {
     ///
     /// # Arguments
     ///
-    /// * `value` - 1-based sequence number.
+    /// * `value` - 1-based cabinet media sequence number.
+    ///
+    /// # Returns
+    ///
+    /// Validated 1-based [`FileSequence`] instance.
     ///
     /// # Errors
     ///
-    /// Returns [`MsiError::InvalidArgument`] if `value` is 0.
+    /// Returns [`MsiError::InvalidArgument`] if `value` is `0`.
     pub fn new(value: u32) -> Result<Self> {
         if value == 0 {
             return Err(MsiError::InvalidArgument {
@@ -58,7 +235,11 @@ impl FileSequence {
         Ok(Self(value))
     }
 
-    /// Returns the raw sequence number.
+    /// Returns the raw 1-based sequence number.
+    ///
+    /// # Returns
+    ///
+    /// Underlying 1-based `u32` file sequence index.
     #[must_use]
     pub const fn as_u32(&self) -> u32 {
         self.0
@@ -255,7 +436,7 @@ pub const fn encode_dos_date(year: u16, month: u8, day: u8) -> u16 {
 /// A tuple containing `(year, month, day)`.
 #[must_use]
 pub const fn decode_dos_date(val: u16) -> (u16, u8, u8) {
-    let year = 1980 + ((val >> 9) & 0x7F);
+    let year = ((val >> 9) & 0x7F).saturating_add(1980);
     let month = ((val >> 5) & 0x0F) as u8;
     let day = (val & 0x1F) as u8;
     (year, month, day)
@@ -291,11 +472,14 @@ pub const fn encode_dos_time(hour: u8, minute: u8, second: u8) -> u16 {
 ///
 /// A tuple containing `(hour, minute, second)`.
 #[must_use]
-#[allow(clippy::cast_possible_truncation)]
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "Bounded binary format or domain value fits within target integer width"
+)]
 pub const fn decode_dos_time(val: u16) -> (u8, u8, u8) {
     let hour = ((val >> 11) & 0x1F) as u8;
     let minute = ((val >> 5) & 0x3F) as u8;
-    let second = ((val & 0x1F) * 2) as u8;
+    let second = (val & 0x1F).saturating_mul(2) as u8;
     (hour, minute, second)
 }
 
@@ -368,24 +552,29 @@ impl CfFile {
             });
         }
 
-        let file_size = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-        let folder_offset = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
-        let raw_folder = u16::from_le_bytes([bytes[8], bytes[9]]);
+        let file_size = crate::error::read_u32_le(bytes, 0);
+        let folder_offset = crate::error::read_u32_le(bytes, 4);
+        let raw_folder = crate::error::read_u16_le(bytes, 8);
         let folder_index = FolderIndex::from_u16(raw_folder);
-        let date = u16::from_le_bytes([bytes[10], bytes[11]]);
-        let time = u16::from_le_bytes([bytes[12], bytes[13]]);
-        let raw_attribs = u16::from_le_bytes([bytes[14], bytes[15]]);
+        let date = crate::error::read_u16_le(bytes, 10);
+        let time = crate::error::read_u16_le(bytes, 12);
+        let raw_attribs = crate::error::read_u16_le(bytes, 14);
         let attributes = FileAttributes::from_bits(raw_attribs);
 
-        let Some(pos) = bytes[16..].iter().position(|&b| b == 0) else {
+        let Some(pos) = bytes
+            .get(16..)
+            .unwrap_or_default()
+            .iter()
+            .position(|&b| b == 0)
+        else {
             return Err(MsiError::InvalidCabData {
                 reason: "unterminated filename in file structure".to_string(),
             });
         };
 
-        let end = 16 + pos;
-        let filename = String::from_utf8_lossy(&bytes[16..end]).to_string();
-        let cursor = end + 1; // consume null byte
+        let end = pos.saturating_add(16);
+        let filename = String::from_utf8_lossy(bytes.get(16..end).unwrap_or_default()).to_string();
+        let cursor = end.saturating_add(1); // consume null byte
 
         Ok((
             Self {
@@ -408,7 +597,7 @@ impl CfFile {
     /// Byte vector containing the serialized file structure.
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(16 + self.filename.len() + 1);
+        let mut buf = Vec::with_capacity(self.filename.len().saturating_add(16).saturating_add(1));
         buf.extend_from_slice(&self.file_size.to_le_bytes());
         buf.extend_from_slice(&self.folder_offset.to_le_bytes());
         buf.extend_from_slice(&self.folder_index.to_u16().to_le_bytes());
@@ -424,19 +613,129 @@ impl CfFile {
 #[cfg(test)]
 /// Unit tests.
 mod tests {
+    use super::*;
 
+    /// Verifies 1-based [`FileSequence`] construction and zero rejection.
     #[test]
-    fn test_file_sequence() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    fn test_file_sequence() -> Result<()> {
         let seq = FileSequence::new(1)?;
-        assert_eq!(seq.as_u32(), 1);
-        assert_eq!(format!("{seq}"), "FileSeq(1)");
+        crate::check_eq!(seq.as_u32(), 1);
+        crate::check_eq!(format!("{seq}"), "FileSeq(1)");
 
         let err = FileSequence::new(0);
-        assert!(err.is_err());
+        crate::check!(matches!(err, Err(MsiError::InvalidArgument { .. })));
         Ok(())
     }
 
-    use super::*;
+    /// Verifies [`SafeRelativePath::parse`] accepts nested relative paths and rejects all traversal vectors.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MsiError`] if valid relative paths fail to parse.
+    #[test]
+    fn test_safe_relative_path_parse() -> Result<()> {
+        crate::check_eq!(SafeRelativePath::parse("a")?.as_str(), "a");
+        let nested = SafeRelativePath::parse(r"sub\dir/file.txt")?;
+        crate::check_eq!(nested.as_str(), "sub/dir/file.txt");
+        crate::check_eq!(nested.segments(), &["sub", "dir", "file.txt"]);
+        crate::check_eq!(format!("{nested}"), "sub/dir/file.txt");
+
+        for bad in [
+            "",
+            "bad\0name.txt",
+            "/etc/passwd",
+            r"\Windows\System32\cmd.exe",
+            r"C:\evil.dll",
+            "D:relative.dll",
+            "../outside.txt",
+            "a/../../outside.txt",
+            "./dot.txt",
+            "a//b.txt",
+            "sub/C:stream.txt",
+        ] {
+            crate::check!(
+                matches!(
+                    SafeRelativePath::parse(bad),
+                    Err(MsiError::PathTraversal { .. })
+                ),
+                "expected PathTraversal for '{bad}'"
+            );
+        }
+        Ok(())
+    }
+
+    /// Verifies [`SafeRelativePath::write_under`] creates subdirectories and blocks symlink escapes and file-as-directory collisions.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MsiError`] if temporary directory setup or valid extraction fails.
+    #[test]
+    fn test_safe_relative_path_write_under() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("extract_root");
+
+        let safe = SafeRelativePath::parse(r"nested\leaf\hello.txt")?;
+        let written = safe.write_under(&root, b"payload-1")?;
+        crate::check_eq!(fs::read(&written)?, b"payload-1");
+        let written_again = safe.write_under(&root, b"payload-2")?;
+        crate::check_eq!(fs::read(&written_again)?, b"payload-2");
+
+        // Regular file blocking intermediate directory (`ENOTDIR` on `nested_file/sub`)
+        let file_blocker_root = tmp.path().join("blocker_root");
+        fs::create_dir_all(&file_blocker_root)?;
+        fs::write(file_blocker_root.join("blocker"), b"file")?;
+        let blocked_child = SafeRelativePath::parse("blocker/sub/item.txt")?;
+        crate::check!(blocked_child.write_under(&file_blocker_root, b"x").is_err());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let outside = root.join("outside_target");
+            fs::create_dir_all(&outside)?;
+
+            // 1. Symlinked destination root is rejected
+            let symlink_root = root.join("symlink_root");
+            symlink(&outside, &symlink_root)?;
+            crate::check!(matches!(
+                safe.write_under(&symlink_root, b"blocked"),
+                Err(MsiError::PathTraversal { .. })
+            ));
+
+            // 2. Symlinked intermediate directory is rejected
+            let sym_parent_root = root.join("sym_parent_root");
+            fs::create_dir_all(&sym_parent_root)?;
+            symlink(&outside, sym_parent_root.join("nested"))?;
+            crate::check!(matches!(
+                safe.write_under(&sym_parent_root, b"blocked"),
+                Err(MsiError::PathTraversal { .. })
+            ));
+
+            // 3. Symlinked leaf target file is rejected
+            let outside_file = outside.join("secret.txt");
+            fs::write(&outside_file, b"original")?;
+            let sym_leaf_root = root.join("sym_leaf_root");
+            fs::create_dir_all(sym_leaf_root.join("nested/leaf"))?;
+            symlink(&outside_file, sym_leaf_root.join("nested/leaf/hello.txt"))?;
+            crate::check!(matches!(
+                safe.write_under(&sym_leaf_root, b"overwrite"),
+                Err(MsiError::PathTraversal { .. })
+            ));
+            crate::check_eq!(fs::read(&outside_file)?, b"original");
+        }
+
+        // Propagates I/O error when intermediate segment is a regular file blocking mkdir
+        let blocked_root = root.join("blocked_root");
+        fs::create_dir_all(&blocked_root)?;
+        fs::write(blocked_root.join("nested"), b"regular-file")?;
+        crate::check!(matches!(
+            safe.write_under(&blocked_root, b"fail"),
+            Err(MsiError::Io(_))
+        ));
+
+        fs::remove_dir_all(&root)?;
+        Ok(())
+    }
 
     /// Tests MS-DOS date and time encoding and decoding roundtrip.
     #[test]
@@ -509,9 +808,9 @@ mod tests {
         assert_eq!(parsed_res, Ok((file, bytes.len())));
 
         // Truncated structure (< 16 bytes)
-        assert!(CfFile::parse(&bytes[0..15]).is_err());
+        assert!(CfFile::parse(bytes.get(0..15).unwrap_or_default()).is_err());
 
         // Unterminated filename (remove null byte)
-        assert!(CfFile::parse(&bytes[0..bytes.len() - 1]).is_err());
+        assert!(CfFile::parse(bytes.get(0..bytes.len() - 1).unwrap_or_default()).is_err());
     }
 }

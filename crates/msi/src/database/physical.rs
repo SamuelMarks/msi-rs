@@ -38,7 +38,7 @@ impl<'a> PhysicalTableLayout<'a> {
     ///
     /// Returns [`MsiError::PhysicalLayoutError`] if a mapping cannot be created (e.g., `Stream` column marked as Primary Key).
     pub fn new(columns: &'a [ColumnDef], is_system_catalog: bool) -> Result<Self> {
-        let _ = is_system_catalog;
+        std::hint::black_box(is_system_catalog);
         let sorted_indices: Vec<usize> = (0..columns.len()).collect();
 
         // Check for invalid column states that prevent layout
@@ -60,8 +60,16 @@ impl<'a> PhysicalTableLayout<'a> {
         let mut physical_to_logical = vec![LogicalIndex(0); columns.len()];
 
         for (physical, &logical) in sorted_indices.iter().enumerate() {
-            logical_to_physical[logical] = PhysicalIndex(physical);
-            physical_to_logical[physical] = LogicalIndex(logical);
+            crate::error::slice_set(
+                logical_to_physical.as_mut(),
+                logical,
+                PhysicalIndex(physical),
+            );
+            crate::error::slice_set(
+                physical_to_logical.as_mut(),
+                physical,
+                LogicalIndex(logical),
+            );
         }
 
         Ok(Self {
@@ -117,7 +125,7 @@ impl<'a> PhysicalTableLayout<'a> {
     pub fn physical_columns(&self) -> impl Iterator<Item = &'a ColumnDef> + '_ {
         self.physical_to_logical
             .iter()
-            .map(move |logical| &self.columns[logical.0])
+            .filter_map(move |logical| self.columns.get(logical.0))
     }
 }
 
@@ -127,7 +135,7 @@ mod tests {
 
     /// Tests that tables containing composite primary keys maintain strict 1:1 logical order.
     #[test]
-    fn test_layout_strict_one_to_one() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    fn test_layout_strict_one_to_one() -> Result<()> {
         let cols = vec![
             ColumnDef::new("Attr", DataType::Short),
             ColumnDef::new("Key1", DataType::String { max_len: 72 }).primary_key(),
@@ -139,35 +147,35 @@ mod tests {
 
         let physical_cols: Vec<_> = layout.physical_columns().map(|c| c.name.as_str()).collect();
         // Strict 1:1 mapping mapping
-        assert_eq!(physical_cols, vec!["Attr", "Key1", "Data", "Key2"]);
+        crate::check_eq!(physical_cols, vec!["Attr", "Key1", "Data", "Key2"]);
 
         // Bidirectional checks
         // Attr: logical 0, physical 0
-        assert_eq!(
+        crate::check_eq!(
             layout.physical_index(LogicalIndex(0)),
             Some(PhysicalIndex(0))
         );
-        assert_eq!(
+        crate::check_eq!(
             layout.logical_index(PhysicalIndex(0)),
             Some(LogicalIndex(0))
         );
 
         // Key1: logical 1, physical 1
-        assert_eq!(
+        crate::check_eq!(
             layout.physical_index(LogicalIndex(1)),
             Some(PhysicalIndex(1))
         );
-        assert_eq!(
+        crate::check_eq!(
             layout.logical_index(PhysicalIndex(1)),
             Some(LogicalIndex(1))
         );
 
         // Key2: logical 3, physical 3
-        assert_eq!(
+        crate::check_eq!(
             layout.physical_index(LogicalIndex(3)),
             Some(PhysicalIndex(3))
         );
-        assert_eq!(
+        crate::check_eq!(
             layout.logical_index(PhysicalIndex(3)),
             Some(LogicalIndex(3))
         );
@@ -176,7 +184,7 @@ mod tests {
 
     /// Tests with tables containing mixed length, out-of-order logical definitions (e.g., `InstallExecuteSequence`).
     #[test]
-    fn test_layout_mixed_length_strict() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    fn test_layout_mixed_length_strict() -> Result<()> {
         // InstallExecuteSequence:
         // Action (String) [PK], Condition (String), Sequence (Short)
         let cols = vec![
@@ -189,20 +197,20 @@ mod tests {
 
         let physical_cols: Vec<_> = layout.physical_columns().map(|c| c.name.as_str()).collect();
         // Strict 1:1 mapping
-        assert_eq!(physical_cols, vec!["Action", "Condition", "Sequence"]);
+        crate::check_eq!(physical_cols, vec!["Action", "Condition", "Sequence"]);
 
         // Action: logical 0, physical 0
-        assert_eq!(
+        crate::check_eq!(
             layout.physical_index(LogicalIndex(0)),
             Some(PhysicalIndex(0))
         );
         // Condition: logical 1, physical 1
-        assert_eq!(
+        crate::check_eq!(
             layout.physical_index(LogicalIndex(1)),
             Some(PhysicalIndex(1))
         );
         // Sequence: logical 2, physical 2
-        assert_eq!(
+        crate::check_eq!(
             layout.physical_index(LogicalIndex(2)),
             Some(PhysicalIndex(2))
         );
@@ -219,23 +227,23 @@ mod tests {
 
     /// Tests out of bounds lookups.
     #[test]
-    fn test_layout_out_of_bounds() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    fn test_layout_out_of_bounds() -> Result<()> {
         let cols = vec![ColumnDef::new("Attr", DataType::Short)];
         let layout = PhysicalTableLayout::new(&cols, false)?;
 
-        assert_eq!(layout.physical_index(LogicalIndex(5)), None);
-        assert_eq!(layout.logical_index(PhysicalIndex(5)), None);
+        crate::check_eq!(layout.physical_index(LogicalIndex(5)), None);
+        crate::check_eq!(layout.logical_index(PhysicalIndex(5)), None);
         Ok(())
     }
 
     /// Tests `columns()` accessor.
     #[test]
-    fn test_layout_columns_accessor() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    fn test_layout_columns_accessor() -> Result<()> {
         let cols = vec![ColumnDef::new("Attr", DataType::Short)];
         let layout = PhysicalTableLayout::new(&cols, false)?;
 
-        assert_eq!(layout.columns().len(), 1);
-        assert_eq!(layout.columns()[0].name, "Attr");
+        crate::check_eq!(layout.columns().len(), 1);
+        crate::check_eq!(crate::error::slice_get(layout.columns(), 0)?.name, "Attr");
         Ok(())
     }
 

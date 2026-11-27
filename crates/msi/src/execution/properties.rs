@@ -63,7 +63,7 @@ impl InstallState {
     ///
     /// # Returns
     ///
-    /// Computed `i32` numeric result or status code.
+    /// Standard Windows Installer `INSTALLSTATE_*` integer code (`-1` to `5`).
     #[must_use]
     pub const fn as_i32(self) -> i32 {
         self as i32
@@ -115,6 +115,7 @@ impl EvaluationContext {
             && name
                 .chars()
                 .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+            && crate::database::PropertyName::new(name).is_ok_and(|p| p.is_public())
     }
 
     /// Sets a property value.
@@ -157,7 +158,7 @@ impl EvaluationContext {
     ///
     /// # Returns
     ///
-    /// Computed `InstallState` value.
+    /// Requested [`InstallState`] (`&Feature`), or [`InstallState::Unknown`] if unset.
     #[must_use]
     pub fn get_feature_action_state(&self, name: &str) -> InstallState {
         self.feature_action_states
@@ -173,7 +174,7 @@ impl EvaluationContext {
     ///
     /// # Returns
     ///
-    /// Computed `InstallState` value.
+    /// Currently installed [`InstallState`] (`!Feature`), or [`InstallState::Unknown`] if unset.
     #[must_use]
     pub fn get_feature_installed_state(&self, name: &str) -> InstallState {
         self.feature_installed_states
@@ -207,7 +208,7 @@ impl EvaluationContext {
     ///
     /// # Returns
     ///
-    /// Computed `InstallState` value.
+    /// Requested [`InstallState`] (`$Component`), or [`InstallState::Unknown`] if unset.
     #[must_use]
     pub fn get_component_action_state(&self, name: &str) -> InstallState {
         self.component_action_states
@@ -223,7 +224,7 @@ impl EvaluationContext {
     ///
     /// # Returns
     ///
-    /// Computed `InstallState` value.
+    /// Currently installed [`InstallState`] (`?Component`), or [`InstallState::Unknown`] if unset.
     #[must_use]
     pub fn get_component_installed_state(&self, name: &str) -> InstallState {
         self.component_installed_states
@@ -406,6 +407,10 @@ impl EvaluationContext {
     }
 
     /// Converts this evaluation context into a [`crate::execution::format::FormatContext`].
+    ///
+    /// # Returns
+    ///
+    /// Snapshot [`crate::execution::format::FormatContext`] populated with cloned properties, file paths, and component directories.
     #[must_use]
     pub fn to_format_context(&self) -> crate::execution::format::FormatContext {
         crate::execution::format::FormatContext {
@@ -436,28 +441,31 @@ impl EvaluationContext {
         let mut start = 0usize;
 
         while i < chars.len() {
-            if chars[i] == '[' {
-                if i + 3 < chars.len() && chars[i + 1] == '\\' && chars[i + 3] == ']' {
-                    i += 4;
+            if chars.get(i).copied().unwrap_or_default() == '[' {
+                if i.saturating_add(3) < chars.len()
+                    && chars.get(i.saturating_add(1)).copied().unwrap_or_default() == '\\'
+                    && chars.get(i.saturating_add(3)).copied().unwrap_or_default() == ']'
+                {
+                    i = i.saturating_add(4);
                     continue;
                 }
                 if depth == 0 {
                     start = i;
                 }
-                depth += 1;
-                i += 1;
-            } else if chars[i] == '\\' && depth > 0 {
+                depth = depth.saturating_add(1);
+                i = i.saturating_add(1);
+            } else if chars.get(i).copied().unwrap_or_default() == '\\' && depth > 0 {
                 return Err(MsiError::Validation {
                     element: "FormattedString".to_string(),
                     reason: format!(
                         "invalid escape sequence inside bracket starting at position {start}"
                     ),
                 });
-            } else if chars[i] == ']' && depth > 0 {
-                depth -= 1;
-                i += 1;
+            } else if chars.get(i).copied().unwrap_or_default() == ']' && depth > 0 {
+                depth = depth.saturating_sub(1);
+                i = i.saturating_add(1);
             } else {
-                i += 1;
+                i = i.saturating_add(1);
             }
         }
 
@@ -513,18 +521,18 @@ impl EvaluationContext {
     ///
     /// # Arguments
     ///
-    /// * `c` - The c value.
+    /// * `c` - Character to inspect.
     ///
     /// # Returns
     ///
-    /// `true` if the check succeeds or state matches, `false` otherwise.
+    /// `true` if `c` is whitespace or a condition operator/delimiter (`(`, `)`, `=`, `<`, `>`, `~`).
     const fn is_word_terminator(c: char) -> bool {
         matches!(
             c,
             ' ' | '\t' | '\r' | '\n' | '(' | ')' | '=' | '<' | '>' | '~'
         )
     }
-    #[allow(clippy::cognitive_complexity)]
+
     /// Tokenizes an expression string.
     ///
     /// # Arguments
@@ -534,199 +542,287 @@ impl EvaluationContext {
     /// # Returns
     ///
     /// Vector of `Token` items.
-    #[allow(clippy::too_many_lines)]
     fn tokenize_expression(expr: &str) -> Vec<Token> {
         let mut tokens = Vec::new();
         let chars: Vec<char> = expr.chars().collect();
         let mut i = 0;
 
         while i < chars.len() {
-            let ch = chars[i];
+            let ch = chars.get(i).copied().unwrap_or_default();
             if ch.is_whitespace() {
-                i += 1;
+                i = i.saturating_add(1);
                 continue;
             }
 
-            if ch == '(' {
-                tokens.push(Token::OpenParen);
-                i += 1;
-            } else if ch == ')' {
-                tokens.push(Token::CloseParen);
-                i += 1;
-            } else if ch == '=' {
-                tokens.push(Token::Eq);
-                i += 1;
-            } else if ch == '<' {
-                if i + 1 < chars.len() && chars[i + 1] == '>' {
-                    tokens.push(Token::Neq);
-                    i += 2;
-                } else if i + 1 < chars.len() && chars[i + 1] == '=' {
-                    tokens.push(Token::Lte);
-                    i += 2;
-                } else if i + 1 < chars.len() && chars[i + 1] == '<' {
-                    tokens.push(Token::StartsWith);
-                    i += 2;
-                } else {
-                    tokens.push(Token::Lt);
-                    i += 1;
+            let tok = match ch {
+                '(' => {
+                    i = i.saturating_add(1);
+                    Token::OpenParen
                 }
-            } else if ch == '>' {
-                if i + 1 < chars.len() && chars[i + 1] == '=' {
-                    tokens.push(Token::Gte);
-                    i += 2;
-                } else if i + 1 < chars.len() && chars[i + 1] == '<' {
-                    tokens.push(Token::Contains);
-                    i += 2;
-                } else if i + 1 < chars.len() && chars[i + 1] == '>' {
-                    tokens.push(Token::EndsWith);
-                    i += 2;
-                } else {
-                    tokens.push(Token::Gt);
-                    i += 1;
+                ')' => {
+                    i = i.saturating_add(1);
+                    Token::CloseParen
                 }
-            } else if ch == '~' {
-                // Case-insensitive variants
-                i += 1;
-                if i < chars.len() {
-                    let next = chars[i];
-                    if next == '=' {
-                        tokens.push(Token::CiEq);
-                        i += 1;
-                    } else if next == '<' {
-                        if i + 1 < chars.len() && chars[i + 1] == '>' {
-                            tokens.push(Token::CiNeq);
-                            i += 2;
-                        } else if i + 1 < chars.len() && chars[i + 1] == '=' {
-                            tokens.push(Token::CiLte);
-                            i += 2;
-                        } else if i + 1 < chars.len() && chars[i + 1] == '<' {
-                            tokens.push(Token::CiStartsWith);
-                            i += 2;
-                        } else {
-                            tokens.push(Token::CiLt);
-                            i += 1;
-                        }
-                    } else if next == '>' {
-                        if i + 1 < chars.len() && chars[i + 1] == '=' {
-                            tokens.push(Token::CiGte);
-                            i += 2;
-                        } else if i + 1 < chars.len() && chars[i + 1] == '<' {
-                            tokens.push(Token::CiContains);
-                            i += 2;
-                        } else if i + 1 < chars.len() && chars[i + 1] == '>' {
-                            tokens.push(Token::CiEndsWith);
-                            i += 2;
-                        } else {
-                            tokens.push(Token::CiGt);
-                            i += 1;
-                        }
-                    } else {
-                        tokens.push(Token::Literal("~".to_string()));
-                    }
-                } else {
-                    tokens.push(Token::Literal("~".to_string()));
+                '=' => {
+                    i = i.saturating_add(1);
+                    Token::Eq
                 }
-            } else if ch == '&' || ch == '|' || ch == '!' || ch == '?' || ch == '$' || ch == '%' {
-                // Symbols or bitwise
-                if ch == '&' {
-                    if i + 1 < chars.len()
-                        && (chars[i + 1].is_alphanumeric() || chars[i + 1] == '_')
-                    {
-                        // &Feature
-                        i += 1;
-                        let mut name = String::new();
-                        while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_') {
-                            name.push(chars[i]);
-                            i += 1;
-                        }
-                        tokens.push(Token::FeatureAction(name));
-                    } else {
-                        tokens.push(Token::BitAnd);
-                        i += 1;
-                    }
-                } else if ch == '!' {
-                    if i + 1 < chars.len()
-                        && (chars[i + 1].is_alphanumeric() || chars[i + 1] == '_')
-                    {
-                        // !Feature
-                        i += 1;
-                        let mut name = String::new();
-                        while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_') {
-                            name.push(chars[i]);
-                            i += 1;
-                        }
-                        tokens.push(Token::FeatureInstalled(name));
-                    } else {
-                        tokens.push(Token::Not);
-                        i += 1;
-                    }
-                } else if ch == '$' {
-                    i += 1;
-                    let mut name = String::new();
-                    while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_') {
-                        name.push(chars[i]);
-                        i += 1;
-                    }
-                    tokens.push(Token::ComponentAction(name));
-                } else if ch == '?' {
-                    i += 1;
-                    let mut name = String::new();
-                    while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_') {
-                        name.push(chars[i]);
-                        i += 1;
-                    }
-                    tokens.push(Token::ComponentInstalled(name));
-                } else if ch == '%' {
-                    i += 1;
-                    let mut name = String::new();
-                    while i < chars.len() && !Self::is_word_terminator(chars[i]) {
-                        name.push(chars[i]);
-                        i += 1;
-                    }
-                    tokens.push(Token::EnvVar(name));
-                } else {
-                    tokens.push(Token::BitOr);
-                    i += 1;
-                }
-            } else if ch == '"' || ch == '\'' {
-                // Quoted literal string
-                let quote = ch;
-                i += 1;
-                let mut lit = String::new();
-                while i < chars.len() && chars[i] != quote {
-                    lit.push(chars[i]);
-                    i += 1;
-                }
-                if i < chars.len() {
-                    i += 1; // consume closing quote
-                }
-                tokens.push(Token::Literal(lit));
-            } else {
-                // Word (Identifier, Keyword, Number)
-                let mut word = String::new();
-                while i < chars.len() && !Self::is_word_terminator(chars[i]) {
-                    word.push(chars[i]);
-                    i += 1;
-                }
-
-                let upper = word.to_ascii_uppercase();
-                if upper == "AND" {
-                    tokens.push(Token::And);
-                } else if upper == "OR" {
-                    tokens.push(Token::Or);
-                } else if upper == "NOT" {
-                    tokens.push(Token::Not);
-                } else if upper == "XOR" {
-                    tokens.push(Token::Xor);
-                } else if upper == "IMP" {
-                    tokens.push(Token::Imp);
-                } else {
-                    tokens.push(Token::Identifier(word));
-                }
-            }
+                '<' => Self::lex_less_op(&chars, &mut i),
+                '>' => Self::lex_greater_op(&chars, &mut i),
+                '~' => Self::lex_tilde_op(&chars, &mut i),
+                '&' | '|' | '!' | '?' | '$' | '%' => Self::lex_sigil_op(&chars, &mut i),
+                '"' | '\'' => Self::lex_quoted_literal(&chars, &mut i),
+                _ => Self::lex_word_or_keyword(&chars, &mut i),
+            };
+            tokens.push(tok);
         }
 
         tokens
+    }
+
+    /// Scans `<`, `<>`, `<=`, or `<<` starting at `*i`.
+    ///
+    /// # Arguments
+    ///
+    /// * `chars` - Expression character slice.
+    /// * `i` - Mutable cursor positioned at `<`.
+    ///
+    /// # Returns
+    ///
+    /// Parsed relational [`Token`].
+    fn lex_less_op(chars: &[char], i: &mut usize) -> Token {
+        match chars.get((*i).saturating_add(1)).copied() {
+            Some('>') => {
+                *i = (*i).saturating_add(2);
+                Token::Neq
+            }
+            Some('=') => {
+                *i = (*i).saturating_add(2);
+                Token::Lte
+            }
+            Some('<') => {
+                *i = (*i).saturating_add(2);
+                Token::StartsWith
+            }
+            _ => {
+                *i = (*i).saturating_add(1);
+                Token::Lt
+            }
+        }
+    }
+
+    /// Scans `>`, `>=`, `><`, or `>>` starting at `*i`.
+    ///
+    /// # Arguments
+    ///
+    /// * `chars` - Expression character slice.
+    /// * `i` - Mutable cursor positioned at `>`.
+    ///
+    /// # Returns
+    ///
+    /// Parsed relational [`Token`].
+    fn lex_greater_op(chars: &[char], i: &mut usize) -> Token {
+        match chars.get((*i).saturating_add(1)).copied() {
+            Some('=') => {
+                *i = (*i).saturating_add(2);
+                Token::Gte
+            }
+            Some('<') => {
+                *i = (*i).saturating_add(2);
+                Token::Contains
+            }
+            Some('>') => {
+                *i = (*i).saturating_add(2);
+                Token::EndsWith
+            }
+            _ => {
+                *i = (*i).saturating_add(1);
+                Token::Gt
+            }
+        }
+    }
+
+    /// Scans case-insensitive `~` relational operators starting at `*i`.
+    ///
+    /// # Arguments
+    ///
+    /// * `chars` - Expression character slice.
+    /// * `i` - Mutable cursor positioned at `~`.
+    ///
+    /// # Returns
+    ///
+    /// Case-insensitive relational [`Token`] or literal `"~"` fallback.
+    fn lex_tilde_op(chars: &[char], i: &mut usize) -> Token {
+        *i = (*i).saturating_add(1);
+        if *i >= chars.len() {
+            return Token::Literal("~".to_string());
+        }
+        match chars.get(*i).copied().unwrap_or_default() {
+            '=' => {
+                *i = (*i).saturating_add(1);
+                Token::CiEq
+            }
+            '<' => match Self::lex_less_op(chars, i) {
+                Token::Neq => Token::CiNeq,
+                Token::Lte => Token::CiLte,
+                Token::StartsWith => Token::CiStartsWith,
+                _ => Token::CiLt,
+            },
+            '>' => match Self::lex_greater_op(chars, i) {
+                Token::Gte => Token::CiGte,
+                Token::Contains => Token::CiContains,
+                Token::EndsWith => Token::CiEndsWith,
+                _ => Token::CiGt,
+            },
+            _ => Token::Literal("~".to_string()),
+        }
+    }
+
+    /// Scans feature/component/environment sigil prefixes and bitwise `&`/`|`/`!` operators.
+    ///
+    /// # Arguments
+    ///
+    /// * `chars` - Expression character slice.
+    /// * `i` - Mutable cursor positioned at the sigil character.
+    ///
+    /// # Returns
+    ///
+    /// Parsed sigil or bitwise [`Token`].
+    fn lex_sigil_op(chars: &[char], i: &mut usize) -> Token {
+        let ch = chars.get(*i).copied().unwrap_or_default();
+        let read_alnum_ident = |idx: &mut usize| -> String {
+            let mut name = String::new();
+            while *idx < chars.len()
+                && (chars
+                    .get(*idx)
+                    .copied()
+                    .unwrap_or_default()
+                    .is_alphanumeric()
+                    || chars.get(*idx).copied().unwrap_or_default() == '_')
+            {
+                name.push(chars.get(*idx).copied().unwrap_or_default());
+                *idx = (*idx).saturating_add(1);
+            }
+            name
+        };
+
+        if ch == '&' {
+            if (*i).saturating_add(1) < chars.len()
+                && (chars
+                    .get((*i).saturating_add(1))
+                    .copied()
+                    .unwrap_or_default()
+                    .is_alphanumeric()
+                    || chars
+                        .get((*i).saturating_add(1))
+                        .copied()
+                        .unwrap_or_default()
+                        == '_')
+            {
+                *i = (*i).saturating_add(1);
+                Token::FeatureAction(read_alnum_ident(i))
+            } else {
+                *i = (*i).saturating_add(1);
+                Token::BitAnd
+            }
+        } else if ch == '!' {
+            if (*i).saturating_add(1) < chars.len()
+                && (chars
+                    .get((*i).saturating_add(1))
+                    .copied()
+                    .unwrap_or_default()
+                    .is_alphanumeric()
+                    || chars
+                        .get((*i).saturating_add(1))
+                        .copied()
+                        .unwrap_or_default()
+                        == '_')
+            {
+                *i = (*i).saturating_add(1);
+                Token::FeatureInstalled(read_alnum_ident(i))
+            } else {
+                *i = (*i).saturating_add(1);
+                Token::Not
+            }
+        } else if ch == '$' {
+            *i = (*i).saturating_add(1);
+            Token::ComponentAction(read_alnum_ident(i))
+        } else if ch == '?' {
+            *i = (*i).saturating_add(1);
+            Token::ComponentInstalled(read_alnum_ident(i))
+        } else if ch == '%' {
+            *i = (*i).saturating_add(1);
+            let mut name = String::new();
+            while *i < chars.len()
+                && !Self::is_word_terminator(chars.get(*i).copied().unwrap_or_default())
+            {
+                name.push(chars.get(*i).copied().unwrap_or_default());
+                *i = (*i).saturating_add(1);
+            }
+            Token::EnvVar(name)
+        } else {
+            *i = (*i).saturating_add(1);
+            Token::BitOr
+        }
+    }
+
+    /// Scans a single- or double-quoted string literal starting at `*i`.
+    ///
+    /// # Arguments
+    ///
+    /// * `chars` - Expression character slice.
+    /// * `i` - Mutable cursor positioned at the opening quote.
+    ///
+    /// # Returns
+    ///
+    /// [`Token::Literal`] containing the unquoted string contents.
+    fn lex_quoted_literal(chars: &[char], i: &mut usize) -> Token {
+        let quote = chars.get(*i).copied().unwrap_or_default();
+        *i = (*i).saturating_add(1);
+        let mut lit = String::new();
+        while *i < chars.len() && chars.get(*i).copied().unwrap_or_default() != quote {
+            lit.push(chars.get(*i).copied().unwrap_or_default());
+            *i = (*i).saturating_add(1);
+        }
+        if *i < chars.len() {
+            *i = (*i).saturating_add(1);
+        }
+        Token::Literal(lit)
+    }
+
+    /// Scans a bare word (logical keyword, identifier, or integer) starting at `*i`.
+    ///
+    /// # Arguments
+    ///
+    /// * `chars` - Expression character slice.
+    /// * `i` - Mutable cursor positioned at the first word character.
+    ///
+    /// # Returns
+    ///
+    /// Logical operator [`Token`] or [`Token::Identifier`].
+    fn lex_word_or_keyword(chars: &[char], i: &mut usize) -> Token {
+        let mut word = String::new();
+        while *i < chars.len()
+            && !Self::is_word_terminator(chars.get(*i).copied().unwrap_or_default())
+        {
+            word.push(chars.get(*i).copied().unwrap_or_default());
+            *i = (*i).saturating_add(1);
+        }
+
+        let upper = word.to_ascii_uppercase();
+        if upper == "AND" {
+            Token::And
+        } else if upper == "OR" {
+            Token::Or
+        } else if upper == "NOT" {
+            Token::Not
+        } else if upper == "XOR" {
+            Token::Xor
+        } else if upper == "IMP" {
+            Token::Imp
+        } else {
+            Token::Identifier(word)
+        }
     }
 }
 
@@ -847,11 +943,9 @@ impl<'a> ConditionParser<'a> {
     ///
     /// `Some(Token)` if found, or `None` if absent.
     fn advance(&mut self) -> Option<Token> {
-        (self.cursor < self.tokens.len()).then(|| {
-            let t = self.tokens[self.cursor].clone();
-            self.cursor += 1;
-            t
-        })
+        let t = self.tokens.get(self.cursor).cloned()?;
+        self.cursor = self.cursor.saturating_add(1);
+        Some(t)
     }
 
     /// Parses an OR expression.
@@ -1069,11 +1163,11 @@ impl<'a> ConditionParser<'a> {
 ///
 /// # Arguments
 ///
-/// * `t` - The t value.
+/// * `t` - Lexical `Token` to inspect.
 ///
 /// # Returns
 ///
-/// `true` if the check succeeds or state matches, `false` otherwise.
+/// `true` if `t` is a case-sensitive or case-insensitive comparison or substring operator.
 const fn is_relational_op(t: &Token) -> bool {
     matches!(
         t,
@@ -1108,7 +1202,7 @@ const fn is_relational_op(t: &Token) -> bool {
 ///
 /// # Returns
 ///
-/// `true` if the check succeeds or state matches, `false` otherwise.
+/// `true` if `left` and `right` satisfy the comparison operator `op` under MSI condition rules.
 fn compare_values(left: &str, op: &Token, right: &str) -> bool {
     // Check if both sides can be parsed as integers
     let l_int = left.parse::<i64>().ok();
@@ -1179,7 +1273,7 @@ fn compare_values(left: &str, op: &Token, right: &str) -> bool {
 ///
 /// # Returns
 ///
-/// `true` if the check succeeds or state matches, `false` otherwise.
+/// `true` if `val` is non-empty and does not parse to integer `0`.
 fn is_truthy(val: &str) -> bool {
     if val.is_empty() {
         return false;
@@ -1296,7 +1390,7 @@ mod tests {
 
         assert!(ctx.format_string("Unclosed [Prop").is_err());
     }
-    #[allow(clippy::cognitive_complexity)]
+
     #[test]
     fn test_condition_evaluation() {
         let mut ctx = EvaluationContext::new();
@@ -1384,7 +1478,7 @@ mod tests {
         assert_eq!(ctx.evaluate_condition("! 1"), Ok(false));
         assert_eq!(ctx.evaluate_condition("! 0"), Ok(true));
     }
-    #[allow(clippy::cognitive_complexity)]
+
     #[test]
     fn test_condition_evaluation_extended() {
         let mut ctx = EvaluationContext::new();
@@ -1571,4 +1665,19 @@ fn test_properties_accessors_coverage() {
         ctx.get_component_installed_state("C1"),
         InstallState::Source
     );
+
+    ctx.set_property("INNER", "NESTED_PROP");
+    ctx.set_property("NESTED_PROP", "Val");
+    ctx.set_property("EMPTY_STR", "");
+    assert_eq!(ctx.format_string("[[INNER]]"), Ok("Val".to_string()));
+    assert!(ctx.format_string("[a").is_err());
+    assert!(ctx.format_string(r"[\ab]").is_err());
+    assert!(ctx.format_string(r"[\aX]").is_err());
+    assert_eq!(
+        ctx.format_string("standalone ] close"),
+        Ok("standalone ] close".to_string())
+    );
+    assert_eq!(ctx.evaluate_condition("'single' = 'single'"), Ok(true));
+    assert_eq!(ctx.evaluate_condition("EMPTY_STR < 5"), Ok(true));
+    assert_eq!(ctx.evaluate_condition("5 < EMPTY_STR"), Ok(false));
 }

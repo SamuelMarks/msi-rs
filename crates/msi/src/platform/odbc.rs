@@ -29,7 +29,7 @@ impl OdbcDriverName {
     ///
     /// # Returns
     ///
-    /// The resolved or formatted string value.
+    /// Borrowed ODBC driver name string slice.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
@@ -59,7 +59,7 @@ impl OdbcDataSourceName {
     ///
     /// # Returns
     ///
-    /// The resolved or formatted string value.
+    /// Borrowed ODBC Data Source Name (DSN) string slice.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
@@ -137,22 +137,26 @@ pub mod posix_impl {
                 }
 
                 if trimmed.starts_with('[') && trimmed.ends_with(']') {
-                    current_section = trimmed[1..trimmed.len() - 1].to_string();
+                    current_section = trimmed[1..trimmed.len().saturating_sub(1)].to_string();
                     result
                         .entry(current_section.clone())
                         .or_insert_with(HashMap::new);
                 } else if let Some((k, v)) = trimmed.split_once('=') {
                     if current_section.is_empty() {
-                        return Err(MsiError::OdbcConfigError(
-                            "Key before section header".to_string(),
-                        ));
+                        return Err(MsiError::OdbcConfig {
+                            driver: "ini".to_string(),
+                            reason: "Key before section header".to_string(),
+                        });
                     }
                     result
                         .entry(current_section.clone())
                         .or_default()
                         .insert(k.trim().to_string(), v.trim().to_string());
                 } else {
-                    return Err(MsiError::OdbcConfigError("Invalid INI format".to_string()));
+                    return Err(MsiError::OdbcConfig {
+                        driver: current_section,
+                        reason: "Invalid INI format".to_string(),
+                    });
                 }
             }
 
@@ -175,13 +179,23 @@ pub mod posix_impl {
             keys.sort();
 
             for section in keys {
-                #[allow(clippy::format_push_string)]
+                #[allow(
+                    clippy::format_push_string,
+                    reason = "Incremental formatted string construction prioritizes readability over Write::write_fmt"
+                )]
                 result.push_str(&format!("[{section}]\n"));
                 let mut attr_keys: Vec<_> = sections[section].keys().collect();
                 attr_keys.sort();
                 for k in attr_keys {
-                    #[allow(clippy::format_push_string)]
-                    result.push_str(&format!("{}={}\n", k, sections[section][k]));
+                    #[allow(
+                        clippy::format_push_string,
+                        reason = "Incremental formatted string construction prioritizes readability over Write::write_fmt"
+                    )]
+                    result.push_str(&format!(
+                        "{}={}\n",
+                        k,
+                        sections[section].get(k).cloned().unwrap_or_default()
+                    ));
                 }
                 result.push('\n');
             }
@@ -192,18 +206,21 @@ pub mod posix_impl {
         /// Registers a driver into `odbcinst.ini`.
         ///
         /// # Errors
-        /// Returns `OdbcConfigError` if driver name is empty.
+        /// Returns [`MsiError::OdbcConfig`] if driver name is empty.
         ///
         /// # Arguments
         ///
-        /// * `driver` - The driver value.
+        /// * `driver` - ODBC driver descriptor to register.
         ///
         /// # Returns
         ///
-        /// `Ok(())` on success, or an [`MsiError`] if the operation fails.
+        /// `Ok(())` when the driver descriptor is valid.
         pub fn register_driver(&self, driver: &OdbcDriver) -> Result<()> {
             if driver.name.as_str().is_empty() {
-                return Err(MsiError::OdbcConfigError("Empty driver name".to_string()));
+                return Err(MsiError::OdbcConfig {
+                    driver: String::new(),
+                    reason: "Empty driver name".to_string(),
+                });
             }
             Ok(())
         }
@@ -211,18 +228,21 @@ pub mod posix_impl {
         /// Registers a data source into `odbc.ini`.
         ///
         /// # Errors
-        /// Returns `OdbcConfigError` if DSN name is empty.
+        /// Returns [`MsiError::OdbcConfig`] if DSN name is empty.
         ///
         /// # Arguments
         ///
-        /// * `dsn` - The dsn value.
+        /// * `dsn` - ODBC data source descriptor to register.
         ///
         /// # Returns
         ///
-        /// `Ok(())` on success, or an [`MsiError`] if the operation fails.
+        /// `Ok(())` when the data source descriptor is valid.
         pub fn register_data_source(&self, dsn: &OdbcDataSource) -> Result<()> {
             if dsn.name.as_str().is_empty() {
-                return Err(MsiError::OdbcConfigError("Empty DSN name".to_string()));
+                return Err(MsiError::OdbcConfig {
+                    driver: dsn.driver.as_str().to_string(),
+                    reason: "Empty DSN name".to_string(),
+                });
             }
             Ok(())
         }
@@ -230,20 +250,21 @@ pub mod posix_impl {
         /// Registers a translator into `odbcinst.ini`.
         ///
         /// # Errors
-        /// Returns `OdbcConfigError` if translator name is empty.
+        /// Returns [`MsiError::OdbcConfig`] if translator name is empty.
         ///
         /// # Arguments
         ///
-        /// * `translator` - The translator value.
+        /// * `translator` - ODBC translator descriptor to register.
         ///
         /// # Returns
         ///
-        /// `Ok(())` on success, or an [`MsiError`] if the operation fails.
+        /// `Ok(())` when the translator descriptor is valid.
         pub fn register_translator(&self, translator: &OdbcTranslator) -> Result<()> {
             if translator.name.is_empty() {
-                return Err(MsiError::OdbcConfigError(
-                    "Empty translator name".to_string(),
-                ));
+                return Err(MsiError::OdbcConfig {
+                    driver: String::new(),
+                    reason: "Empty translator name".to_string(),
+                });
             }
             Ok(())
         }
@@ -253,7 +274,10 @@ pub mod posix_impl {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[allow(unused_imports)]
+    #[allow(
+        unused_imports,
+        reason = "Shared submodule preamble imports common symbols across split implementation/test files"
+    )]
     use crate::error::MsiError;
 
     #[test]
@@ -270,7 +294,10 @@ mod tests {
 
     #[test]
     fn test_posix_odbc_manager() {
-        #[allow(clippy::default_constructed_unit_structs)]
+        #[allow(
+            clippy::default_constructed_unit_structs,
+            reason = "Explicit Default::default() construction matches surrounding builder/test initialization style"
+        )]
         let mgr = OdbcManager::default();
         let driver = OdbcDriver {
             name: OdbcDriverName::new("D"),
@@ -306,32 +333,41 @@ mod tests {
 
         let bad_trans = OdbcTranslator {
             name: String::new(),
-            #[allow(clippy::manual_string_new)]
+            #[allow(
+                clippy::manual_string_new,
+                reason = "Intentional clippy::manual_string_new allowance for domain/ABI compatibility"
+            )]
             path: "".to_string(),
         };
         assert!(mgr.register_translator(&bad_trans).is_err());
     }
 
     #[test]
-    fn test_posix_ini_parser() -> Result<(), Box<dyn std::error::Error>> {
+    fn test_posix_ini_parser() -> crate::Result<()> {
         let content =
-            "[PostgreSQL]\nDescription=Driver\nDriver=/usr/lib/psql.so\n\n[MySQL]\nDriver=my.so\n";
+            "; semicolon comment\n# hash comment\n[PostgreSQL]\nDescription=Driver\nDriver=/usr/lib/psql.so\n\n[MySQL]\nDriver=my.so\n";
         let parsed = OdbcManager::parse_ini(content)?;
-        assert_eq!(parsed.len(), 2);
-        assert_eq!(parsed["PostgreSQL"]["Driver"], "/usr/lib/psql.so");
+        crate::check_eq!(parsed.len(), 2);
+        crate::check_eq!(
+            crate::error::map_get(crate::error::map_get(&parsed, "PostgreSQL")?, "Driver")?
+                .as_str(),
+            "/usr/lib/psql.so"
+        );
 
         let err = OdbcManager::parse_ini("Key=Value\n[S]")
             .err()
             .unwrap_or_default();
-        assert!(err.to_string().contains("Key before section header"));
+        crate::check!(err.to_string().contains("Key before section header"));
 
         let err2 = OdbcManager::parse_ini("[S]\nInvalidLine")
             .err()
             .unwrap_or_default();
-        assert!(err2.to_string().contains("Invalid INI format"));
+        crate::check!(err2.to_string().contains("Invalid INI format"));
 
         let serialized = OdbcManager::write_ini(&parsed);
-        assert!(serialized.contains("[PostgreSQL]\nDescription=Driver\nDriver=/usr/lib/psql.so\n"));
+        crate::check!(
+            serialized.contains("[PostgreSQL]\nDescription=Driver\nDriver=/usr/lib/psql.so\n")
+        );
         Ok(())
     }
 }

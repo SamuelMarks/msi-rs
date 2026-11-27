@@ -104,7 +104,10 @@ impl PlatformProvider for WindowsProvider {
 }
 
 #[cfg(test)]
-#[allow(clippy::redundant_clone)]
+#[allow(
+    clippy::redundant_clone,
+    reason = "Separate owned value retained across multiple independent test or state mutations"
+)]
 mod tests {
     use super::*;
 
@@ -113,34 +116,34 @@ mod tests {
     fn test_windows_provider_defaults() -> Result<(), MsiError> {
         let provider = WindowsProvider::new().clone();
 
-        assert_eq!(format!("{provider:?}"), "WindowsProvider");
-        assert_eq!(provider.os_name(), "windows");
+        crate::check_eq!(format!("{provider:?}"), "WindowsProvider");
+        crate::check_eq!(provider.os_name(), "windows");
 
         let read_res = provider.read_registry_string(0, "", "")?;
-        assert!(read_res.is_none());
+        crate::check!(read_res.is_none());
 
         provider.write_registry_string(2, "Software/WinApp", "InstallDir", "C:/Program Files")?;
-        assert_eq!(
+        crate::check_eq!(
             provider
                 .read_registry_string(2, "Software/WinApp", "InstallDir")?
                 .as_deref(),
             Some("C:/Program Files")
         );
 
-        assert!(!provider.service_exists("msiserver")?);
+        crate::check!(!provider.service_exists("msiserver")?);
         provider.register_service("msiserver");
-        assert!(provider.service_exists("msiserver")?);
+        crate::check!(provider.service_exists("msiserver")?);
 
         provider.create_shortcut(Path::new(""), Path::new(""))?;
 
         let temp_dir = tempfile::tempdir()?;
         let lnk_path = temp_dir.path().join("App.lnk");
         provider.create_shortcut(Path::new("C:/App.exe"), &lnk_path)?;
-        assert!(lnk_path.exists());
+        crate::check!(lnk_path.exists());
 
         let lnk_empty_target = temp_dir.path().join("EmptyTarget.lnk");
         provider.create_shortcut(Path::new(""), &lnk_empty_target)?;
-        assert!(lnk_empty_target.exists());
+        crate::check!(lnk_empty_target.exists());
         Ok(())
     }
 
@@ -150,12 +153,12 @@ mod tests {
         let provider = WindowsProvider::default();
         let notepad = Path::new("C:/Windows/notepad.exe");
         provider.register_file_association(".txt", "txtfile", "Text File", notepad)?;
-        assert_eq!(
+        crate::check_eq!(
             provider.read_registry_string(0, ".txt", "")?.as_deref(),
             Some("txtfile")
         );
         provider.register_com_class("clsid", "context", Path::new("C:/com.dll"))?;
-        assert_eq!(
+        crate::check_eq!(
             provider
                 .read_registry_string(0, "CLSID/clsid/context", "")?
                 .as_deref(),

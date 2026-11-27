@@ -18,16 +18,22 @@ use std::collections::HashSet;
 ///
 /// # Returns
 ///
-/// `true` if the check succeeds or state matches, `false` otherwise.
+/// `true` when `s` is a 38-character braced uppercase hexadecimal GUID.
 fn is_valid_uppercase_guid(s: &str) -> bool {
     let bytes = s.as_bytes();
     if bytes.len() != 38 {
         return false;
     }
-    if bytes[0] != b'{' || bytes[37] != b'}' {
+    if bytes.first().copied().unwrap_or_default() != b'{'
+        || bytes.get(37).copied().unwrap_or_default() != b'}'
+    {
         return false;
     }
-    if bytes[9] != b'-' || bytes[14] != b'-' || bytes[19] != b'-' || bytes[24] != b'-' {
+    if bytes.get(9).copied().unwrap_or_default() != b'-'
+        || bytes.get(14).copied().unwrap_or_default() != b'-'
+        || bytes.get(19).copied().unwrap_or_default() != b'-'
+        || bytes.get(24).copied().unwrap_or_default() != b'-'
+    {
         return false;
     }
     for (i, &b) in bytes.iter().enumerate() {
@@ -527,7 +533,13 @@ pub fn validate_ice48(db: &LinkedDatabase) -> Option<IceReport> {
         {
             if def_dir.len() >= 2 {
                 let bytes = def_dir.as_bytes();
-                if bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
+                if bytes.get(1).copied().unwrap_or_default() == b':'
+                    && bytes
+                        .first()
+                        .copied()
+                        .unwrap_or_default()
+                        .is_ascii_alphabetic()
+                {
                     return Some(
                         IceReport::error(
                             "ICE48",
@@ -990,6 +1002,274 @@ pub fn validate_ice95(db: &LinkedDatabase) -> Option<IceReport> {
     None
 }
 
+/// ICE01: Verifies that required system and packaging tables exist in the database catalog.
+///
+/// # Arguments
+///
+/// * `db` - In-memory [`LinkedDatabase`] to inspect.
+///
+/// # Returns
+///
+/// `Some(IceReport)` if a required core table is missing from `db.catalog`, otherwise `None`.
+#[must_use]
+pub fn validate_ice01(db: &LinkedDatabase) -> Option<IceReport> {
+    for tbl in ["Property", "Directory", "Component", "Feature"] {
+        if db.catalog.get_table(tbl).is_none() {
+            return Some(IceReport::error(
+                "ICE01",
+                format!("Required table '{tbl}' is missing from database catalog"),
+            ));
+        }
+    }
+    None
+}
+
+/// ICE03: Validates table cell nullability, string bounds, and field data types against `db.catalog`.
+///
+/// # Arguments
+///
+/// * `db` - In-memory [`LinkedDatabase`] to inspect.
+///
+/// # Returns
+///
+/// `Some(IceReport)` if any table record violates its column schema, otherwise `None`.
+#[must_use]
+pub fn validate_ice03(db: &LinkedDatabase) -> Option<IceReport> {
+    for (tbl_name, records) in &db.tables {
+        if let Some(schema) = db.catalog.get_table(tbl_name) {
+            for (rec_idx, rec) in records.iter().enumerate() {
+                if let Err(err) = rec.validate(tbl_name, schema.columns()) {
+                    return Some(
+                        IceReport::error(
+                            "ICE03",
+                            format!("table '{tbl_name}' record {rec_idx} failed validation: {err}"),
+                        )
+                        .with_table(tbl_name),
+                    );
+                }
+            }
+        }
+    }
+    None
+}
+
+/// ICE99: Verifies that `Directory` parent references contain no cycles.
+///
+/// # Arguments
+///
+/// * `db` - In-memory [`LinkedDatabase`] to inspect.
+///
+/// # Returns
+///
+/// `Some(IceReport)` if a circular directory parent chain exists, otherwise `None`.
+#[must_use]
+pub fn validate_ice99(db: &LinkedDatabase) -> Option<IceReport> {
+    let mut dir_parents: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    for r in db.get_records("Directory") {
+        if let (Some(FieldValue::String(dir)), Some(FieldValue::String(parent))) =
+            (r.get(0), r.get(1))
+        {
+            if !parent.is_empty() && dir != parent {
+                dir_parents.insert(dir.clone(), parent.clone());
+            }
+        }
+    }
+
+    for start in dir_parents.keys() {
+        let mut visited: HashSet<String> = HashSet::new();
+        let mut curr = start;
+        visited.insert(curr.clone());
+
+        while let Some(parent) = dir_parents.get(curr) {
+            if visited.contains(parent) {
+                return Some(
+                    IceReport::error(
+                        "ICE99",
+                        format!(
+                            "circular directory reference detected involving directory '{parent}'"
+                        ),
+                    )
+                    .with_table("Directory"),
+                );
+            }
+            visited.insert(parent.clone());
+            curr = parent;
+        }
+    }
+    None
+}
+
+/// Static specification table for all 26 structural ICE rules.
+const STRUCTURAL_SPECS: &[super::rules::IceRuleSpec] = &[
+    (
+        1,
+        "Verifies that required system and packaging tables exist in the database catalog",
+        validate_ice01,
+        true,
+    ),
+    (
+        3,
+        "Comprehensive table data validation (nullability, string lengths, types)",
+        validate_ice03,
+        true,
+    ),
+    (
+        16,
+        "Verifies ProductName property is defined and non-empty",
+        validate_ice16,
+        false,
+    ),
+    (
+        29,
+        "Validates stream names conform to CFB length limits",
+        validate_ice29,
+        false,
+    ),
+    (
+        35,
+        "Verifies File table entries are not simultaneously compressed and uncompressed",
+        validate_ice35,
+        false,
+    ),
+    (
+        37,
+        "Validates Component and Feature table identifiers",
+        validate_ice37,
+        false,
+    ),
+    (
+        39,
+        "Validates Summary Information stream properties",
+        validate_ice39,
+        false,
+    ),
+    (
+        40,
+        "Validates REINSTALLMODE and ALLUSERS properties",
+        validate_ice40,
+        false,
+    ),
+    (
+        41,
+        "Verifies Class and Extension tables reference valid components",
+        validate_ice41,
+        false,
+    ),
+    (
+        45,
+        "Validates reserved attribute bits are zero across tables",
+        validate_ice45,
+        false,
+    ),
+    (
+        46,
+        "Validates case-insensitive property identifier collisions",
+        validate_ice46,
+        false,
+    ),
+    (
+        48,
+        "Warns against hardcoded drive letters in Directory table",
+        validate_ice48,
+        false,
+    ),
+    (
+        51,
+        "Verifies Font table entries do not specify FontTitle for TTC/TTF",
+        validate_ice51,
+        false,
+    ),
+    (
+        53,
+        "Warns when Registry values overwrite internal Darwin installer state",
+        validate_ice53,
+        false,
+    ),
+    (
+        58,
+        "Verifies Media table entries are within recommended bounds",
+        validate_ice58,
+        false,
+    ),
+    (
+        70,
+        "Validates Registry integer value formatting (`#` prefixes)",
+        validate_ice70,
+        false,
+    ),
+    (
+        71,
+        "Verifies the first Media table entry starts at DiskId 1",
+        validate_ice71,
+        false,
+    ),
+    (
+        73,
+        "Verifies PackageCode and ProductCode do not reuse SDK sample GUIDs",
+        validate_ice73,
+        false,
+    ),
+    (
+        74,
+        "Verifies UpgradeCode property is present and valid",
+        validate_ice74,
+        false,
+    ),
+    (
+        82,
+        "Validates DuplicateFile and MoveFile destination directories",
+        validate_ice82,
+        false,
+    ),
+    (
+        84,
+        "Verifies required standard actions are present in execute/UI sequences",
+        validate_ice84,
+        false,
+    ),
+    (
+        87,
+        "Validates read-only system properties are not authored in Property table",
+        validate_ice87,
+        false,
+    ),
+    (
+        92,
+        "Verifies components without GUIDs are not also marked permanent",
+        validate_ice92,
+        false,
+    ),
+    (
+        93,
+        "Verifies custom actions do not collide with standard action names",
+        validate_ice93,
+        false,
+    ),
+    (
+        95,
+        "Validates Billboard control references",
+        validate_ice95,
+        false,
+    ),
+    (
+        99,
+        "Validates Directory table has no circular references",
+        validate_ice99,
+        true,
+    ),
+];
+
+/// Returns all 26 structural, syntax, naming, and metadata [`super::StandardIceRule`] definitions.
+///
+/// # Returns
+///
+/// Registered structural [`super::StandardIceRule`] list.
+#[must_use]
+pub fn rules() -> Vec<super::StandardIceRule> {
+    super::StandardIceRule::from_specs(STRUCTURAL_SPECS)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1100,7 +1380,6 @@ mod tests {
             let db_illegal = make_test_db(
                 "Icon",
                 vec![Record::with_fields(vec![FieldValue::String(
-                    #[allow(clippy::inefficient_to_string)]
                     bad.to_string(),
                 )])],
             );
@@ -1158,7 +1437,6 @@ mod tests {
                     FieldValue::Short(1),
                     FieldValue::Short(1),
                     FieldValue::Null,
-                    #[allow(clippy::inefficient_to_string)]
                     FieldValue::String(bad.to_string()),
                 ])],
             );
@@ -1166,8 +1444,8 @@ mod tests {
         }
     }
 
+    /// Tests `ICE37` standard directory property and `SetDirectory` scheduling validation.
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn test_ice37_standard_directory_properties() {
         let db_good = make_test_db(
             "Property",
@@ -1190,7 +1468,6 @@ mod tests {
         );
         assert!(validate_ice37(&db_bad).is_some());
 
-        // Custom Directory matching Property without SetDirectory -> Warning
         let mut db_dir_prop = LinkedDatabase::default();
         db_dir_prop.add_record(
             "Directory",
@@ -1216,10 +1493,8 @@ mod tests {
                 FieldValue::String("data".to_string()),
             ]),
         );
-        let warn_report = validate_ice37(&db_dir_prop);
-        assert!(warn_report.is_some());
+        assert!(validate_ice37(&db_dir_prop).is_some());
 
-        // With Type 51 SetDirectory scheduled after CostInitialize -> None
         db_dir_prop.add_record(
             "CustomAction",
             Record::with_fields(vec![
@@ -1242,30 +1517,20 @@ mod tests {
             "CustomAction",
             Record::with_fields(vec![FieldValue::Short(1)]),
         );
-        db_dir_prop.add_record(
-            "InstallExecuteSequence",
-            Record::with_fields(vec![
-                FieldValue::String("CostInitialize".to_string()),
-                FieldValue::Null,
-                FieldValue::Short(800),
-            ]),
-        );
-        db_dir_prop.add_record(
-            "InstallExecuteSequence",
-            Record::with_fields(vec![
-                FieldValue::String("Other_Action".to_string()),
-                FieldValue::Null,
-                FieldValue::Short(700),
-            ]),
-        );
-        db_dir_prop.add_record(
-            "InstallExecuteSequence",
-            Record::with_fields(vec![
-                FieldValue::String("Set_DATAFOLDER".to_string()),
-                FieldValue::Null,
-                FieldValue::Short(700), // Before CostInitialize
-            ]),
-        );
+        for (act, seq) in [
+            ("CostInitialize", 800),
+            ("Other_Action", 700),
+            ("Set_DATAFOLDER", 700),
+        ] {
+            db_dir_prop.add_record(
+                "InstallExecuteSequence",
+                Record::with_fields(vec![
+                    FieldValue::String(act.to_string()),
+                    FieldValue::Null,
+                    FieldValue::Short(seq),
+                ]),
+            );
+        }
         db_dir_prop.add_record(
             "InstallExecuteSequence",
             Record::with_fields(vec![FieldValue::Short(1)]),
@@ -1277,7 +1542,7 @@ mod tests {
             Record::with_fields(vec![
                 FieldValue::String("Set_DATAFOLDER".to_string()),
                 FieldValue::Null,
-                FieldValue::Short(850), // After CostInitialize
+                FieldValue::Short(850),
             ]),
         );
         assert!(validate_ice37(&db_dir_prop).is_none());
@@ -1350,7 +1615,6 @@ mod tests {
             let db_bad_syntax = make_test_db(
                 "MIME",
                 vec![Record::with_fields(vec![
-                    #[allow(clippy::inefficient_to_string)]
                     FieldValue::String(bad.to_string()),
                     FieldValue::String("txt".to_string()),
                 ])],
@@ -1461,7 +1725,6 @@ mod tests {
                 vec![Record::with_fields(vec![
                     FieldValue::String("F1".to_string()),
                     FieldValue::String("C1".to_string()),
-                    #[allow(clippy::inefficient_to_string)]
                     FieldValue::String(bad.to_string()),
                 ])],
             );

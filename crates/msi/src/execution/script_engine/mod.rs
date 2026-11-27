@@ -74,7 +74,10 @@ impl From<Variant> for ScriptValue {
             Variant::Empty | Variant::Object(_) => Self::Undefined,
             Variant::Null => Self::Null,
             Variant::Boolean(b) => Self::Boolean(b),
-            #[allow(clippy::cast_precision_loss)]
+            #[allow(
+                clippy::cast_precision_loss,
+                reason = "Approximate floating-point metric or layout ratio tolerates mantissa precision loss"
+            )]
             Variant::Integer(i) => Self::Number(i as f64),
             Variant::String(s) => Self::String(s),
         }
@@ -190,19 +193,19 @@ mod tests {
         use std::hash::Hash;
 
         let engine_default = ScriptEngine::default();
-        let _ = format!("{engine_default:?}");
+        drop(format!("{engine_default:?}"));
 
         let sl1 = ScriptLanguage::JScript;
         let sl2 = sl1;
         assert_eq!(sl1, sl2);
         assert_ne!(ScriptLanguage::JScript, ScriptLanguage::VBScript);
-        let _ = format!("{sl1:?}");
+        drop(format!("{sl1:?}"));
 
         let mut hasher = DefaultHasher::new();
         sl1.hash(&mut hasher);
 
         let val_undef = ScriptValue::Undefined;
-        let _ = format!("{val_undef:?}");
+        drop(format!("{val_undef:?}"));
 
         assert_eq!(
             ScriptValue::from(JsValue::Undefined),

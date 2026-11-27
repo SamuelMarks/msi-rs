@@ -74,7 +74,7 @@ pub fn provide_component_with_store(
         "/path/to/installed_component.dll".to_string()
     };
 
-    let _ = store.register_component_client(component_code, product_code, Some(&resolved_path))?;
+    store.register_component_client(component_code, product_code, Some(&resolved_path))?;
     Ok(resolved_path)
 }
 
@@ -120,12 +120,14 @@ pub fn provide_feature(product_code: &str, feature_id: &str) -> Result<()> {
 ///
 /// # Errors
 ///
-/// Returns [`MsiError::ActionExecutionError`] if `descriptor` is shorter than 20 characters.
+/// Returns [`MsiError::ActionExecution`] if `descriptor` is shorter than 20 characters, or
+/// [`MsiError::InvalidArgument`] if resolved product/component identifiers are empty.
 pub fn resolve_darwin_descriptor(descriptor: &str) -> Result<String> {
     if descriptor.len() < 20 {
-        return Err(MsiError::ActionExecutionError(
-            "Invalid Darwin descriptor".to_string(),
-        ));
+        return Err(MsiError::ActionExecution {
+            action: "MsiGetShortcutTarget".to_string(),
+            reason: "Invalid Darwin descriptor".to_string(),
+        });
     }
 
     if let Some((prod_feat, comp)) = descriptor.split_once('>') {
@@ -148,21 +150,21 @@ mod tests {
     #[test]
     fn test_provide_component() -> Result<()> {
         let path = provide_component("PROD-1", "Feat", "COMP-1")?;
-        assert_eq!(path, "/path/to/installed_component.dll");
+        crate::check_eq!(path, "/path/to/installed_component.dll");
 
         let path2 = provide_component("PROD-1", "FaultIn", "COMP-1")?;
-        assert_eq!(path2, "/path/to/faulted_in_component.dll");
+        crate::check_eq!(path2, "/path/to/faulted_in_component.dll");
 
         let mut store = RegistryStore::default();
         store.register_component_client("COMP-CUSTOM", "PROD-1", Some("/custom/bin/app"))?;
         let cached = provide_component_with_store(&mut store, "PROD-1", "Feat", "COMP-CUSTOM")?;
-        assert_eq!(cached, "/custom/bin/app");
+        crate::check_eq!(cached, "/custom/bin/app");
         store.register_component_client("COMP-EMPTY", "PROD-1", None)?;
         let fallback = provide_component_with_store(&mut store, "PROD-1", "Feat", "COMP-EMPTY")?;
-        assert_eq!(fallback, "/path/to/installed_component.dll");
+        crate::check_eq!(fallback, "/path/to/installed_component.dll");
 
-        assert!(provide_component("", "Feat", "COMP-1").is_err());
-        assert!(provide_component("PROD-1", "Feat", "").is_err());
+        crate::check!(provide_component("", "Feat", "COMP-1").is_err());
+        crate::check!(provide_component("PROD-1", "Feat", "").is_err());
         Ok(())
     }
 
@@ -178,16 +180,16 @@ mod tests {
     #[test]
     fn test_resolve_darwin_descriptor() -> Result<()> {
         let res = resolve_darwin_descriptor("12345678901234567890_MyDescriptor")?;
-        assert_eq!(res, "/path/from/darwin_descriptor.exe");
+        crate::check_eq!(res, "/path/from/darwin_descriptor.exe");
 
         let structured = resolve_darwin_descriptor("12345678901234567890[FaultIn]>COMP-99")?;
-        assert_eq!(structured, "/path/to/faulted_in_component.dll");
+        crate::check_eq!(structured, "/path/to/faulted_in_component.dll");
 
         let structured_no_feat = resolve_darwin_descriptor("12345678901234567890>COMP-99")?;
-        assert_eq!(structured_no_feat, "/path/to/installed_component.dll");
+        crate::check_eq!(structured_no_feat, "/path/to/installed_component.dll");
 
         let err = resolve_darwin_descriptor("short").err().unwrap_or_default();
-        assert!(err.to_string().contains("Invalid"));
+        crate::check!(err.to_string().contains("Invalid"));
         Ok(())
     }
 }

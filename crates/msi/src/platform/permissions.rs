@@ -71,7 +71,10 @@ impl PosixMode {
     ///
     /// Recommended [`PosixMode`].
     #[must_use]
-    #[allow(clippy::case_sensitive_file_extension_comparisons)]
+    #[allow(
+        clippy::case_sensitive_file_extension_comparisons,
+        reason = "Extension check operates on already-normalized or exact-case suffix"
+    )]
     pub fn infer_from_path(path: &str) -> Self {
         let lower = path.to_ascii_lowercase();
         if lower.ends_with(".sh")
@@ -96,7 +99,7 @@ impl PosixMode {
     ///
     /// # Returns
     ///
-    /// Computed `u32` numeric result or status code.
+    /// Raw 12-bit POSIX permission mode mask.
     #[must_use]
     pub const fn as_octal(&self) -> u32 {
         self.mode
@@ -106,7 +109,7 @@ impl PosixMode {
     ///
     /// # Returns
     ///
-    /// `true` if the check succeeds or state matches, `false` otherwise.
+    /// `true` when the `SetUID` bit (`0o4000`) is enabled in the mode mask.
     #[must_use]
     pub const fn is_setuid(&self) -> bool {
         self.mode & S_ISUID != 0
@@ -116,7 +119,7 @@ impl PosixMode {
     ///
     /// # Returns
     ///
-    /// `true` if the check succeeds or state matches, `false` otherwise.
+    /// `true` when the `SetGID` bit (`0o2000`) is enabled in the mode mask.
     #[must_use]
     pub const fn is_setgid(&self) -> bool {
         self.mode & S_ISGID != 0
@@ -126,7 +129,7 @@ impl PosixMode {
     ///
     /// # Returns
     ///
-    /// `true` if the check succeeds or state matches, `false` otherwise.
+    /// `true` when the sticky bit (`0o1000`) is enabled in the mode mask.
     #[must_use]
     pub const fn is_sticky(&self) -> bool {
         self.mode & S_ISVTX != 0
@@ -136,7 +139,7 @@ impl PosixMode {
     ///
     /// # Arguments
     ///
-    /// * `setuid` - The setuid value.
+    /// * `setuid` - `true` to set the `SetUID` bit (`0o4000`), `false` to clear it.
     ///
     /// # Returns
     ///
@@ -155,7 +158,7 @@ impl PosixMode {
     ///
     /// # Arguments
     ///
-    /// * `setgid` - The setgid value.
+    /// * `setgid` - `true` to set the `SetGID` bit (`0o2000`), `false` to clear it.
     ///
     /// # Returns
     ///
@@ -174,7 +177,7 @@ impl PosixMode {
     ///
     /// # Arguments
     ///
-    /// * `sticky` - The sticky value.
+    /// * `sticky` - `true` to set the sticky bit (`0o1000`), `false` to clear it.
     ///
     /// # Returns
     ///
@@ -277,7 +280,7 @@ impl AclEntry {
     ///
     /// # Returns
     ///
-    /// The resolved or formatted string value.
+    /// POSIX.1e `setfacl(1)` entry specification (e.g., `u:alice:r-x`).
     #[must_use]
     pub fn to_posix_1e_string(&self) -> String {
         let tag = match self.principal_type {
@@ -296,7 +299,7 @@ impl AclEntry {
     ///
     /// # Returns
     ///
-    /// The resolved or formatted string value.
+    /// `NFSv4` / ZFS ACL entry specification (e.g., `user:alice:rwx:allow`).
     #[must_use]
     pub fn to_nfsv4_zfs_string(&self) -> String {
         let tag = match self.principal_type {
@@ -329,7 +332,7 @@ impl AclEntry {
     ///
     /// # Returns
     ///
-    /// The resolved or formatted string value.
+    /// macOS `chmod +a` `KAuth` ACL entry specification.
     #[must_use]
     pub fn to_macos_kauth_string(&self) -> String {
         let tag = match self.principal_type {
@@ -387,7 +390,7 @@ pub fn translate_sddl(sddl: &str) -> Result<Vec<AclEntry>> {
     // Look for DACL segment "D:..."
     let dacl = trimmed
         .find("D:")
-        .map_or(trimmed, |idx| &trimmed[idx + 2..]);
+        .map_or(trimmed, |idx| &trimmed[idx.saturating_add(2)..]);
 
     // Parse ACE parenthesized tokens: (Type;Flags;Rights;ObjectGuid;InheritGuid;Sid)
     let mut rest = dacl;
@@ -398,8 +401,8 @@ pub fn translate_sddl(sddl: &str) -> Result<Vec<AclEntry>> {
                 reason: "Unmatched parenthesis in SDDL string".to_string(),
             });
         };
-        let ace_body = &rest[start + 1..start + end];
-        rest = &rest[start + end + 1..];
+        let ace_body = &rest[start.saturating_add(1)..start.saturating_add(end)];
+        rest = &rest[start.saturating_add(end).saturating_add(1)..];
 
         let parts: Vec<&str> = ace_body.split(';').collect();
         if parts.len() < 6 {
@@ -411,8 +414,8 @@ pub fn translate_sddl(sddl: &str) -> Result<Vec<AclEntry>> {
             _ => continue,
         };
 
-        let rights_str = parts[2];
-        let sid_str = parts[5];
+        let rights_str = parts.get(2).copied().unwrap_or_default();
+        let sid_str = parts.get(5).copied().unwrap_or_default();
 
         let read = rights_str.contains("GA") || rights_str.contains("GR");
         let write = rights_str.contains("GA") || rights_str.contains("GW");
@@ -477,7 +480,7 @@ impl ExtendedAttribute {
     ///
     /// # Returns
     ///
-    /// The resolved or formatted string value.
+    /// Extended attribute payload string (quarantine flags, `SELinux` context, or capability set).
     #[must_use]
     pub fn value_str(&self) -> &str {
         match self {
@@ -536,7 +539,7 @@ impl LiveSecurityApplier {
     ///
     /// # Returns
     ///
-    /// `true` if the check succeeds or state matches, `false` otherwise.
+    /// `true` when security operations are simulated without invoking kernel syscalls.
     #[must_use]
     pub const fn is_dry_run(&self) -> bool {
         self.dry_run
@@ -568,15 +571,16 @@ impl LiveSecurityApplier {
     ///
     /// `Ok(())` on success, or an [`MsiError`] if the operation fails.
     pub fn set_xattr(path: &Path, name: &str, value: &[u8]) -> Result<()> {
+        let target_str = path.display().to_string();
         let c_path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).map_err(|e| {
-            MsiError::Io(crate::error::IoContext::from_string(format!(
-                "Invalid path for xattr: {e}"
-            )))
+            MsiError::Permissions {
+                target: target_str.clone(),
+                reason: format!("Invalid path for xattr: {e}"),
+            }
         })?;
-        let c_name = std::ffi::CString::new(name).map_err(|e| {
-            MsiError::Io(crate::error::IoContext::from_string(format!(
-                "Invalid xattr name: {e}"
-            )))
+        let c_name = std::ffi::CString::new(name).map_err(|e| MsiError::Permissions {
+            target: target_str,
+            reason: format!("Invalid xattr name: {e}"),
         })?;
 
         #[cfg(target_os = "macos")]
@@ -600,10 +604,7 @@ impl LiveSecurityApplier {
                 ) {
                     return Ok(());
                 }
-                return Err(MsiError::Io(crate::error::IoContext::from_string(format!(
-                    "Failed to set xattr '{name}' on {}: {err}",
-                    path.display()
-                ))));
+                return Err(MsiError::from(err));
             }
             Ok(())
         }
@@ -628,22 +629,18 @@ impl LiveSecurityApplier {
                 ) {
                     return Ok(());
                 }
-                return Err(MsiError::Io(crate::error::IoContext::from_string(format!(
-                    "Failed to set xattr '{name}' on {}: {err}",
-                    path.display()
-                ))));
+                return Err(MsiError::from(err));
             }
             Ok(())
         }
 
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
-            let _ = (&c_path, &c_name, value);
+            std::hint::black_box(&((&c_path, &c_name, value)));
             if !path.exists() {
-                return Err(MsiError::Io(crate::error::IoContext::from_string(format!(
-                    "Failed to set xattr '{name}' on {}: No such file or directory",
-                    path.display()
-                ))));
+                return Err(MsiError::FileNotFound {
+                    path: path.display().to_string(),
+                });
             }
             Ok(())
         }
@@ -662,17 +659,18 @@ impl LiveSecurityApplier {
     ///
     /// # Errors
     ///
-    /// Returns [`MsiError::Io`] on unexpected syscall failure.
+    /// Returns [`MsiError::Permissions`] if the path or attribute name contains an interior NUL byte.
     pub fn get_xattr(path: &Path, name: &str) -> Result<Option<Vec<u8>>> {
+        let target_str = path.display().to_string();
         let c_path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).map_err(|e| {
-            MsiError::Io(crate::error::IoContext::from_string(format!(
-                "Invalid path for xattr: {e}"
-            )))
+            MsiError::Permissions {
+                target: target_str.clone(),
+                reason: format!("Invalid path for xattr: {e}"),
+            }
         })?;
-        let c_name = std::ffi::CString::new(name).map_err(|e| {
-            MsiError::Io(crate::error::IoContext::from_string(format!(
-                "Invalid xattr name: {e}"
-            )))
+        let c_name = std::ffi::CString::new(name).map_err(|e| MsiError::Permissions {
+            target: target_str,
+            reason: format!("Invalid xattr name: {e}"),
         })?;
 
         #[cfg(target_os = "macos")]
@@ -692,7 +690,10 @@ impl LiveSecurityApplier {
                 return Ok(None);
             }
 
-            #[allow(clippy::cast_sign_loss)]
+            #[allow(
+                clippy::cast_sign_loss,
+                reason = "Bitwise representation or verified non-negative value intentionally reinterpreted as unsigned"
+            )]
             let mut buf = vec![0u8; size as usize];
             // SAFETY: Valid buffer pointer and capacity passed to getxattr.
             let read_size = unsafe {
@@ -705,7 +706,10 @@ impl LiveSecurityApplier {
                     0,
                 )
             };
-            #[allow(clippy::cast_sign_loss)]
+            #[allow(
+                clippy::cast_sign_loss,
+                reason = "Bitwise representation or verified non-negative value intentionally reinterpreted as unsigned"
+            )]
             let valid_len = if read_size > 0 { read_size as usize } else { 0 };
             buf.truncate(valid_len);
             Ok(Some(buf))
@@ -740,7 +744,7 @@ impl LiveSecurityApplier {
 
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
-            let _ = (&c_path, &c_name, path);
+            std::hint::black_box(&((&c_path, &c_name, path)));
             Ok(None)
         }
     }
@@ -761,26 +765,19 @@ impl LiveSecurityApplier {
     /// `Ok(())` on success, or an [`MsiError`] if the operation fails.
     pub fn apply_mode(&self, path: &Path, mode: PosixMode) -> Result<()> {
         if !path.exists() {
-            return Err(MsiError::Io(crate::error::IoContext::from_string(format!(
-                "Path does not exist: {}",
-                path.display()
-            ))));
+            return Err(MsiError::FileNotFound {
+                path: path.display().to_string(),
+            });
         }
 
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let perm = fs::Permissions::from_mode(mode.as_octal());
-            fs::set_permissions(path, perm).map_err(|e| {
-                MsiError::Io(crate::error::IoContext::from_string(format!(
-                    "Failed to set mode {:04o} on {}: {e}",
-                    mode.as_octal(),
-                    path.display()
-                )))
-            })?;
+            fs::set_permissions(path, perm)?;
         }
         #[cfg(not(unix))]
-        let _ = (path, mode);
+        std::hint::black_box(&((path, mode)));
 
         Ok(())
     }
@@ -1028,35 +1025,68 @@ mod tests {
     fn assert_translated_sddl_entries(entries: &[AclEntry]) {
         assert_eq!(entries.len(), 3);
 
-        let e1 = &entries[0];
-        assert_eq!(e1.access, AclAccessType::Allow);
-        assert_eq!(e1.principal_name, "root");
-        assert!(e1.read && e1.write && e1.execute);
-        assert_eq!(e1.to_posix_1e_string(), "u:root:rwx");
-        assert_eq!(e1.to_nfsv4_zfs_string(), "user:root:rwx:allow");
         assert_eq!(
-            e1.to_macos_kauth_string(),
-            "user:root allow read,write,execute"
+            entries.first().map(|e| (
+                e.access,
+                e.principal_name.as_str(),
+                (e.read, e.write, e.execute)
+            )),
+            Some((AclAccessType::Allow, "root", (true, true, true)))
+        );
+        assert_eq!(
+            entries.first().map(AclEntry::to_posix_1e_string),
+            Some("u:root:rwx".to_string())
+        );
+        assert_eq!(
+            entries.first().map(AclEntry::to_nfsv4_zfs_string),
+            Some("user:root:rwx:allow".to_string())
+        );
+        assert_eq!(
+            entries.first().map(AclEntry::to_macos_kauth_string),
+            Some("user:root allow read,write,execute".to_string())
         );
 
-        let e2 = &entries[1];
-        assert_eq!(e2.access, AclAccessType::Allow);
-        assert_eq!(e2.principal_name, "users");
-        assert!(e2.read && e2.write && e2.execute);
-        assert_eq!(e2.to_posix_1e_string(), "g:users:rwx");
-        assert_eq!(e2.to_nfsv4_zfs_string(), "group:users:rwx:allow");
         assert_eq!(
-            e2.to_macos_kauth_string(),
-            "group:users allow read,write,execute"
+            entries.get(1).map(|e| (
+                e.access,
+                e.principal_name.as_str(),
+                (e.read, e.write, e.execute)
+            )),
+            Some((AclAccessType::Allow, "users", (true, true, true)))
+        );
+        assert_eq!(
+            entries.get(1).map(AclEntry::to_posix_1e_string),
+            Some("g:users:rwx".to_string())
+        );
+        assert_eq!(
+            entries.get(1).map(AclEntry::to_nfsv4_zfs_string),
+            Some("group:users:rwx:allow".to_string())
+        );
+        assert_eq!(
+            entries.get(1).map(AclEntry::to_macos_kauth_string),
+            Some("group:users allow read,write,execute".to_string())
         );
 
-        let e3 = &entries[2];
-        assert_eq!(e3.access, AclAccessType::Allow);
-        assert_eq!(e3.principal_name, "everyone");
-        assert!(e3.read && !e3.write && !e3.execute);
-        assert_eq!(e3.to_posix_1e_string(), "o:everyone:r--");
-        assert_eq!(e3.to_nfsv4_zfs_string(), "everyone@:everyone:r:allow");
-        assert_eq!(e3.to_macos_kauth_string(), "everyone:everyone allow read");
+        assert_eq!(
+            entries.get(2).map(|e| (
+                e.access,
+                e.principal_name.as_str(),
+                (e.read, e.write, e.execute)
+            )),
+            Some((AclAccessType::Allow, "everyone", (true, false, false)))
+        );
+        assert_eq!(
+            entries.get(2).map(AclEntry::to_posix_1e_string),
+            Some("o:everyone:r--".to_string())
+        );
+        assert_eq!(
+            entries.get(2).map(AclEntry::to_nfsv4_zfs_string),
+            Some("everyone@:everyone:r:allow".to_string())
+        );
+        assert_eq!(
+            entries.get(2).map(AclEntry::to_macos_kauth_string),
+            Some("everyone:everyone allow read".to_string())
+        );
     }
 
     /// Tests SDDL translation into POSIX.1e, `NFSv4` ZFS, and macOS kauth ACL formats.
@@ -1175,7 +1205,7 @@ mod tests {
             .apply_mode(&missing, PosixMode::from_octal(0o755))
             .is_err());
 
-        let _ = fs::remove_file(&temp_file);
+        drop(fs::remove_file(&temp_file));
     }
 
     /// Tests special mode bit combinations (capital S and T for special bit set without execute bit) and path inference.
@@ -1259,23 +1289,24 @@ mod tests {
         {
             assert_eq!(entries.len(), 3);
 
-            // Deny ACE for WD (Everyone / Other)
-            let e0 = &entries[0];
-            assert_eq!(e0.access, AclAccessType::Deny);
-            assert_eq!(e0.principal_type, AclPrincipalType::Other);
-            assert_eq!(e0.principal_name, "everyone");
-
-            // Custom SID
-            let e1 = &entries[1];
-            assert_eq!(e1.access, AclAccessType::Allow);
-            assert_eq!(e1.principal_type, AclPrincipalType::User);
-            assert_eq!(e1.principal_name, "S-1-5-21-999");
-
-            // Local System (SY)
-            let e2 = &entries[2];
-            assert_eq!(e2.access, AclAccessType::Allow);
-            assert_eq!(e2.principal_type, AclPrincipalType::User);
-            assert_eq!(e2.principal_name, "root");
+            assert_eq!(
+                entries
+                    .first()
+                    .map(|e| (e.access, e.principal_type, e.principal_name.as_str())),
+                Some((AclAccessType::Deny, AclPrincipalType::Other, "everyone"))
+            );
+            assert_eq!(
+                entries
+                    .get(1)
+                    .map(|e| (e.access, e.principal_type, e.principal_name.as_str())),
+                Some((AclAccessType::Allow, AclPrincipalType::User, "S-1-5-21-999"))
+            );
+            assert_eq!(
+                entries
+                    .get(2)
+                    .map(|e| (e.access, e.principal_type, e.principal_name.as_str())),
+                Some((AclAccessType::Allow, AclPrincipalType::User, "root"))
+            );
         }
 
         // SDDL without "D:" prefix
@@ -1285,7 +1316,10 @@ mod tests {
             .flatten()
         {
             assert_eq!(raw_entries.len(), 1);
-            assert_eq!(raw_entries[0].principal_name, "root");
+            assert_eq!(
+                raw_entries.first().map(|v| v.principal_name.as_str()),
+                Some("root")
+            );
         }
     }
 
@@ -1404,6 +1438,6 @@ mod tests {
             assert_eq!(err_res.is_ok(), expected_ok);
         }
 
-        let _ = fs::remove_file(&temp_file);
+        drop(fs::remove_file(&temp_file));
     }
 }

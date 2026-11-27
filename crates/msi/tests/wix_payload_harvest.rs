@@ -104,47 +104,48 @@ echo app",
     )?;
 
     // Verify 100% byte-for-byte reproducibility
-    assert_eq!(
-        xml1, xml2,
+    msi::check_eq!(
+        xml1,
+        xml2,
         "Harvester output must be deterministic and identical"
     );
 
     // Verify exclusions
-    assert!(
+    msi::check!(
         !xml1.contains("debug.pdb"),
         "pdb extension must be excluded"
     );
-    assert!(!xml1.contains("app.log"), "log pattern must be excluded");
+    msi::check!(!xml1.contains("app.log"), "log pattern must be excluded");
 
     // Verify included core files
-    assert!(xml1.contains("app.sh"), "bin/app.sh must be included");
-    assert!(xml1.contains("helper.py"), "lib/helper.py must be included");
+    msi::check!(xml1.contains("app.sh"), "bin/app.sh must be included");
+    msi::check!(xml1.contains("helper.py"), "lib/helper.py must be included");
 
     // Verify disk assignments
-    assert!(
+    msi::check!(
         xml1.contains(r#"DiskId="2""#),
         "cache/runtimes must map to DiskId 2"
     );
-    assert!(
+    msi::check!(
         xml1.contains(r#"DiskId="3""#),
         "cache/databases must map to DiskId 3"
     );
-    assert!(
+    msi::check!(
         xml1.contains(r#"DiskId="4""#),
         "cache/codebase must map to DiskId 4"
     );
 
     // Verify secondary group isolation
-    assert!(
+    msi::check!(
         xml1.contains(r#"<ComponentGroup Id="LibscriptOfflineCacheComponents">"#),
         "Secondary component group must be declared"
     );
-    assert!(
+    msi::check!(
         xml1.contains(r#"<ComponentGroup Id="LibscriptHarvestedComponents">"#),
         "Primary component group must be declared"
     );
 
-    let _ = fs::remove_dir_all(&temp_dir);
+    drop(fs::remove_dir_all(&temp_dir));
     Ok(())
 }
 
@@ -163,7 +164,7 @@ fn test_harvest_payload_end_to_end_linking() -> Result<()> {
 
     let f1 = write_test_file(&repo_dir, "core.bin", b"CORE_BINARY_DATA")?;
     let f2 = write_test_file(&repo_dir, "config/app.conf", b"APP_CONFIGURATION")?;
-    let _ = write_test_file(&repo_dir, "temp.tmp", b"TEMP_DATA")?;
+    write_test_file(&repo_dir, "temp.tmp", b"TEMP_DATA")?;
 
     let mut harvester = Harvester::new();
     harvester.add_filter_pattern("*.tmp");
@@ -179,12 +180,12 @@ fn test_harvest_payload_end_to_end_linking() -> Result<()> {
     };
 
     let result = harvester.harvest_payload(&repo_dir, &options)?;
-    assert_eq!(result.file_count, 2);
-    assert!(manifest_file.exists());
-    assert!(fragment_file.exists());
-    assert!(out_dir.join("core.bin").exists());
-    assert!(out_dir.join("config/app.conf").exists());
-    assert!(!out_dir.join("temp.tmp").exists());
+    msi::check_eq!(result.file_count, 2);
+    msi::check!(manifest_file.exists());
+    msi::check!(fragment_file.exists());
+    msi::check!(out_dir.join("core.bin").exists());
+    msi::check!(out_dir.join("config/app.conf").exists());
+    msi::check!(!out_dir.join("temp.tmp").exists());
 
     // Author Product.wxs referencing the harvested fragment
     let product_wxs = temp_dir.join("Product.wxs");
@@ -217,21 +218,21 @@ fn test_harvest_payload_end_to_end_linking() -> Result<()> {
     };
 
     let generated_msi = build_opts.execute()?;
-    assert!(generated_msi.exists());
+    msi::check!(generated_msi.exists());
 
     let pkg = Package::open(&out_msi)?;
-    assert_eq!(pkg.metadata().product_name(), "HarvestedApp");
+    msi::check_eq!(pkg.metadata().product_name(), "HarvestedApp");
 
     let db = pkg.database();
     let comp_records = db.get_records("Component");
-    assert_eq!(comp_records.len(), 2);
+    msi::check_eq!(comp_records.len(), 2);
 
     let file_records = db.get_records("File");
-    assert_eq!(file_records.len(), 2);
+    msi::check_eq!(file_records.len(), 2);
 
-    let _ = fs::remove_dir_all(&temp_dir);
-    let _ = f1;
-    let _ = f2;
+    drop(fs::remove_dir_all(&temp_dir));
+    std::hint::black_box(f1);
+    std::hint::black_box(f2);
     Ok(())
 }
 
@@ -257,15 +258,15 @@ fn test_harvest_automatic_split_size_media_disks() -> Result<()> {
 
     let xml = harvester.harvest_directory(&repo_dir, "VolComponents", "INSTALLFOLDER")?;
 
-    assert!(
+    msi::check!(
         xml.contains(r#"DiskId="2""#),
         "Second volume must be assigned DiskId 2"
     );
-    assert!(
+    msi::check!(
         xml.contains(r#"DiskId="3""#),
         "Third volume must be assigned DiskId 3"
     );
 
-    let _ = fs::remove_dir_all(&temp_dir);
+    drop(fs::remove_dir_all(&temp_dir));
     Ok(())
 }

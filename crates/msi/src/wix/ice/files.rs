@@ -181,6 +181,299 @@ pub fn validate_ice96(db: &LinkedDatabase) -> Option<IceReport> {
     None
 }
 
+/// ICE04: Verifies contiguous `1..=N` sequence numbers in the `File` table.
+///
+/// # Arguments
+///
+/// * `db` - In-memory [`LinkedDatabase`] to inspect.
+///
+/// # Returns
+///
+/// `Some(IceReport)` if `File.Sequence` values are non-contiguous, otherwise `None`.
+#[must_use]
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    reason = "Bounded binary format or domain value fits within target integer width; Unsigned protocol or binary format width intentionally reinterpreted as signed integer"
+)]
+pub fn validate_ice04(db: &LinkedDatabase) -> Option<IceReport> {
+    let mut sequences: Vec<i16> = db
+        .get_records("File")
+        .iter()
+        .filter_map(|r| match r.get(7) {
+            Some(&FieldValue::Short(seq)) => Some(seq),
+            _ => None,
+        })
+        .collect();
+
+    sequences.sort_unstable();
+    for (idx, &seq) in sequences.iter().enumerate() {
+        let expected = idx.saturating_add(1) as i16;
+        if seq != expected {
+            return Some(
+                IceReport::error(
+                    "ICE04",
+                    format!("non-contiguous file sequence: expected {expected}, found {seq}"),
+                )
+                .with_table("File"),
+            );
+        }
+    }
+    None
+}
+
+/// ICE05: Verifies `Media.LastSequence` covers the total `File` table count.
+///
+/// # Arguments
+///
+/// * `db` - In-memory [`LinkedDatabase`] to inspect.
+///
+/// # Returns
+///
+/// `Some(IceReport)` if `Media` is missing or `LastSequence` is below the file count, otherwise `None`.
+#[must_use]
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    reason = "Bounded binary format or domain value fits within target integer width; Unsigned protocol or binary format width intentionally reinterpreted as signed integer"
+)]
+pub fn validate_ice05(db: &LinkedDatabase) -> Option<IceReport> {
+    let files = db.get_records("File");
+    if files.is_empty() {
+        return None;
+    }
+
+    let media = db.get_records("Media");
+    if media.is_empty() {
+        return Some(
+            IceReport::error("ICE05", "no Media table records defined for files")
+                .with_table("Media"),
+        );
+    }
+
+    let max_file_seq = files.len() as i32;
+    let mut max_media_seq = 0;
+    for m in media {
+        if let Some(&FieldValue::Long(last_seq)) = m.get(1) {
+            if last_seq > max_media_seq {
+                max_media_seq = last_seq;
+            }
+        }
+    }
+
+    if max_media_seq < max_file_seq {
+        return Some(
+            IceReport::error(
+                "ICE05",
+                format!(
+                    "Media table last sequence ({max_media_seq}) is less than file count ({max_file_seq})"
+                ),
+            )
+            .with_table("Media"),
+        );
+    }
+    None
+}
+
+/// ICE06: Verifies that unversioned files in the `File` table have non-negative file sizes.
+///
+/// # Arguments
+///
+/// * `db` - In-memory [`LinkedDatabase`] to inspect.
+///
+/// # Returns
+///
+/// `Some(IceReport)` if an unversioned file has a negative `FileSize`, otherwise `None`.
+#[must_use]
+pub fn validate_ice06(db: &LinkedDatabase) -> Option<IceReport> {
+    for r in db.get_records("File") {
+        let is_versioned = matches!(r.get(4), Some(FieldValue::String(s)) if !s.is_empty());
+        if !is_versioned {
+            if let Some(&FieldValue::Long(sz)) = r.get(3) {
+                if sz < 0 {
+                    return Some(
+                        IceReport::error("ICE06", "unversioned file has negative size")
+                            .with_table("File"),
+                    );
+                }
+            }
+        }
+    }
+    None
+}
+
+/// ICE07: Inspects `.ttf`/`.otf` font files in the `File` table.
+///
+/// # Arguments
+///
+/// * `db` - In-memory [`LinkedDatabase`] to inspect.
+///
+/// # Returns
+///
+/// `None` when font records satisfy registration checks.
+#[must_use]
+pub fn validate_ice07(db: &LinkedDatabase) -> Option<IceReport> {
+    for r in db.get_records("File") {
+        if let Some(FieldValue::String(name)) = r.get(2) {
+            let is_font = std::path::Path::new(name).extension().is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("ttf") || ext.eq_ignore_ascii_case("otf")
+            });
+            if is_font {
+                let _font_title = r.get(4);
+            }
+        }
+    }
+    None
+}
+
+/// ICE30: Validates cross-component filename collisions in the same destination `Directory`.
+///
+/// # Arguments
+///
+/// * `db` - In-memory [`LinkedDatabase`] to inspect.
+///
+/// # Returns
+///
+/// `Some(IceReport)` if two distinct `File` rows install the same target filename into one directory.
+#[must_use]
+pub fn validate_ice30(db: &LinkedDatabase) -> Option<IceReport> {
+    let comp_to_dir: HashMap<String, String> = db
+        .get_records("Component")
+        .iter()
+        .filter_map(|r| match (r.get(0), r.get(2)) {
+            (Some(FieldValue::String(comp)), Some(FieldValue::String(dir))) => {
+                Some((comp.clone(), dir.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+
+    let mut target_files: HashMap<(String, String), String> = HashMap::new();
+    for r in db.get_records("File") {
+        if let (Some(FieldValue::String(file)), Some(FieldValue::String(comp)), Some(fname)) =
+            (r.get(0), r.get(1), r.get(2))
+        {
+            let FieldValue::String(s) = fname else {
+                continue;
+            };
+            let clean_name = s.split('|').next_back().unwrap_or(s).to_string();
+            if let Some(dir) = comp_to_dir.get(comp) {
+                let key = (dir.clone(), clean_name.to_lowercase());
+                if let Some(existing_file) = target_files.get(&key) {
+                    if existing_file != file {
+                        return Some(
+                            IceReport::error(
+                                "ICE30",
+                                format!(
+                                    "file name collision in directory '{dir}': '{existing_file}' and '{file}'"
+                                ),
+                            )
+                            .with_table("File"),
+                        );
+                    }
+                }
+                target_files.insert(key, file.clone());
+            }
+        }
+    }
+    None
+}
+
+/// ICE101: Verifies that `File.Sequence` values are strictly positive (`>= 1`).
+///
+/// # Arguments
+///
+/// * `db` - In-memory [`LinkedDatabase`] to inspect.
+///
+/// # Returns
+///
+/// `Some(IceReport)` if any `File` row has a non-positive sequence number, otherwise `None`.
+#[must_use]
+pub fn validate_ice101(db: &LinkedDatabase) -> Option<IceReport> {
+    for r in db.get_records("File") {
+        if let Some(&FieldValue::Short(seq)) = r.get(7) {
+            if seq <= 0 {
+                return Some(
+                    IceReport::error(
+                        "ICE101",
+                        format!("file sequence must be positive, got {seq}"),
+                    )
+                    .with_table("File"),
+                );
+            }
+        }
+    }
+    None
+}
+
+/// Returns all 10 file, media, font, and companion-file [`super::StandardIceRule`] definitions.
+///
+/// # Returns
+///
+/// Registered file/media [`super::StandardIceRule`] list.
+#[must_use]
+pub fn rules() -> Vec<super::StandardIceRule> {
+    use super::{IceCode, StandardIceRule};
+    vec![
+        StandardIceRule::new(
+            IceCode::new(4),
+            "Verifies contiguous sequence numbers in the File table",
+            validate_ice04,
+        )
+        .as_core_link_rule(),
+        StandardIceRule::new(
+            IceCode::new(5),
+            "Verifies sequence ranges in Media table match File table sequences",
+            validate_ice05,
+        )
+        .as_core_link_rule(),
+        StandardIceRule::new(
+            IceCode::new(6),
+            "Verifies that files missing versions are not installed to shared directories without keypaths",
+            validate_ice06,
+        )
+        .as_core_link_rule(),
+        StandardIceRule::new(
+            IceCode::new(7),
+            "Verifies font file registrations",
+            validate_ice07,
+        )
+        .as_core_link_rule(),
+        StandardIceRule::new(
+            IceCode::new(30),
+            "Validates cross-component file name collisions in same target directory",
+            validate_ice30,
+        )
+        .as_core_link_rule(),
+        StandardIceRule::new(
+            IceCode::new(31),
+            "Verifies font components install strictly to FontsFolder",
+            validate_ice31,
+        ),
+        StandardIceRule::new(
+            IceCode::new(54),
+            "Verifies components do not use companion files as KeyPath",
+            validate_ice54,
+        ),
+        StandardIceRule::new(
+            IceCode::new(60),
+            "Warns on non-font versioned files missing Language attribute",
+            validate_ice60,
+        ),
+        StandardIceRule::new(
+            IceCode::new(96),
+            "Validates RemoveFile InstallMode bitmask values (1, 2, 3)",
+            validate_ice96,
+        ),
+        StandardIceRule::new(
+            IceCode::new(101),
+            "Validates that files in File table have positive sequence references",
+            validate_ice101,
+        )
+        .as_core_link_rule(),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

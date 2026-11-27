@@ -15,13 +15,14 @@ pub const WIXOBJ_MAGIC: [u8; 4] = *b"WOBJ";
 pub const WIXOBJ_VERSION: u16 = 2;
 
 /// Type of an intermediate section in a `.wixobj` file.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum SectionType {
     /// Top-level Product installation section.
     Product,
     /// Merge Module section.
     Module,
     /// Shared fragment section.
+    #[default]
     Fragment,
     /// Patch creation authoring section.
     PatchCreation,
@@ -34,7 +35,7 @@ impl SectionType {
     ///
     /// # Returns
     ///
-    /// Computed `u8` numeric result or status code.
+    /// Binary `.wixobj` discriminant byte (`1`..=`5`) for this [`SectionType`].
     #[must_use]
     pub const fn to_u8(self) -> u8 {
         match self {
@@ -58,7 +59,7 @@ impl SectionType {
     ///
     /// # Returns
     ///
-    /// `Ok(Self)` on success, or an error if the operation fails.
+    /// Decoded [`SectionType`] variant, or [`MsiError::InvalidWixObject`] if `val` is outside `1..=5`.
     pub fn from_u8(val: u8) -> Result<Self> {
         match val {
             1 => Ok(Self::Product),
@@ -130,7 +131,7 @@ impl SourceSpan {
 }
 
 /// Strongly-typed defined symbol in a `WiX` section (e.g. `Component:MyComp`, `Directory:TARGETDIR`).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Symbol {
     /// Namespace category (e.g. `Component`, `Directory`, `Feature`, `File`).
     pub namespace: String,
@@ -229,7 +230,7 @@ impl Ord for Symbol {
 }
 
 /// Unresolved dependency reference pointer to a target symbol.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Reference {
     /// Namespace category of target symbol.
     pub namespace: String,
@@ -328,7 +329,7 @@ impl Ord for Reference {
 }
 
 /// Intermediate database table within a section.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct IntermediateTable {
     /// Table name (e.g. `Component`, `File`).
     pub name: String,
@@ -365,7 +366,7 @@ impl IntermediateTable {
 }
 
 /// Intermediate compiler section representing a compilation unit.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct IntermediateSection {
     /// Type of this section.
     pub section_type: SectionType,
@@ -495,7 +496,10 @@ impl WixObject {
     ///
     /// Serialized binary byte vector.
     #[must_use]
-    #[allow(clippy::cast_possible_truncation)]
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "Bounded binary format or domain value fits within target integer width"
+    )]
     pub fn serialize(&self) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(&WIXOBJ_MAGIC);
@@ -580,28 +584,29 @@ impl WixObject {
     /// # Errors
     ///
     /// Returns [`MsiError::InvalidWixObject`] if the signature or payload is invalid.
-    #[allow(clippy::too_many_lines)]
     pub fn deserialize(bytes: &[u8]) -> Result<Self> {
         if bytes.len() < 10 {
             return Err(MsiError::InvalidWixObject {
                 reason: "file smaller than header size (10 bytes)".to_string(),
             });
         }
-
-        if bytes[0..4] != WIXOBJ_MAGIC {
+        if bytes.get(0..4).unwrap_or_default() != WIXOBJ_MAGIC {
             return Err(MsiError::InvalidWixObject {
-                reason: format!("invalid magic signature: {:?}", &bytes[0..4]),
+                reason: format!(
+                    "invalid magic signature: {:?}",
+                    bytes.get(0..4).unwrap_or_default()
+                ),
             });
         }
 
-        let version = u16::from_le_bytes([bytes[4], bytes[5]]);
+        let version = crate::error::read_u16_le(bytes, 4);
         if version != 1 && version != WIXOBJ_VERSION {
             return Err(MsiError::InvalidWixObject {
                 reason: format!("unsupported format version: {version}"),
             });
         }
 
-        let section_count = u32::from_le_bytes([bytes[6], bytes[7], bytes[8], bytes[9]]) as usize;
+        let section_count = crate::error::read_u32_le(bytes, 6) as usize;
         let mut cursor = 10;
         let mut sections = Vec::with_capacity(section_count);
 
@@ -611,210 +616,14 @@ impl WixObject {
                     reason: "unexpected end of file reading section header".to_string(),
                 });
             }
+            let sec_type = SectionType::from_u8(bytes.get(cursor).copied().unwrap_or_default())?;
+            cursor = cursor.saturating_add(1);
+            let (id, next_c) = Self::read_opt_string(bytes, cursor)?;
+            cursor = next_c;
 
-            let sec_type = SectionType::from_u8(bytes[cursor])?;
-            cursor += 1;
-
-            let (id, new_cursor) = Self::read_opt_string(bytes, cursor)?;
-            cursor = new_cursor;
-
-            // Symbols
-            if cursor + 4 > bytes.len() {
-                return Err(MsiError::InvalidWixObject {
-                    reason: "truncated symbols count".to_string(),
-                });
-            }
-            let sym_count = u32::from_le_bytes([
-                bytes[cursor],
-                bytes[cursor + 1],
-                bytes[cursor + 2],
-                bytes[cursor + 3],
-            ]) as usize;
-            cursor += 4;
-            let mut symbols = Vec::with_capacity(sym_count);
-            for _ in 0..sym_count {
-                let (ns, c1) = Self::read_string(bytes, cursor)?;
-                let (sym_id, c2) = Self::read_string(bytes, c1)?;
-                if version == 1 {
-                    symbols.push(Symbol::new(ns, sym_id));
-                    cursor = c2;
-                } else {
-                    if c2 + 8 > bytes.len() {
-                        return Err(MsiError::InvalidWixObject {
-                            reason: "truncated symbol span".to_string(),
-                        });
-                    }
-                    let line = u32::from_le_bytes([
-                        bytes[c2],
-                        bytes[c2 + 1],
-                        bytes[c2 + 2],
-                        bytes[c2 + 3],
-                    ]) as usize;
-                    let col = u32::from_le_bytes([
-                        bytes[c2 + 4],
-                        bytes[c2 + 5],
-                        bytes[c2 + 6],
-                        bytes[c2 + 7],
-                    ]) as usize;
-                    symbols.push(Symbol::with_span(ns, sym_id, SourceSpan::new(line, col)));
-                    cursor = c2 + 8;
-                }
-            }
-
-            // References
-            if cursor + 4 > bytes.len() {
-                return Err(MsiError::InvalidWixObject {
-                    reason: "truncated references count".to_string(),
-                });
-            }
-            let ref_count = u32::from_le_bytes([
-                bytes[cursor],
-                bytes[cursor + 1],
-                bytes[cursor + 2],
-                bytes[cursor + 3],
-            ]) as usize;
-            cursor += 4;
-            let mut references = Vec::with_capacity(ref_count);
-            for _ in 0..ref_count {
-                let (ns, c1) = Self::read_string(bytes, cursor)?;
-                let (ref_id, c2) = Self::read_string(bytes, c1)?;
-                if version == 1 {
-                    references.push(Reference::new(ns, ref_id));
-                    cursor = c2;
-                } else {
-                    if c2 + 8 > bytes.len() {
-                        return Err(MsiError::InvalidWixObject {
-                            reason: "truncated reference span".to_string(),
-                        });
-                    }
-                    let line = u32::from_le_bytes([
-                        bytes[c2],
-                        bytes[c2 + 1],
-                        bytes[c2 + 2],
-                        bytes[c2 + 3],
-                    ]) as usize;
-                    let col = u32::from_le_bytes([
-                        bytes[c2 + 4],
-                        bytes[c2 + 5],
-                        bytes[c2 + 6],
-                        bytes[c2 + 7],
-                    ]) as usize;
-                    references.push(Reference::with_span(ns, ref_id, SourceSpan::new(line, col)));
-                    cursor = c2 + 8;
-                }
-            }
-
-            // Tables
-            if cursor + 4 > bytes.len() {
-                return Err(MsiError::InvalidWixObject {
-                    reason: "truncated tables count".to_string(),
-                });
-            }
-            let table_count = u32::from_le_bytes([
-                bytes[cursor],
-                bytes[cursor + 1],
-                bytes[cursor + 2],
-                bytes[cursor + 3],
-            ]) as usize;
-            cursor += 4;
-            let mut tables = Vec::with_capacity(table_count);
-            for _ in 0..table_count {
-                let (tbl_name, c_name) = Self::read_string(bytes, cursor)?;
-                cursor = c_name;
-                if cursor + 4 > bytes.len() {
-                    return Err(MsiError::InvalidWixObject {
-                        reason: "truncated records count".to_string(),
-                    });
-                }
-                let num_records = u32::from_le_bytes([
-                    bytes[cursor],
-                    bytes[cursor + 1],
-                    bytes[cursor + 2],
-                    bytes[cursor + 3],
-                ]) as usize;
-                cursor += 4;
-                let mut tbl = IntermediateTable::new(tbl_name);
-                for _ in 0..num_records {
-                    if cursor + 4 > bytes.len() {
-                        return Err(MsiError::InvalidWixObject {
-                            reason: "truncated field count".to_string(),
-                        });
-                    }
-                    let field_count = u32::from_le_bytes([
-                        bytes[cursor],
-                        bytes[cursor + 1],
-                        bytes[cursor + 2],
-                        bytes[cursor + 3],
-                    ]) as usize;
-                    cursor += 4;
-                    let mut rec = Record::new();
-                    for _ in 0..field_count {
-                        if cursor >= bytes.len() {
-                            return Err(MsiError::InvalidWixObject {
-                                reason: "truncated field type".to_string(),
-                            });
-                        }
-                        let field_type = bytes[cursor];
-                        cursor += 1;
-                        let field = match field_type {
-                            0 => FieldValue::Null,
-                            1 => {
-                                if cursor + 2 > bytes.len() {
-                                    return Err(MsiError::InvalidWixObject {
-                                        reason: "truncated Short field".to_string(),
-                                    });
-                                }
-                                let val = i16::from_le_bytes([bytes[cursor], bytes[cursor + 1]]);
-                                cursor += 2;
-                                FieldValue::Short(val)
-                            }
-                            2 => {
-                                if cursor + 4 > bytes.len() {
-                                    return Err(MsiError::InvalidWixObject {
-                                        reason: "truncated Long field".to_string(),
-                                    });
-                                }
-                                let val = i32::from_le_bytes([
-                                    bytes[cursor],
-                                    bytes[cursor + 1],
-                                    bytes[cursor + 2],
-                                    bytes[cursor + 3],
-                                ]);
-                                cursor += 4;
-                                FieldValue::Long(val)
-                            }
-                            3 => {
-                                let (s, next_c) = Self::read_string(bytes, cursor)?;
-                                cursor = next_c;
-                                FieldValue::String(s)
-                            }
-                            4 => {
-                                if cursor + 4 > bytes.len() {
-                                    return Err(MsiError::InvalidWixObject {
-                                        reason: "truncated Stream field".to_string(),
-                                    });
-                                }
-                                let stream_id = u32::from_le_bytes([
-                                    bytes[cursor],
-                                    bytes[cursor + 1],
-                                    bytes[cursor + 2],
-                                    bytes[cursor + 3],
-                                ]);
-                                cursor += 4;
-                                FieldValue::Stream(StringPoolId::new(stream_id))
-                            }
-                            other => {
-                                return Err(MsiError::InvalidWixObject {
-                                    reason: format!("unknown field type: {other}"),
-                                });
-                            }
-                        };
-                        rec.push(field);
-                    }
-                    tbl.push_record(rec);
-                }
-                tables.push(tbl);
-            }
+            let symbols = Self::deserialize_symbols(bytes, &mut cursor, version)?;
+            let references = Self::deserialize_references(bytes, &mut cursor, version)?;
+            let tables = Self::deserialize_tables(bytes, &mut cursor)?;
 
             sections.push(IntermediateSection {
                 section_type: sec_type,
@@ -828,13 +637,298 @@ impl WixObject {
         Ok(Self { sections })
     }
 
+    /// Decodes a section's [`Symbol`] array from `bytes` starting at `*cursor`.
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - Complete `.wixobj` byte slice.
+    /// * `cursor` - Mutable byte offset into `bytes`.
+    /// * `version` - `.wixobj` format version (`1` or `2`).
+    ///
+    /// # Returns
+    ///
+    /// Decoded [`Symbol`] vector.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MsiError::InvalidWixObject`] if symbol counts, strings, or spans are truncated.
+    fn deserialize_symbols(bytes: &[u8], cursor: &mut usize, version: u16) -> Result<Vec<Symbol>> {
+        if (*cursor).saturating_add(4) > bytes.len() {
+            return Err(MsiError::InvalidWixObject {
+                reason: "truncated symbols count".to_string(),
+            });
+        }
+        let sym_count = u32::from_le_bytes([
+            bytes.get(*cursor).copied().unwrap_or_default(),
+            bytes
+                .get((*cursor).saturating_add(1))
+                .copied()
+                .unwrap_or_default(),
+            bytes
+                .get((*cursor).saturating_add(2))
+                .copied()
+                .unwrap_or_default(),
+            bytes
+                .get((*cursor).saturating_add(3))
+                .copied()
+                .unwrap_or_default(),
+        ]) as usize;
+        *cursor = (*cursor).saturating_add(4);
+        let mut symbols = Vec::with_capacity(sym_count);
+        for _ in 0..sym_count {
+            let (ns, c1) = Self::read_string(bytes, *cursor)?;
+            let (sym_id, c2) = Self::read_string(bytes, c1)?;
+            if version == 1 {
+                symbols.push(Symbol::new(ns, sym_id));
+                *cursor = c2;
+            } else {
+                if c2.saturating_add(8) > bytes.len() {
+                    return Err(MsiError::InvalidWixObject {
+                        reason: "truncated symbol span".to_string(),
+                    });
+                }
+                let line = crate::error::read_u32_le(bytes, c2) as usize;
+                let col = u32::from_le_bytes([
+                    bytes.get(c2.saturating_add(4)).copied().unwrap_or_default(),
+                    bytes.get(c2.saturating_add(5)).copied().unwrap_or_default(),
+                    bytes.get(c2.saturating_add(6)).copied().unwrap_or_default(),
+                    bytes.get(c2.saturating_add(7)).copied().unwrap_or_default(),
+                ]) as usize;
+                symbols.push(Symbol::with_span(ns, sym_id, SourceSpan::new(line, col)));
+                *cursor = c2.saturating_add(8);
+            }
+        }
+        Ok(symbols)
+    }
+
+    /// Decodes a section's [`Reference`] array from `bytes` starting at `*cursor`.
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - Complete `.wixobj` byte slice.
+    /// * `cursor` - Mutable byte offset into `bytes`.
+    /// * `version` - `.wixobj` format version (`1` or `2`).
+    ///
+    /// # Returns
+    ///
+    /// Decoded [`Reference`] vector.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MsiError::InvalidWixObject`] if reference counts, strings, or spans are truncated.
+    fn deserialize_references(
+        bytes: &[u8],
+        cursor: &mut usize,
+        version: u16,
+    ) -> Result<Vec<Reference>> {
+        if (*cursor).saturating_add(4) > bytes.len() {
+            return Err(MsiError::InvalidWixObject {
+                reason: "truncated references count".to_string(),
+            });
+        }
+        let ref_count = u32::from_le_bytes([
+            bytes.get(*cursor).copied().unwrap_or_default(),
+            bytes
+                .get((*cursor).saturating_add(1))
+                .copied()
+                .unwrap_or_default(),
+            bytes
+                .get((*cursor).saturating_add(2))
+                .copied()
+                .unwrap_or_default(),
+            bytes
+                .get((*cursor).saturating_add(3))
+                .copied()
+                .unwrap_or_default(),
+        ]) as usize;
+        *cursor = (*cursor).saturating_add(4);
+        let mut references = Vec::with_capacity(ref_count);
+        for _ in 0..ref_count {
+            let (ns, c1) = Self::read_string(bytes, *cursor)?;
+            let (ref_id, c2) = Self::read_string(bytes, c1)?;
+            if version == 1 {
+                references.push(Reference::new(ns, ref_id));
+                *cursor = c2;
+            } else {
+                if c2.saturating_add(8) > bytes.len() {
+                    return Err(MsiError::InvalidWixObject {
+                        reason: "truncated reference span".to_string(),
+                    });
+                }
+                let line = crate::error::read_u32_le(bytes, c2) as usize;
+                let col = u32::from_le_bytes([
+                    bytes.get(c2.saturating_add(4)).copied().unwrap_or_default(),
+                    bytes.get(c2.saturating_add(5)).copied().unwrap_or_default(),
+                    bytes.get(c2.saturating_add(6)).copied().unwrap_or_default(),
+                    bytes.get(c2.saturating_add(7)).copied().unwrap_or_default(),
+                ]) as usize;
+                references.push(Reference::with_span(ns, ref_id, SourceSpan::new(line, col)));
+                *cursor = c2.saturating_add(8);
+            }
+        }
+        Ok(references)
+    }
+
+    /// Decodes a section's [`IntermediateTable`] array from `bytes` starting at `*cursor`.
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - Complete `.wixobj` byte slice.
+    /// * `cursor` - Mutable byte offset into `bytes`.
+    ///
+    /// # Returns
+    ///
+    /// Decoded [`IntermediateTable`] vector.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MsiError::InvalidWixObject`] if table headers, record counts, or field payloads are invalid.
+    fn deserialize_tables(bytes: &[u8], cursor: &mut usize) -> Result<Vec<IntermediateTable>> {
+        if (*cursor).saturating_add(4) > bytes.len() {
+            return Err(MsiError::InvalidWixObject {
+                reason: "truncated tables count".to_string(),
+            });
+        }
+        let table_count = u32::from_le_bytes([
+            bytes.get(*cursor).copied().unwrap_or_default(),
+            bytes
+                .get((*cursor).saturating_add(1))
+                .copied()
+                .unwrap_or_default(),
+            bytes
+                .get((*cursor).saturating_add(2))
+                .copied()
+                .unwrap_or_default(),
+            bytes
+                .get((*cursor).saturating_add(3))
+                .copied()
+                .unwrap_or_default(),
+        ]) as usize;
+        *cursor = (*cursor).saturating_add(4);
+        let mut tables = Vec::with_capacity(table_count);
+        for _ in 0..table_count {
+            let (tbl_name, c_name) = Self::read_string(bytes, *cursor)?;
+            *cursor = c_name;
+            if (*cursor).saturating_add(4) > bytes.len() {
+                return Err(MsiError::InvalidWixObject {
+                    reason: "truncated records count".to_string(),
+                });
+            }
+            let num_records = u32::from_le_bytes([
+                bytes.get(*cursor).copied().unwrap_or_default(),
+                bytes
+                    .get((*cursor).saturating_add(1))
+                    .copied()
+                    .unwrap_or_default(),
+                bytes
+                    .get((*cursor).saturating_add(2))
+                    .copied()
+                    .unwrap_or_default(),
+                bytes
+                    .get((*cursor).saturating_add(3))
+                    .copied()
+                    .unwrap_or_default(),
+            ]) as usize;
+            *cursor = (*cursor).saturating_add(4);
+            let mut tbl = IntermediateTable::new(tbl_name);
+            for _ in 0..num_records {
+                tbl.push_record(Self::deserialize_record(bytes, cursor)?);
+            }
+            tables.push(tbl);
+        }
+        Ok(tables)
+    }
+
+    /// Decodes a single [`Record`] from `bytes` starting at `*cursor`.
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - Complete `.wixobj` byte slice.
+    /// * `cursor` - Mutable byte offset into `bytes`.
+    ///
+    /// # Returns
+    ///
+    /// Decoded [`Record`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MsiError::InvalidWixObject`] on truncated or unknown field tags.
+    fn deserialize_record(bytes: &[u8], cursor: &mut usize) -> Result<Record> {
+        if (*cursor).saturating_add(4) > bytes.len() {
+            return Err(MsiError::InvalidWixObject {
+                reason: "truncated field count".to_string(),
+            });
+        }
+        let field_count = crate::error::read_u32_le(bytes, *cursor) as usize;
+        *cursor = (*cursor).saturating_add(4);
+        let mut rec = Record::new();
+        for _ in 0..field_count {
+            if *cursor >= bytes.len() {
+                return Err(MsiError::InvalidWixObject {
+                    reason: "truncated field type".to_string(),
+                });
+            }
+            let field_type = bytes.get(*cursor).copied().unwrap_or_default();
+            *cursor = (*cursor).saturating_add(1);
+            let field = match field_type {
+                0 => FieldValue::Null,
+                1 => {
+                    if (*cursor).saturating_add(2) > bytes.len() {
+                        return Err(MsiError::InvalidWixObject {
+                            reason: "truncated Short field".to_string(),
+                        });
+                    }
+                    let val =
+                        i16::from_ne_bytes(crate::error::read_u16_le(bytes, *cursor).to_ne_bytes());
+                    *cursor = (*cursor).saturating_add(2);
+                    FieldValue::Short(val)
+                }
+                2 => {
+                    if (*cursor).saturating_add(4) > bytes.len() {
+                        return Err(MsiError::InvalidWixObject {
+                            reason: "truncated Long field".to_string(),
+                        });
+                    }
+                    let val = crate::error::read_i32_le(bytes, *cursor);
+                    *cursor = (*cursor).saturating_add(4);
+                    FieldValue::Long(val)
+                }
+                3 => {
+                    let (s, next_c) = Self::read_string(bytes, *cursor)?;
+                    *cursor = next_c;
+                    FieldValue::String(s)
+                }
+                4 => {
+                    if (*cursor).saturating_add(4) > bytes.len() {
+                        return Err(MsiError::InvalidWixObject {
+                            reason: "truncated Stream field".to_string(),
+                        });
+                    }
+                    let stream_id = crate::error::read_u32_le(bytes, *cursor);
+                    *cursor = (*cursor).saturating_add(4);
+                    FieldValue::Stream(StringPoolId::new(stream_id))
+                }
+                other => {
+                    return Err(MsiError::InvalidWixObject {
+                        reason: format!("unknown field type: {other}"),
+                    });
+                }
+            };
+            rec.push(field);
+        }
+        Ok(rec)
+    }
+
     /// Writes a length-prefixed UTF-8 string to the output buffer.
     ///
     /// # Arguments
     ///
     /// * `out` - Destination output buffer or writer.
     /// * `s` - Input string slice to parse or transform.
-    #[allow(clippy::cast_possible_truncation)]
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "Bounded binary format or domain value fits within target integer width"
+    )]
     fn write_string(out: &mut Vec<u8>, s: &str) {
         let bytes = s.as_bytes();
         out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
@@ -868,27 +962,36 @@ impl WixObject {
     ///
     /// # Returns
     ///
-    /// `Ok((String)` on success, or an error if the operation fails.
+    /// Decoded UTF-8 `(string, next_cursor)` pair, or [`MsiError::InvalidWixObject`] if truncated.
     fn read_string(bytes: &[u8], cursor: usize) -> Result<(String, usize)> {
-        if cursor + 4 > bytes.len() {
+        if cursor.saturating_add(4) > bytes.len() {
             return Err(MsiError::InvalidWixObject {
                 reason: "string length out of bounds".to_string(),
             });
         }
         let len = u32::from_le_bytes([
-            bytes[cursor],
-            bytes[cursor + 1],
-            bytes[cursor + 2],
-            bytes[cursor + 3],
+            bytes.get(cursor).copied().unwrap_or_default(),
+            bytes
+                .get(cursor.saturating_add(1))
+                .copied()
+                .unwrap_or_default(),
+            bytes
+                .get(cursor.saturating_add(2))
+                .copied()
+                .unwrap_or_default(),
+            bytes
+                .get(cursor.saturating_add(3))
+                .copied()
+                .unwrap_or_default(),
         ]) as usize;
-        let start = cursor + 4;
-        let end = start + len;
+        let start = cursor.saturating_add(4);
+        let end = start.saturating_add(len);
         if end > bytes.len() {
             return Err(MsiError::InvalidWixObject {
                 reason: "string payload out of bounds".to_string(),
             });
         }
-        let s = String::from_utf8_lossy(&bytes[start..end]).to_string();
+        let s = String::from_utf8_lossy(bytes.get(start..end).unwrap_or_default()).to_string();
         Ok((s, end))
     }
 
@@ -901,24 +1004,27 @@ impl WixObject {
     ///
     /// # Returns
     ///
-    /// `Ok((Option<String>)` on success, or an error if the operation fails.
+    /// Decoded `(Option<String>, next_cursor)` pair, or [`MsiError::InvalidWixObject`] if truncated.
     fn read_opt_string(bytes: &[u8], cursor: usize) -> Result<(Option<String>, usize)> {
         if cursor >= bytes.len() {
             return Err(MsiError::InvalidWixObject {
                 reason: "optional string marker out of bounds".to_string(),
             });
         }
-        if bytes[cursor] == 0 {
-            Ok((None, cursor + 1))
+        if bytes.get(cursor).copied().unwrap_or_default() == 0 {
+            Ok((None, cursor.saturating_add(1)))
         } else {
-            let (s, next_c) = Self::read_string(bytes, cursor + 1)?;
+            let (s, next_c) = Self::read_string(bytes, cursor.saturating_add(1))?;
             Ok((Some(s), next_c))
         }
     }
 }
 
 #[cfg(test)]
-#[allow(clippy::manual_flatten)]
+#[allow(
+    clippy::manual_flatten,
+    reason = "Explicit pattern match preserves clear error or control-flow handling inside loop"
+)]
 mod tests {
     use super::*;
 
@@ -944,7 +1050,7 @@ mod tests {
         assert_eq!(format!("{}", SectionType::PatchCreation), "PatchCreation");
         assert_eq!(format!("{}", SectionType::Patch), "Patch");
     }
-    #[allow(clippy::cognitive_complexity)]
+
     /// Tests symbol and reference creation, getters, and display representation.
     #[test]
     fn test_symbol_and_reference() {
@@ -979,7 +1085,10 @@ mod tests {
         assert_eq!(section.symbols.len(), 1);
         // Add symbol with span to update existing symbol's span
         section.add_symbol(sym_spanned);
-        assert_eq!(section.symbols[0].span, Some(span));
+        assert_eq!(
+            section.symbols.first().cloned().unwrap_or_default().span,
+            Some(span)
+        );
 
         section.add_reference(rf.clone());
         assert_eq!(section.references.len(), 1);
@@ -987,7 +1096,10 @@ mod tests {
         assert_eq!(section.references.len(), 1);
         // Add reference with span to update existing reference's span
         section.add_reference(rf_spanned);
-        assert_eq!(section.references[0].span, Some(span));
+        assert_eq!(
+            section.references.first().cloned().unwrap_or_default().span,
+            Some(span)
+        );
 
         // Test Ord, PartialOrd, and Hash for Symbol and Reference
         let sym2 = Symbol::new("Component", "AnotherComp");
@@ -1006,10 +1118,13 @@ mod tests {
         ref_set.insert(rf.clone());
         assert!(ref_set.contains(&rf));
     }
-    #[allow(clippy::cognitive_complexity)]
-    /// Tests comprehensive binary roundtrip serialization and deserialization with all field value variants and section types.
-    #[test]
-    fn test_wix_object_binary_roundtrip() {
+
+    /// Builds a multi-section sample [`WixObject`] containing all field value variants.
+    ///
+    /// # Returns
+    ///
+    /// Populated [`WixObject`] fixture for binary round-trip verification.
+    fn build_sample_wix_object() -> WixObject {
         let mut obj = WixObject::new();
         let mut sec = IntermediateSection::new(SectionType::Product, Some("Prod1".to_string()));
         sec.add_symbol(Symbol::with_span(
@@ -1040,14 +1155,19 @@ mod tests {
         sec.add_table(tbl);
         obj.add_section(sec);
 
-        // Add a second section with None id and Fragment type
         let mut sec2 = IntermediateSection::new(SectionType::Fragment, None);
         sec2.add_symbol(Symbol::new("Feature", "FeatMain"));
         obj.add_section(sec2);
+        obj
+    }
 
+    /// Tests comprehensive binary roundtrip serialization and deserialization with all field value variants and section types.
+    #[test]
+    fn test_wix_object_binary_roundtrip() {
+        let obj = build_sample_wix_object();
         let bytes = obj.serialize();
         assert!(bytes.len() > 10);
-        assert_eq!(&bytes[0..4], &WIXOBJ_MAGIC);
+        assert_eq!(bytes.get(0..4).unwrap_or_default(), &WIXOBJ_MAGIC);
 
         for res in [
             WixObject::deserialize(&bytes),
@@ -1058,21 +1178,52 @@ mod tests {
             if let Ok(deserialized) = res {
                 assert_eq!(deserialized.sections.len(), 2);
 
-                let d_sec1 = &deserialized.sections[0];
+                let d_sec1 = deserialized.sections.first().cloned().unwrap_or_default();
                 assert_eq!(d_sec1.section_type, SectionType::Product);
                 assert_eq!(d_sec1.id, Some("Prod1".to_string()));
                 assert_eq!(d_sec1.symbols.len(), 2);
-                assert_eq!(d_sec1.symbols[0], Symbol::new("Product", "Prod1"));
-                assert_eq!(d_sec1.symbols[0].span, Some(SourceSpan::new(10, 5)));
-                assert_eq!(d_sec1.symbols[1].span, None);
-                assert_eq!(d_sec1.references.len(), 1);
-                assert_eq!(d_sec1.references[0], Reference::new("Component", "Comp1"));
-                assert_eq!(d_sec1.references[0].span, Some(SourceSpan::new(20, 8)));
-                assert_eq!(d_sec1.tables.len(), 1);
-                assert_eq!(d_sec1.tables[0].name, "Property");
-                assert_eq!(d_sec1.tables[0].records.len(), 2);
                 assert_eq!(
-                    d_sec1.tables[0].records[1].fields(),
+                    d_sec1.symbols.first().cloned().unwrap_or_default(),
+                    Symbol::new("Product", "Prod1")
+                );
+                assert_eq!(
+                    d_sec1.symbols.first().cloned().unwrap_or_default().span,
+                    Some(SourceSpan::new(10, 5))
+                );
+                assert_eq!(
+                    d_sec1.symbols.get(1).cloned().unwrap_or_default().span,
+                    None
+                );
+                assert_eq!(d_sec1.references.len(), 1);
+                assert_eq!(
+                    d_sec1.references.first().cloned().unwrap_or_default(),
+                    Reference::new("Component", "Comp1")
+                );
+                assert_eq!(
+                    d_sec1.references.first().cloned().unwrap_or_default().span,
+                    Some(SourceSpan::new(20, 8))
+                );
+                assert_eq!(d_sec1.tables.len(), 1);
+                assert_eq!(
+                    d_sec1.tables.first().cloned().unwrap_or_default().name,
+                    "Property"
+                );
+                assert_eq!(
+                    d_sec1
+                        .tables
+                        .first()
+                        .cloned()
+                        .unwrap_or_default()
+                        .records
+                        .len(),
+                    2
+                );
+                assert_eq!(
+                    d_sec1
+                        .tables
+                        .first()
+                        .and_then(|t| t.records.get(1))
+                        .map_or(&[][..], Record::fields),
                     &[
                         FieldValue::Null,
                         FieldValue::Short(-42),
@@ -1081,7 +1232,7 @@ mod tests {
                     ]
                 );
 
-                let d_sec2 = &deserialized.sections[1];
+                let d_sec2 = deserialized.sections.get(1).cloned().unwrap_or_default();
                 assert_eq!(d_sec2.section_type, SectionType::Fragment);
                 assert_eq!(d_sec2.id, None);
                 assert_eq!(d_sec2.symbols.len(), 1);
@@ -1089,7 +1240,11 @@ mod tests {
                 assert_eq!(d_sec2.tables.len(), 0);
             }
         }
+    }
 
+    /// Tests legacy version 1 `.wixobj` deserialization without `SourceSpan` metadata.
+    #[test]
+    fn test_wix_object_v1_deserialization() {
         // Test legacy version 1 deserialization
         let mut v1_bytes = Vec::new();
         v1_bytes.extend_from_slice(&WIXOBJ_MAGIC);
@@ -1100,25 +1255,25 @@ mod tests {
         v1_bytes.extend_from_slice(&1u32.to_le_bytes()); // 1 symbol
         WixObject::write_string(&mut v1_bytes, "Comp");
         WixObject::write_string(&mut v1_bytes, "C1");
-        // in v1, no span bytes!
         v1_bytes.extend_from_slice(&1u32.to_le_bytes()); // 1 reference
         WixObject::write_string(&mut v1_bytes, "Dir");
         WixObject::write_string(&mut v1_bytes, "D1");
-        // in v1, no span bytes!
         v1_bytes.extend_from_slice(&0u32.to_le_bytes()); // 0 tables
         let v1_obj = WixObject::deserialize(&v1_bytes);
         assert!(v1_obj.is_ok());
-        for res in [
-            v1_obj,
-            Err(MsiError::Io(crate::error::IoContext::from_string(
-                "fail".to_string(),
-            ))),
-        ] {
+        for res in [v1_obj, Err(MsiError::from(std::io::Error::other("fail")))] {
             if let Ok(deser_v1) = res {
-                assert_eq!(deser_v1.sections[0].symbols[0].id, "C1");
-                assert_eq!(deser_v1.sections[0].symbols[0].span, None);
-                assert_eq!(deser_v1.sections[0].references[0].id, "D1");
-                assert_eq!(deser_v1.sections[0].references[0].span, None);
+                let s0 = deser_v1.sections.first();
+                assert_eq!(
+                    s0.and_then(|s| s.symbols.first())
+                        .map(|sym| (sym.id.as_str(), sym.span)),
+                    Some(("C1", None))
+                );
+                assert_eq!(
+                    s0.and_then(|s| s.references.first())
+                        .map(|r| (r.id.as_str(), r.span)),
+                    Some(("D1", None))
+                );
             }
         }
     }
@@ -1182,7 +1337,7 @@ mod tests {
 
         // Truncate at every single byte boundary from header to end - 1
         for i in 0..valid_bytes.len() - 1 {
-            assert!(WixObject::deserialize(&valid_bytes[..i]).is_err());
+            assert!(WixObject::deserialize(valid_bytes.get(..i).unwrap_or_default()).is_err());
         }
 
         // Unknown field type byte
@@ -1216,6 +1371,9 @@ mod tests {
         sec.add_symbol(sym2);
 
         assert_eq!(sec.symbols.len(), 1);
-        assert_eq!(sec.symbols[0].span, Some(SourceSpan::new(1, 2)));
+        assert_eq!(
+            sec.symbols.first().cloned().unwrap_or_default().span,
+            Some(SourceSpan::new(1, 2))
+        );
     }
 }

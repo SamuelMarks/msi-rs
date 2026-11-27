@@ -176,7 +176,7 @@ impl WixExtension for ComPlusExtension {
         let ca_rollback = "WixComPlusExecRollback".to_string();
 
         for ca_name in [&ca_install, &ca_rollback] {
-            let _ = db.add_or_merge_record(
+            drop(db.add_or_merge_record(
                 "CustomAction",
                 Record::with_fields(vec![
                     FieldValue::String(ca_name.clone()),
@@ -184,26 +184,26 @@ impl WixExtension for ComPlusExtension {
                     FieldValue::String("WixComPlusCA".to_string()),
                     FieldValue::String(ca_name.clone()),
                 ]),
-            );
+            ));
         }
 
-        let _ = db.add_or_merge_record(
+        drop(db.add_or_merge_record(
             "InstallExecuteSequence",
             Record::with_fields(vec![
                 FieldValue::String(ca_install),
                 FieldValue::String(String::new()),
                 FieldValue::Long(6611),
             ]),
-        );
+        ));
 
-        let _ = db.add_or_merge_record(
+        drop(db.add_or_merge_record(
             "InstallExecuteSequence",
             Record::with_fields(vec![
                 FieldValue::String(ca_rollback),
                 FieldValue::String(String::new()),
                 FieldValue::Long(6610),
             ]),
-        );
+        ));
 
         Ok(())
     }
@@ -216,14 +216,20 @@ mod tests {
 
     /// Tests `ComPlusExtension` constructor, traits, identifiers, and supported namespaces.
     #[test]
-    #[allow(clippy::clone_on_copy)]
-    #[allow(clippy::default_constructed_unit_structs)]
+    #[allow(
+        clippy::clone_on_copy,
+        reason = "Explicit clone preserves uniform value semantics at call site"
+    )]
+    #[allow(
+        clippy::default_constructed_unit_structs,
+        reason = "Explicit Default::default() construction matches surrounding builder/test initialization style"
+    )]
     fn test_complus_extension_id_and_namespaces() {
         let ext = ComPlusExtension::new();
         let ext_clone = ext;
-        let _ = ext.clone();
-        let _ = format!("{ext:?}");
-        let _ = ComPlusExtension::default();
+        std::hint::black_box(ext.clone());
+        drop(format!("{ext:?}"));
+        ComPlusExtension::default();
         assert_eq!(ext.id(), "WixComPlusExtension");
         assert_eq!(ext_clone.id(), "WixComPlusExtension");
         assert_eq!(
@@ -247,14 +253,29 @@ mod tests {
             .unwrap_or_default();
 
         assert!(tables.contains_key("WixComPlusApplication"));
-        let table = &tables["WixComPlusApplication"];
+        let table = tables
+            .get("WixComPlusApplication")
+            .cloned()
+            .unwrap_or_default();
         assert_eq!(table.records.len(), 1);
 
-        let fields = table.records[0].fields();
-        assert_eq!(fields[0], FieldValue::String("App1".to_string()));
-        assert_eq!(fields[1], FieldValue::String("MyApp".to_string()));
-        assert_eq!(fields[2], FieldValue::Long(1));
-        assert_eq!(fields[3], FieldValue::String("cmp1".to_string()));
+        let fields = table.records.first().map_or(&[][..], |r| r.fields());
+        assert_eq!(
+            fields.first().cloned().unwrap_or_default(),
+            FieldValue::String("App1".to_string())
+        );
+        assert_eq!(
+            fields.get(1).cloned().unwrap_or_default(),
+            FieldValue::String("MyApp".to_string())
+        );
+        assert_eq!(
+            fields.get(2).cloned().unwrap_or_default(),
+            FieldValue::Long(1)
+        );
+        assert_eq!(
+            fields.get(3).cloned().unwrap_or_default(),
+            FieldValue::String("cmp1".to_string())
+        );
     }
 
     /// Tests compiling `<complus:ComPlusApplication>` errors when required Id is missing.
@@ -288,14 +309,29 @@ mod tests {
             .unwrap_or_default();
 
         assert!(tables.contains_key("WixComPlusAssembly"));
-        let table = &tables["WixComPlusAssembly"];
+        let table = tables
+            .get("WixComPlusAssembly")
+            .cloned()
+            .unwrap_or_default();
         assert_eq!(table.records.len(), 1);
 
-        let fields = table.records[0].fields();
-        assert_eq!(fields[0], FieldValue::String("Asm1".to_string()));
-        assert_eq!(fields[1], FieldValue::String(r"C:\App.dll".to_string()));
-        assert_eq!(fields[2], FieldValue::Long(1));
-        assert_eq!(fields[3], FieldValue::String("cmp1".to_string()));
+        let fields = table.records.first().map_or(&[][..], |r| r.fields());
+        assert_eq!(
+            fields.first().cloned().unwrap_or_default(),
+            FieldValue::String("Asm1".to_string())
+        );
+        assert_eq!(
+            fields.get(1).cloned().unwrap_or_default(),
+            FieldValue::String(r"C:\App.dll".to_string())
+        );
+        assert_eq!(
+            fields.get(2).cloned().unwrap_or_default(),
+            FieldValue::Long(1)
+        );
+        assert_eq!(
+            fields.get(3).cloned().unwrap_or_default(),
+            FieldValue::String("cmp1".to_string())
+        );
     }
 
     /// Tests compiling `<complus:ComPlusAssembly>` errors when required attributes are missing.
@@ -345,7 +381,7 @@ mod tests {
         assert!(ext.link_database(&mut db).is_ok());
 
         // Add a complus app
-        let _ = db.add_or_merge_record(
+        drop(db.add_or_merge_record(
             "WixComPlusApplication",
             Record::with_fields(vec![
                 FieldValue::String("App1".to_string()),
@@ -353,20 +389,21 @@ mod tests {
                 FieldValue::Long(0),
                 FieldValue::String("cmp1".to_string()),
             ]),
-        );
+        ));
 
         assert!(ext.link_database(&mut db).is_ok());
 
         // Verify CustomActions were injected
         assert!(db.tables.contains_key("CustomAction"));
-        let ca_tbl = &db.tables["CustomAction"];
+        let ca_tbl = db.tables.get("CustomAction").cloned().unwrap_or_default();
         assert!(ca_tbl
             .iter()
-            .any(|r| r.fields()[0] == FieldValue::String("WixComPlusExecInstall".to_string())));
+            .any(|r| r.fields().first().cloned().unwrap_or_default()
+                == FieldValue::String("WixComPlusExecInstall".to_string())));
 
         // Test with only assembly (covers !has_app && !has_asm false branch where has_app is false)
         let mut db_asm_only = LinkedDatabase::default();
-        let _ = db_asm_only.add_or_merge_record(
+        drop(db_asm_only.add_or_merge_record(
             "WixComPlusAssembly",
             Record::with_fields(vec![
                 FieldValue::String("Asm1".to_string()),
@@ -374,7 +411,7 @@ mod tests {
                 FieldValue::Long(1),
                 FieldValue::String("cmp1".to_string()),
             ]),
-        );
+        ));
         assert!(ext.link_database(&mut db_asm_only).is_ok());
         assert!(db_asm_only.tables.contains_key("CustomAction"));
     }

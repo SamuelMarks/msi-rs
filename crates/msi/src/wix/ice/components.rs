@@ -674,6 +674,395 @@ pub fn validate_ice91(db: &LinkedDatabase) -> Option<IceReport> {
     None
 }
 
+/// ICE02: Verifies `Feature`-to-`Feature_Parent` references contain no cycles.
+///
+/// # Arguments
+///
+/// * `db` - In-memory [`LinkedDatabase`] to inspect.
+///
+/// # Returns
+///
+/// `Some(IceReport)` if a circular feature parent chain exists, otherwise `None`.
+#[must_use]
+pub fn validate_ice02(db: &LinkedDatabase) -> Option<IceReport> {
+    let mut parent_map: HashMap<String, String> = HashMap::new();
+    for r in db.get_records("Feature") {
+        if let (Some(FieldValue::String(feat)), Some(FieldValue::String(parent))) =
+            (r.get(0), r.get(1))
+        {
+            if !parent.is_empty() {
+                parent_map.insert(feat.clone(), parent.clone());
+            }
+        }
+    }
+
+    for start in parent_map.keys() {
+        let mut visited: HashSet<String> = HashSet::new();
+        let mut curr = start;
+        visited.insert(curr.clone());
+
+        while let Some(parent) = parent_map.get(curr) {
+            if visited.contains(parent) {
+                return Some(
+                    IceReport::error(
+                        "ICE02",
+                        format!(
+                            "circular feature dependency detected involving feature '{parent}'"
+                        ),
+                    )
+                    .with_table("Feature"),
+                );
+            }
+            visited.insert(parent.clone());
+            curr = parent;
+        }
+    }
+    None
+}
+
+/// ICE08: Verifies that duplicate `ComponentId` GUIDs are not assigned to distinct components.
+///
+/// # Arguments
+///
+/// * `db` - In-memory [`LinkedDatabase`] to inspect.
+///
+/// # Returns
+///
+/// `Some(IceReport)` if two components share the same non-empty GUID, otherwise `None`.
+#[must_use]
+pub fn validate_ice08(db: &LinkedDatabase) -> Option<IceReport> {
+    let mut guid_to_comp: HashMap<String, String> = HashMap::new();
+    for r in db.get_records("Component") {
+        if let (Some(FieldValue::String(comp)), Some(FieldValue::String(guid))) =
+            (r.get(0), r.get(1))
+        {
+            if !guid.is_empty() {
+                if let Some(existing_comp) = guid_to_comp.get(guid) {
+                    if existing_comp != comp {
+                        return Some(
+                            IceReport::error(
+                                "ICE08",
+                                format!(
+                                    "duplicate GUID '{guid}' assigned to components '{existing_comp}' and '{comp}'"
+                                ),
+                            )
+                            .with_table("Component"),
+                        );
+                    }
+                }
+                guid_to_comp.insert(guid.clone(), comp.clone());
+            }
+        }
+    }
+    None
+}
+
+/// ICE09: Verifies that component `KeyPath` targets exist in `File`, `Directory`, or `Registry`.
+///
+/// # Arguments
+///
+/// * `db` - In-memory [`LinkedDatabase`] to inspect.
+///
+/// # Returns
+///
+/// `Some(IceReport)` if a component's keypath is missing from its target table, otherwise `None`.
+#[must_use]
+pub fn validate_ice09(db: &LinkedDatabase) -> Option<IceReport> {
+    let file_keys: HashSet<String> = db
+        .get_records("File")
+        .iter()
+        .filter_map(|r| match r.get(0) {
+            Some(FieldValue::String(s)) => Some(s.clone()),
+            _ => None,
+        })
+        .collect();
+
+    let reg_keys: HashSet<String> = db
+        .get_records("Registry")
+        .iter()
+        .filter_map(|r| match r.get(0) {
+            Some(FieldValue::String(s)) => Some(s.clone()),
+            _ => None,
+        })
+        .collect();
+
+    for r in db.get_records("Component") {
+        let attr = match r.get(3) {
+            Some(FieldValue::Short(a)) => *a,
+            _ => 0,
+        };
+        if let Some(FieldValue::String(kp)) = r.get(5) {
+            if !kp.is_empty() {
+                let is_reg = (attr & 0x0010) != 0;
+                if is_reg {
+                    if !reg_keys.contains(kp) {
+                        return Some(
+                            IceReport::error(
+                                "ICE09",
+                                format!(
+                                    "component registry keypath '{kp}' not found in Registry table"
+                                ),
+                            )
+                            .with_table("Component"),
+                        );
+                    }
+                } else if !file_keys.contains(kp) {
+                    let dir_keys: HashSet<&str> = db
+                        .get_records("Directory")
+                        .iter()
+                        .filter_map(|d| match d.get(0) {
+                            Some(FieldValue::String(s)) => Some(s.as_str()),
+                            _ => None,
+                        })
+                        .collect();
+                    if !dir_keys.contains(kp.as_str()) {
+                        return Some(
+                            IceReport::error(
+                                "ICE09",
+                                format!(
+                                    "component file keypath '{kp}' not found in File or Directory table"
+                                ),
+                            )
+                            .with_table("Component"),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// ICE18: Verifies that a component's `KeyPath` file belongs to that same component.
+///
+/// # Arguments
+///
+/// * `db` - In-memory [`LinkedDatabase`] to inspect.
+///
+/// # Returns
+///
+/// `Some(IceReport)` if `KeyPath` references a file owned by another component, otherwise `None`.
+#[must_use]
+pub fn validate_ice18(db: &LinkedDatabase) -> Option<IceReport> {
+    let mut file_components: HashMap<String, String> = HashMap::new();
+    for r in db.get_records("File") {
+        if let (Some(FieldValue::String(file_id)), Some(FieldValue::String(comp_id))) =
+            (r.get(0), r.get(1))
+        {
+            file_components.insert(file_id.clone(), comp_id.clone());
+        }
+    }
+
+    for r in db.get_records("Component") {
+        if let (Some(FieldValue::String(comp_id)), Some(FieldValue::String(key_path))) =
+            (r.get(0), r.get(5))
+        {
+            if !key_path.is_empty() {
+                if let Some(file_comp) = file_components.get(key_path) {
+                    if file_comp != comp_id {
+                        return Some(
+                            IceReport::error(
+                                "ICE18",
+                                format!(
+                                    "KeyPath file '{key_path}' for component '{comp_id}' belongs to component '{file_comp}'"
+                                ),
+                            )
+                            .with_table("Component"),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// ICE38: Verifies that components installed to user profile folders use `HKCU` (`1`) registry keypaths.
+///
+/// # Arguments
+///
+/// * `db` - In-memory [`LinkedDatabase`] to inspect.
+///
+/// # Returns
+///
+/// `Some(IceReport)` if a user-profile component uses a non-HKCU registry keypath, otherwise `None`.
+#[must_use]
+pub fn validate_ice38(db: &LinkedDatabase) -> Option<IceReport> {
+    let reg_roots: HashMap<String, i16> = db
+        .get_records("Registry")
+        .iter()
+        .filter_map(|r| match (r.get(0), r.get(1)) {
+            (Some(FieldValue::String(reg)), Some(FieldValue::Short(root))) => {
+                Some((reg.clone(), *root))
+            }
+            _ => None,
+        })
+        .collect();
+
+    for r in db.get_records("Component") {
+        if let Some(FieldValue::String(dir)) = r.get(2) {
+            if dir == "LocalAppDataFolder" || dir == "AppDataFolder" {
+                let attr = match r.get(3) {
+                    Some(FieldValue::Short(a)) => *a,
+                    _ => 0,
+                };
+                if (attr & 0x0010) != 0 {
+                    if let Some(FieldValue::String(kp)) = r.get(5) {
+                        if let Some(&root) = reg_roots.get(kp) {
+                            if root != 1 {
+                                return Some(
+                                    IceReport::error(
+                                        "ICE38",
+                                        format!(
+                                            "component '{kp}' in user profile directory '{dir}' must use HKCU (1) registry keypath, found root {root}"
+                                        ),
+                                    )
+                                    .with_table("Component"),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Static specification table for all 20 component and feature ICE rules.
+const COMPONENT_SPECS: &[super::rules::IceRuleSpec] = &[
+    (
+        2,
+        "Verifies Feature-to-Feature circular dependencies",
+        validate_ice02,
+        true,
+    ),
+    (
+        8,
+        "Verifies that duplicate GUIDs are not assigned to different components",
+        validate_ice08,
+        true,
+    ),
+    (
+        9,
+        "Verifies that keypaths are valid files or registry keys",
+        validate_ice09,
+        true,
+    ),
+    (
+        10,
+        "Verifies advertised shortcuts point to valid feature components",
+        validate_ice10,
+        false,
+    ),
+    (
+        14,
+        "Verifies features do not install components directly to root drive",
+        validate_ice14,
+        false,
+    ),
+    (
+        18,
+        "Verifies that keypaths for keypath files match component directory",
+        validate_ice18,
+        true,
+    ),
+    (
+        19,
+        "Validates advertised components and keypaths",
+        validate_ice19,
+        false,
+    ),
+    (
+        21,
+        "Verifies all components belong to at least one feature",
+        validate_ice21,
+        false,
+    ),
+    (
+        22,
+        "Validates PublishComponent feature and component references",
+        validate_ice22,
+        false,
+    ),
+    (
+        38,
+        "Validates components installed to user profiles use HKCU keypaths",
+        validate_ice38,
+        true,
+    ),
+    (
+        43,
+        "Verifies non-advertised shortcuts in user folders use HKCU keypaths",
+        validate_ice43,
+        false,
+    ),
+    (
+        47,
+        "Warns when features contain excessive component counts (>800)",
+        validate_ice47,
+        false,
+    ),
+    (
+        57,
+        "Verifies components do not mix per-user and per-machine resources",
+        validate_ice57,
+        false,
+    ),
+    (
+        59,
+        "Validates advertised shortcut target feature mappings",
+        validate_ice59,
+        false,
+    ),
+    (
+        64,
+        "Verifies user profile directories are listed in RemoveFile table",
+        validate_ice64,
+        false,
+    ),
+    (
+        69,
+        "Warns on cross-component `[#FileKey]` formatted string references",
+        validate_ice69,
+        false,
+    ),
+    (
+        79,
+        "Validates feature-to-component references across modules/features",
+        validate_ice79,
+        false,
+    ),
+    (
+        89,
+        "Validates Feature_Parent references in Feature table",
+        validate_ice89,
+        false,
+    ),
+    (
+        90,
+        "Warns on shortcut targets using public properties in user profile dirs",
+        validate_ice90,
+        false,
+    ),
+    (
+        91,
+        "Warns on files installed to per-user directories without per-user keypaths",
+        validate_ice91,
+        false,
+    ),
+];
+
+/// Returns all 20 component, feature, keypath, and user-profile [`super::StandardIceRule`] definitions.
+///
+/// # Returns
+///
+/// Registered component/feature [`super::StandardIceRule`] list.
+#[must_use]
+pub fn rules() -> Vec<super::StandardIceRule> {
+    super::StandardIceRule::from_specs(COMPONENT_SPECS)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -779,102 +1168,60 @@ mod tests {
         assert!(validate_ice14(&db_good).is_none());
     }
 
-    #[test]
-    #[allow(clippy::too_many_lines)]
-    fn test_ice19_advertised_shortcut_keypath() {
-        let mut db = make_test_db();
+    /// Adds a `Component` row `(comp, keypath)` and advertised `Shortcut` row `(sc, comp)` to `db`.
+    fn add_ice19_comp_and_shortcut(
+        db: &mut LinkedDatabase,
+        comp: &str,
+        keypath: Option<&str>,
+        sc: &str,
+    ) {
         db.add_record(
             "Component",
             Record::with_fields(vec![
-                FieldValue::String("Comp1".to_string()),
+                FieldValue::String(comp.to_string()),
                 FieldValue::Null,
                 FieldValue::String("INSTALLDIR".to_string()),
                 FieldValue::Short(0),
                 FieldValue::Null,
-                FieldValue::Null, // No keypath!
+                keypath.map_or(FieldValue::Null, |k| FieldValue::String(k.to_string())),
             ]),
         );
         db.add_record(
             "Shortcut",
             Record::with_fields(vec![
-                FieldValue::String("SC1".to_string()),
+                FieldValue::String(sc.to_string()),
                 FieldValue::Null,
                 FieldValue::String("Feat1".to_string()),
                 FieldValue::Null,
-                FieldValue::String("Comp1".to_string()),
+                FieldValue::String(comp.to_string()),
             ]),
         );
+    }
+
+    /// Tests `ICE19` advertised shortcut keypath validation across missing, unmatched, and valid `File` keypaths.
+    #[test]
+    fn test_ice19_advertised_shortcut_keypath() {
+        let mut db = make_test_db();
+        add_ice19_comp_and_shortcut(&mut db, "Comp1", None, "SC1");
         assert!(validate_ice19(&db).is_some());
 
-        // KeyPath not in File table
         let mut db_missing_file = make_test_db();
         db_missing_file.add_record(
             "File",
             Record::with_fields(vec![FieldValue::String("fileA.exe".to_string())]),
         );
         db_missing_file.add_record("File", Record::with_fields(vec![FieldValue::Short(1)]));
-        db_missing_file.add_record(
-            "Component",
-            Record::with_fields(vec![
-                FieldValue::String("Comp1".to_string()),
-                FieldValue::Null,
-                FieldValue::String("INSTALLDIR".to_string()),
-                FieldValue::Short(0),
-                FieldValue::Null,
-                FieldValue::String("fileB.exe".to_string()),
-            ]),
-        );
-        db_missing_file.add_record(
-            "Shortcut",
-            Record::with_fields(vec![
-                FieldValue::String("SC1".to_string()),
-                FieldValue::Null,
-                FieldValue::String("Feat1".to_string()),
-                FieldValue::Null,
-                FieldValue::String("Comp1".to_string()),
-            ]),
-        );
+        add_ice19_comp_and_shortcut(&mut db_missing_file, "Comp1", Some("fileB.exe"), "SC1");
         assert!(validate_ice19(&db_missing_file).is_some());
 
-        // Good keypath in File table, unknown component, non-string records
         let mut db_good = make_test_db();
         db_good.add_record(
             "File",
             Record::with_fields(vec![FieldValue::String("fileA.exe".to_string())]),
         );
-        db_good.add_record(
-            "Component",
-            Record::with_fields(vec![
-                FieldValue::String("Comp1".to_string()),
-                FieldValue::Null,
-                FieldValue::String("INSTALLDIR".to_string()),
-                FieldValue::Short(0),
-                FieldValue::Null,
-                FieldValue::String("fileA.exe".to_string()),
-            ]),
-        );
-        db_good.add_record(
-            "Component",
-            Record::with_fields(vec![
-                FieldValue::String("CompEmptyKP".to_string()),
-                FieldValue::Null,
-                FieldValue::String("INSTALLDIR".to_string()),
-                FieldValue::Short(0),
-                FieldValue::Null,
-                FieldValue::String(String::new()),
-            ]),
-        );
+        add_ice19_comp_and_shortcut(&mut db_good, "Comp1", Some("fileA.exe"), "SC1");
+        add_ice19_comp_and_shortcut(&mut db_good, "CompEmptyKP", Some(""), "SC_Unused");
         db_good.add_record("Component", Record::with_fields(vec![FieldValue::Short(1)]));
-        db_good.add_record(
-            "Shortcut",
-            Record::with_fields(vec![
-                FieldValue::String("SC1".to_string()),
-                FieldValue::Null,
-                FieldValue::String("Feat1".to_string()),
-                FieldValue::Null,
-                FieldValue::String("Comp1".to_string()),
-            ]),
-        );
         db_good.add_record(
             "Shortcut",
             Record::with_fields(vec![
@@ -886,31 +1233,17 @@ mod tests {
             ]),
         );
         db_good.add_record("Shortcut", Record::with_fields(vec![FieldValue::Short(1)]));
+        // Remove SC_Unused so CompEmptyKP is not referenced by an advertised shortcut
+        db_good
+            .tables
+            .entry("Shortcut".to_string())
+            .and_modify(|rows| {
+                rows.retain(|r| r.get(0) != Some(&FieldValue::String("SC_Unused".to_string())));
+            });
         assert!(validate_ice19(&db_good).is_none());
 
-        // Empty files table with keypath
         let mut db_empty_files = make_test_db();
-        db_empty_files.add_record(
-            "Component",
-            Record::with_fields(vec![
-                FieldValue::String("Comp1".to_string()),
-                FieldValue::Null,
-                FieldValue::String("INSTALLDIR".to_string()),
-                FieldValue::Short(0),
-                FieldValue::Null,
-                FieldValue::String("fileA.exe".to_string()),
-            ]),
-        );
-        db_empty_files.add_record(
-            "Shortcut",
-            Record::with_fields(vec![
-                FieldValue::String("SC1".to_string()),
-                FieldValue::Null,
-                FieldValue::String("Feat1".to_string()),
-                FieldValue::Null,
-                FieldValue::String("Comp1".to_string()),
-            ]),
-        );
+        add_ice19_comp_and_shortcut(&mut db_empty_files, "Comp1", Some("fileA.exe"), "SC1");
         assert!(validate_ice19(&db_empty_files).is_none());
     }
 

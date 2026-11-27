@@ -305,12 +305,18 @@ impl Harvester {
         }
         let mut bytes = [0u8; 16];
         for i in 0..16 {
-            bytes[i] = u8::from_str_radix(&clean[i * 2..i * 2 + 2], 16).map_err(|e| {
-                crate::error::MsiError::Validation {
+            crate::error::slice_set(
+                bytes.as_mut(),
+                i,
+                u8::from_str_radix(
+                    &clean[i.saturating_mul(2)..i.saturating_mul(2).saturating_add(2)],
+                    16,
+                )
+                .map_err(|e| crate::error::MsiError::Validation {
                     element: "Harvester".to_string(),
                     reason: format!("invalid hex character in GUID: {e}"),
-                }
-            })?;
+                })?,
+            );
         }
         self.root_namespace_guid = bytes;
         Ok(())
@@ -431,7 +437,10 @@ impl Harvester {
     /// # Errors
     ///
     /// Returns [`crate::error::MsiError::Io`] if reading files or directories fails.
-    #[allow(clippy::format_push_string)]
+    #[allow(
+        clippy::format_push_string,
+        reason = "Incremental formatted string construction prioritizes readability over Write::write_fmt"
+    )]
     pub fn harvest_directory(
         &self,
         dir_path: &Path,
@@ -500,9 +509,26 @@ impl Harvester {
     }
 
     /// Recursive directory traversal worker.
-    #[allow(clippy::too_many_lines)]
-    #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::format_push_string)]
+    ///
+    /// # Arguments
+    ///
+    /// * `root_path` - Harvest root directory used to compute relative paths.
+    /// * `current_path` - Subdirectory currently being visited.
+    /// * `_parent_dir_id` - Parent `<Directory>` identifier.
+    /// * `counter` - Monotonic harvested element counter.
+    /// * `tracker` - Multi-cabinet byte budget tracker.
+    /// * `xml` - Output `WiX` XML buffer.
+    /// * `components` - Collected primary component identifiers.
+    /// * `secondary_members` - Secondary `ComponentGroup` membership map.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MsiError`](crate::error::MsiError) if reading `current_path` or any child directory fails.
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::format_push_string,
+        reason = "Function signature mirrors multi-column MSI table schema or Win32/C-ABI export contract; Incremental formatted string construction prioritizes readability over Write::write_fmt"
+    )]
     fn harvest_dir_recursive(
         &self,
         root_path: &Path,
@@ -524,14 +550,12 @@ impl Harvester {
 
         let mut files = Vec::new();
         let mut subdirs = Vec::new();
-
         for entry in entries {
-            let rel_path = entry
+            let norm_rel = entry
                 .strip_prefix(root_path)
                 .unwrap_or(&entry)
-                .to_string_lossy();
-            let norm_rel = rel_path.replace('\\', "/");
-
+                .to_string_lossy()
+                .replace('\\', "/");
             if self
                 .excluded_patterns
                 .iter()
@@ -539,7 +563,6 @@ impl Harvester {
             {
                 continue;
             }
-
             if entry.is_dir() {
                 subdirs.push(entry);
             } else {
@@ -548,112 +571,37 @@ impl Harvester {
                     .unwrap_or_default()
                     .to_string_lossy()
                     .to_lowercase();
-                if ext == "msi" && !self.include_msi {
-                    continue;
-                }
-                if !self.excluded_extensions.contains(&ext) {
+                if (ext != "msi" || self.include_msi) && !self.excluded_extensions.contains(&ext) {
                     files.push(entry);
                 }
             }
         }
 
-        // Emit components for files in this folder
         for file in files {
-            *counter += 1;
-            let file_name = file.file_name().unwrap_or_default().to_string_lossy();
-            let rel_path = file
-                .strip_prefix(root_path)
-                .unwrap_or(&file)
-                .to_string_lossy();
-            let norm_rel = rel_path.replace('\\', "/");
-
-            let sanitized_path = sanitize_id(&norm_rel);
-            let comp_id = crate::database::tables::types::sanitize_identifier_length(format!(
-                "cmp_{sanitized_path}"
-            ));
-            let file_id = crate::database::tables::types::sanitize_identifier_length(format!(
-                "fil_{sanitized_path}"
-            ));
-            let guid = ComponentGuid::generate_rfc4122_v5(&self.root_namespace_guid, &norm_rel);
-            let short_name = make_8_3_name(&file_name);
-
-            let mut disk_id = self.default_disk_id;
-            let mut matched_rule = false;
-            for (pat, did) in &self.disk_rules {
-                if matches_pattern(&norm_rel, pat) {
-                    disk_id = *did;
-                    matched_rule = true;
-                    break;
-                }
-            }
-
-            if !matched_rule {
-                if let Some(split) = tracker.split_size {
-                    let file_size = file.metadata().map_or(0, |m| m.len());
-                    if tracker.current_bytes + file_size > split && tracker.current_bytes > 0 {
-                        tracker.current_disk_id += 1;
-                        tracker.current_bytes = 0;
-                    }
-                    tracker.current_bytes += file_size;
-                    disk_id = tracker.current_disk_id;
-                }
-            }
-
-            let disk_attr = if disk_id != 1 || self.default_disk_id != 1 {
-                format!(" DiskId={QUOTE}{disk_id}{QUOTE}")
-            } else {
-                String::new()
-            };
-
-            let mut is_secondary = false;
-            for (group_id, pat) in &self.secondary_groups {
-                if matches_pattern(&norm_rel, pat) {
-                    secondary_members
-                        .entry(group_id.clone())
-                        .or_default()
-                        .push(comp_id.clone());
-                    is_secondary = true;
-                }
-            }
-
-            let emit_win64 = self
-                .win64
-                .unwrap_or_else(|| self.architecture.is_some_and(Architecture::is_64bit));
-            let win64_attr = if emit_win64 {
-                format!(" Win64={QUOTE}yes{QUOTE}")
-            } else {
-                String::new()
-            };
-
-            xml.push_str(&format!(
-                "      <Component Id={QUOTE}{comp_id}{QUOTE} Guid={QUOTE}{guid}{QUOTE}{win64_attr}>\n"
-            ));
-            xml.push_str(&format!(
-                "        <File Id={QUOTE}{file_id}{QUOTE} Name={QUOTE}{file_name}{QUOTE} ShortName={QUOTE}{short_name}{QUOTE} Source={QUOTE}{}{QUOTE}{disk_attr} KeyPath={QUOTE}yes{QUOTE} />\n",
-                file.display()
-            ));
-            xml.push_str("      </Component>\n");
-
-            if !is_secondary || !self.secondary_exclusive {
-                components.push(comp_id);
-            }
+            *counter = (*counter).saturating_add(1);
+            self.emit_harvested_file_component(
+                root_path,
+                &file,
+                tracker,
+                xml,
+                components,
+                secondary_members,
+            );
         }
 
-        // Recurse into subdirectories
         for subdir in subdirs {
-            *counter += 1;
+            *counter = (*counter).saturating_add(1);
             let dir_name = subdir.file_name().unwrap_or_default().to_string_lossy();
-            let dir_rel = subdir
+            let norm_dir_rel = subdir
                 .strip_prefix(root_path)
                 .unwrap_or(&subdir)
-                .to_string_lossy();
-            let norm_dir_rel = dir_rel.replace('\\', "/");
+                .to_string_lossy()
+                .replace('\\', "/");
             let sub_dir_id = crate::database::tables::types::sanitize_identifier_length(format!(
                 "dir_{}",
                 sanitize_id(&norm_dir_rel)
             ));
             let short_name = make_8_3_name(&dir_name);
-
             xml.push_str(&format!(
                 "      <Directory Id={QUOTE}{sub_dir_id}{QUOTE} Name={QUOTE}{dir_name}{QUOTE} ShortName={QUOTE}{short_name}{QUOTE}>\n"
             ));
@@ -671,6 +619,109 @@ impl Harvester {
         }
 
         Ok(())
+    }
+
+    /// Emits a `<Component>` + `<File>` XML fragment for one harvested file and updates disk/group state.
+    ///
+    /// # Arguments
+    ///
+    /// * `root_path` - Harvest root directory used to compute deterministic RFC 4122 v5 GUIDs.
+    /// * `file` - Harvested file path on disk.
+    /// * `tracker` - Multi-cabinet byte budget tracker.
+    /// * `xml` - Output `WiX` XML buffer.
+    /// * `components` - Collected primary component identifiers.
+    /// * `secondary_members` - Secondary `ComponentGroup` membership map.
+    #[allow(
+        clippy::format_push_string,
+        reason = "Incremental formatted string construction prioritizes readability over Write::write_fmt"
+    )]
+    fn emit_harvested_file_component(
+        &self,
+        root_path: &Path,
+        file: &Path,
+        tracker: &mut SplitTracker,
+        xml: &mut String,
+        components: &mut Vec<String>,
+        secondary_members: &mut HashMap<String, Vec<String>>,
+    ) {
+        let file_name = file.file_name().unwrap_or_default().to_string_lossy();
+        let norm_rel = file
+            .strip_prefix(root_path)
+            .unwrap_or(file)
+            .to_string_lossy()
+            .replace('\\', "/");
+
+        let sanitized_path = sanitize_id(&norm_rel);
+        let comp_id = crate::database::tables::types::sanitize_identifier_length(format!(
+            "cmp_{sanitized_path}"
+        ));
+        let file_id = crate::database::tables::types::sanitize_identifier_length(format!(
+            "fil_{sanitized_path}"
+        ));
+        let guid = ComponentGuid::generate_rfc4122_v5(&self.root_namespace_guid, &norm_rel);
+        let short_name = make_8_3_name(&file_name);
+
+        let mut disk_id = self.default_disk_id;
+        let mut matched_rule = false;
+        for (pat, did) in &self.disk_rules {
+            if matches_pattern(&norm_rel, pat) {
+                disk_id = *did;
+                matched_rule = true;
+                break;
+            }
+        }
+        if !matched_rule {
+            if let Some(split) = tracker.split_size {
+                let file_size = file.metadata().map_or(0, |m| m.len());
+                if tracker.current_bytes.saturating_add(file_size) > split
+                    && tracker.current_bytes > 0
+                {
+                    tracker.current_disk_id = tracker.current_disk_id.saturating_add(1);
+                    tracker.current_bytes = 0;
+                }
+                tracker.current_bytes = tracker.current_bytes.saturating_add(file_size);
+                disk_id = tracker.current_disk_id;
+            }
+        }
+
+        let disk_attr = if disk_id != 1 || self.default_disk_id != 1 {
+            format!(" DiskId={QUOTE}{disk_id}{QUOTE}")
+        } else {
+            String::new()
+        };
+
+        let mut is_secondary = false;
+        for (group_id, pat) in &self.secondary_groups {
+            if matches_pattern(&norm_rel, pat) {
+                secondary_members
+                    .entry(group_id.clone())
+                    .or_default()
+                    .push(comp_id.clone());
+                is_secondary = true;
+            }
+        }
+
+        let emit_win64 = self
+            .win64
+            .unwrap_or_else(|| self.architecture.is_some_and(Architecture::is_64bit));
+        let win64_attr = if emit_win64 {
+            format!(" Win64={QUOTE}yes{QUOTE}")
+        } else {
+            String::new()
+        };
+
+        xml.push_str(&format!(
+            "      <Component Id={QUOTE}{comp_id}{QUOTE} Guid={QUOTE}{guid}{QUOTE}{win64_attr}>\n"
+        ));
+        xml.push_str(&format!(
+            "        <File Id={QUOTE}{file_id}{QUOTE} Name={QUOTE}{file_name}{QUOTE} ShortName={QUOTE}{short_name}{QUOTE} Source={QUOTE}{}{QUOTE}{disk_attr} KeyPath={QUOTE}yes{QUOTE} />\n",
+            file.display()
+        ));
+        xml.push_str("      </Component>\n");
+
+        if !is_secondary || !self.secondary_exclusive {
+            components.push(comp_id);
+        }
     }
 
     /// Returns a sorted list of relative file paths that would be harvested.
@@ -902,7 +953,10 @@ impl Harvester {
     /// # Errors
     ///
     /// Returns [`crate::error::MsiError::Validation`] on malformed registry syntax.
-    #[allow(clippy::format_push_string)]
+    #[allow(
+        clippy::format_push_string,
+        reason = "Incremental formatted string construction prioritizes readability over Write::write_fmt"
+    )]
     pub fn harvest_registry(&self, reg_text: &str, component_id: &str) -> Result<String> {
         if reg_text.trim().is_empty() {
             return Err(crate::error::MsiError::Validation {
@@ -938,7 +992,7 @@ impl Harvester {
             }
 
             if trimmed.starts_with('[') && trimmed.ends_with(']') {
-                let full_key = &trimmed[1..trimmed.len() - 1];
+                let full_key = &trimmed[1..trimmed.len().saturating_sub(1)];
                 if let Some((root_part, subkey_part)) = full_key.split_once(BACKSLASH) {
                     let root = match root_part {
                         "HKEY_CLASSES_ROOT" | "HKCR" => "HKCR",
@@ -1093,8 +1147,12 @@ fn sanitize_id(input: &str) -> String {
 /// 8.3 short filename string.
 fn make_8_3_name(name: &str) -> String {
     let parts: Vec<&str> = name.split('.').collect();
-    let base = parts[0];
-    let ext = if parts.len() > 1 { parts[1] } else { "" };
+    let base = parts.first().copied().unwrap_or_default();
+    let ext = if parts.len() > 1 {
+        parts.get(1).copied().unwrap_or_default()
+    } else {
+        ""
+    };
 
     let short_base = if base.len() > 6 {
         format!("{}~1", base[..6].to_ascii_uppercase())
@@ -1127,7 +1185,10 @@ fn make_8_3_name(name: &str) -> String {
 fn parse_reg_value(raw_val: &str) -> (&'static str, String) {
     let trimmed = raw_val.trim();
     if trimmed.starts_with(QUOTE) && trimmed.ends_with(QUOTE) && trimmed.len() >= 2 {
-        ("string", trimmed[1..trimmed.len() - 1].to_string())
+        (
+            "string",
+            trimmed[1..trimmed.len().saturating_sub(1)].to_string(),
+        )
     } else if let Some(hex_data) = trimmed.strip_prefix("dword:") {
         let num = u32::from_str_radix(hex_data.trim(), 16).unwrap_or(0);
         ("integer", num.to_string())
@@ -1178,7 +1239,7 @@ mod tests {
     #[test]
     fn test_harvest_directory() {
         let temp_dir = std::env::temp_dir().join("msi_harvest_test_suite");
-        let _ = fs::remove_dir_all(&temp_dir);
+        drop(fs::remove_dir_all(&temp_dir));
         assert!(fs::create_dir_all(temp_dir.join("sub-dir")).is_ok());
 
         assert!(fs::write(temp_dir.join("app.exe"), b"binary").is_ok());
@@ -1216,18 +1277,24 @@ mod tests {
             // SAFETY: geteuid is a thread-safe POSIX syscall with no preconditions.
             let is_root = unsafe { libc::geteuid() == 0 };
             let unreadable_sub = temp_dir.join("unreadable_dir");
-            let _ = fs::create_dir_all(&unreadable_sub);
-            let _ = fs::set_permissions(&unreadable_sub, fs::Permissions::from_mode(0o000));
+            drop(fs::create_dir_all(&unreadable_sub));
+            drop(fs::set_permissions(
+                &unreadable_sub,
+                fs::Permissions::from_mode(0o000),
+            ));
             assert_eq!(
                 harvester
                     .harvest_directory(&temp_dir, "FailGroup", "INSTALLFOLDER")
                     .is_ok(),
                 is_root
             );
-            let _ = fs::set_permissions(&unreadable_sub, fs::Permissions::from_mode(0o755));
+            drop(fs::set_permissions(
+                &unreadable_sub,
+                fs::Permissions::from_mode(0o755),
+            ));
         }
 
-        let _ = fs::remove_dir_all(&temp_dir);
+        drop(fs::remove_dir_all(&temp_dir));
     }
 
     /// Tests harvesting Windows `.reg` files into `WiX` `RegistryKey` and `RegistryValue` elements.
@@ -1310,13 +1377,13 @@ LineWithoutEquals
         assert!(com_xml.contains("ProgId Id="));
 
         let temp_dir = std::env::temp_dir().join("msi_harvest_build_test");
-        let _ = fs::create_dir_all(&temp_dir);
+        drop(fs::create_dir_all(&temp_dir));
         let res = harvester.harvest_build_outputs(&temp_dir, "BuildComponents");
         assert!(res.is_ok());
         let build_xml = res.unwrap_or_default();
         assert!(build_xml.contains("ComponentGroup Id="));
         assert!(build_xml.contains("BuildComponents"));
-        let _ = fs::remove_dir_all(&temp_dir);
+        drop(fs::remove_dir_all(&temp_dir));
 
         let harv_dbg = format!("{harvester:?}");
         assert!(harv_dbg.contains("Harvester"));
@@ -1350,7 +1417,7 @@ LineWithoutEquals
     #[test]
     fn test_harvester_gitignore_disk_rules_and_secondary_groups() {
         let temp_dir = std::env::temp_dir().join("msi_harvest_advanced_test");
-        let _ = fs::remove_dir_all(&temp_dir);
+        drop(fs::remove_dir_all(&temp_dir));
         assert!(fs::create_dir_all(temp_dir.join("cache").join("runtimes")).is_ok());
         assert!(fs::create_dir_all(temp_dir.join("cache").join("databases")).is_ok());
         assert!(fs::create_dir_all(temp_dir.join("ignored_dir")).is_ok());
@@ -1388,9 +1455,7 @@ LineWithoutEquals
 
         for xml in [
             harvester.harvest_directory(&temp_dir, "MainComponents", "INSTALLFOLDER"),
-            Err(MsiError::Io(crate::error::IoContext::from_string(
-                "simulated".to_string(),
-            ))),
+            Err(MsiError::from(std::io::Error::other("simulated"))),
         ]
         .into_iter()
         .flatten()
@@ -1413,7 +1478,7 @@ LineWithoutEquals
             assert!(xml.contains(r#"<ComponentGroup Id="OfflineCacheComponents">"#));
         }
 
-        let _ = fs::remove_dir_all(&temp_dir);
+        drop(fs::remove_dir_all(&temp_dir));
     }
 
     /// Tests the internal `matches_pattern` function across all wildcard, prefix, suffix, and boundary conditions.
@@ -1458,7 +1523,7 @@ LineWithoutEquals
     #[test]
     fn test_harvest_byte_for_byte_reproducibility() {
         let temp_dir = std::env::temp_dir().join("msi_harvest_repro_test");
-        let _ = fs::remove_dir_all(&temp_dir);
+        drop(fs::remove_dir_all(&temp_dir));
         assert!(fs::create_dir_all(temp_dir.join("sub")).is_ok());
 
         assert!(fs::write(temp_dir.join("file_b.txt"), b"BBB").is_ok());
@@ -1478,14 +1543,14 @@ LineWithoutEquals
         assert!(xml1.contains("cmp_file_b.txt"));
         assert!(xml1.contains("cmp_sub_file_c.txt"));
 
-        let _ = fs::remove_dir_all(&temp_dir);
+        drop(fs::remove_dir_all(&temp_dir));
     }
 
     /// Tests automatic multi-cabinet split-size partitioning.
     #[test]
     fn test_harvest_split_size_partitioning() {
         let temp_dir = std::env::temp_dir().join("msi_harvest_split_test");
-        let _ = fs::remove_dir_all(&temp_dir);
+        drop(fs::remove_dir_all(&temp_dir));
         assert!(fs::create_dir_all(&temp_dir).is_ok());
 
         // Write three 100-byte files
@@ -1504,14 +1569,14 @@ LineWithoutEquals
 
         assert!(xml.contains(r#"DiskId="2""#));
 
-        let _ = fs::remove_dir_all(&temp_dir);
+        drop(fs::remove_dir_all(&temp_dir));
     }
 
     /// Tests payload harvesting with manifest generation, payload copying, and offline cache injection.
     #[test]
     fn test_harvest_payload_options_manifest_and_copy() {
         let temp_dir = std::env::temp_dir().join("msi_harvest_payload_test");
-        let _ = fs::remove_dir_all(&temp_dir);
+        drop(fs::remove_dir_all(&temp_dir));
         let src_dir = temp_dir.join("repo");
         let cache_dir = temp_dir.join("cache_src");
         let out_dir = temp_dir.join("staged");
@@ -1555,7 +1620,7 @@ LineWithoutEquals
         assert!(manifest_content.contains("scripts/run.sh"));
         assert!(manifest_content.contains("cache/runtimes/node.tar.gz"));
 
-        let _ = fs::remove_dir_all(&temp_dir);
+        drop(fs::remove_dir_all(&temp_dir));
     }
 
     /// Tests `HarvestPayloadOptions` and `HarvestPayloadResult` derive implementations.
@@ -1612,13 +1677,13 @@ LineWithoutEquals
         assert!(matches_pattern("nested/docs/readme.md", "docs/"));
         assert!(!matches_pattern("docs_backup/file.txt", "docs/"));
     }
-    #[allow(clippy::cognitive_complexity)]
+
     /// Tests `generate_manifest`, `write_manifest`, and `copy_payload` edge cases.
     #[test]
     fn test_generate_manifest_and_write_manifest_edge_cases() {
         let temp_dir =
             std::env::temp_dir().join(format!("msi_harvest_manifest_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&temp_dir);
+        drop(fs::remove_dir_all(&temp_dir));
         let src_dir = temp_dir.join("src");
         assert!(fs::create_dir_all(&src_dir).is_ok());
 
@@ -1667,7 +1732,7 @@ LineWithoutEquals
         let non_dir_paths = harvester
             .generate_manifest(&src_dir.join("file1.txt"))
             .unwrap_or_default();
-        assert!(non_dir_paths.is_empty());
+        assert_eq!(non_dir_paths.len(), 0);
 
         // Split size with first file exceeding split (current_bytes == 0)
         let mut split_harvester = Harvester::new();
@@ -1750,131 +1815,50 @@ LineWithoutEquals
             let out_copy = temp_dir.join("fail_copy");
             assert_eq!(harvester.copy_payload(&src_dir, &out_copy).is_ok(), is_root);
 
-            let _ = fs::set_permissions(&unreadable_sub, fs::Permissions::from_mode(0o755));
-            let _ = fs::remove_dir_all(&unreadable_sub);
+            drop(fs::set_permissions(
+                &unreadable_sub,
+                fs::Permissions::from_mode(0o755),
+            ));
+            drop(fs::remove_dir_all(&unreadable_sub));
         }
 
-        let _ = fs::remove_dir_all(&temp_dir);
+        drop(fs::remove_dir_all(&temp_dir));
     }
-    #[allow(clippy::cognitive_complexity)]
-    /// Tests `harvest_payload` with various combinations of optional parameters and error conditions.
-    #[test]
-    #[allow(clippy::too_many_lines)]
-    fn test_harvest_payload_optional_branches() {
-        let temp_dir = std::env::temp_dir().join(format!("msi_harvest_opt_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&temp_dir);
-        assert!(fs::create_dir_all(temp_dir.join("src")).is_ok());
-        assert!(fs::write(temp_dir.join("src/app.bin"), b"bin").is_ok());
 
-        let harvester = Harvester::new();
-
-        // All options None
-        let minimal_opts = HarvestPayloadOptions::new();
-        let min_res = harvester
-            .harvest_payload(&temp_dir.join("src"), &minimal_opts)
-            .unwrap_or_default();
-        assert_eq!(min_res.file_count, 1);
-
-        // include_cache pointing to a file (not a dir)
-        let cache_file = temp_dir.join("not_a_cache_dir.txt");
-        assert!(fs::write(&cache_file, b"data").is_ok());
-        let bad_cache_opts = HarvestPayloadOptions {
-            include_cache: Some(cache_file.clone()),
-            ..HarvestPayloadOptions::new()
-        };
-        let bad_cache_res = harvester
-            .harvest_payload(&temp_dir.join("src"), &bad_cache_opts)
-            .unwrap_or_default();
-        assert_eq!(bad_cache_res.file_count, 1);
-
-        // Empty manifest with manifest_file option
-        let empty_dir = temp_dir.join("empty_src");
-        assert!(fs::create_dir_all(&empty_dir).is_ok());
-        let empty_mf = temp_dir.join("empty_mf.txt");
-        let empty_opts = HarvestPayloadOptions {
-            manifest_file: Some(empty_mf.clone()),
-            ..HarvestPayloadOptions::new()
-        };
-        let empty_res = harvester
-            .harvest_payload(&empty_dir, &empty_opts)
-            .unwrap_or_default();
-        assert_eq!(empty_res.file_count, 0);
-        assert!(empty_mf.exists());
-
-        // output_dir with include_cache: None
-        let out_dir = temp_dir.join("out");
-        let opts_no_cache = HarvestPayloadOptions {
-            output_dir: Some(out_dir.clone()),
-            include_cache: None,
-            ..HarvestPayloadOptions::new()
-        };
-        let res_no_cache = harvester
-            .harvest_payload(&temp_dir.join("src"), &opts_no_cache)
-            .unwrap_or_default();
-        assert_eq!(res_no_cache.file_count, 1);
-        assert!(out_dir.join("app.bin").exists());
-
-        // output_dir with include_cache: Some(file) (not a dir)
-        let out_dir2 = temp_dir.join("out2");
-        let opts_bad_cache_out = HarvestPayloadOptions {
-            output_dir: Some(out_dir2),
-            include_cache: Some(cache_file),
-            ..HarvestPayloadOptions::new()
-        };
-        let res_bad_cache_out = harvester
-            .harvest_payload(&temp_dir.join("src"), &opts_bad_cache_out)
-            .unwrap_or_default();
-        assert_eq!(res_bad_cache_out.file_count, 1);
-
-        // Error branches:
+    /// Exercises filesystem and Unix permission failure branches in `Harvester::harvest_payload`.
+    fn assert_harvest_payload_error_branches(
+        harvester: &Harvester,
+        temp_dir: &Path,
+        empty_dir: &Path,
+    ) {
+        let src_dir = temp_dir.join("src");
         let src_file = temp_dir.join("src/app.bin");
 
-        // 1. wix_fragment parent cannot be created
-        let bad_frag_parent = HarvestPayloadOptions {
-            wix_fragment: Some(src_file.join("sub/frag.wxs")),
-            ..HarvestPayloadOptions::new()
-        };
-        assert!(harvester
-            .harvest_payload(&temp_dir.join("src"), &bad_frag_parent)
-            .is_err());
+        for opts in [
+            HarvestPayloadOptions {
+                wix_fragment: Some(src_file.join("sub/frag.wxs")),
+                ..HarvestPayloadOptions::new()
+            },
+            HarvestPayloadOptions {
+                wix_fragment: Some(empty_dir.to_path_buf()),
+                ..HarvestPayloadOptions::new()
+            },
+            HarvestPayloadOptions {
+                manifest_file: Some(src_file.join("sub/mf.txt")),
+                ..HarvestPayloadOptions::new()
+            },
+            HarvestPayloadOptions {
+                manifest_file: Some(empty_dir.to_path_buf()),
+                ..HarvestPayloadOptions::new()
+            },
+            HarvestPayloadOptions {
+                output_dir: Some(src_file),
+                ..HarvestPayloadOptions::new()
+            },
+        ] {
+            assert!(harvester.harvest_payload(&src_dir, &opts).is_err());
+        }
 
-        // 2. wix_fragment write fails (target is an existing directory)
-        let bad_frag_write = HarvestPayloadOptions {
-            wix_fragment: Some(empty_dir.clone()),
-            ..HarvestPayloadOptions::new()
-        };
-        assert!(harvester
-            .harvest_payload(&temp_dir.join("src"), &bad_frag_write)
-            .is_err());
-
-        // 3. manifest_file parent cannot be created
-        let bad_mf_parent = HarvestPayloadOptions {
-            manifest_file: Some(src_file.join("sub/mf.txt")),
-            ..HarvestPayloadOptions::new()
-        };
-        assert!(harvester
-            .harvest_payload(&temp_dir.join("src"), &bad_mf_parent)
-            .is_err());
-
-        // 4. manifest_file write fails (target is an existing directory)
-        let bad_mf_write = HarvestPayloadOptions {
-            manifest_file: Some(empty_dir),
-            ..HarvestPayloadOptions::new()
-        };
-        assert!(harvester
-            .harvest_payload(&temp_dir.join("src"), &bad_mf_write)
-            .is_err());
-
-        // 5. copy_payload fails for output_dir
-        let bad_copy_opts = HarvestPayloadOptions {
-            output_dir: Some(src_file),
-            ..HarvestPayloadOptions::new()
-        };
-        assert!(harvester
-            .harvest_payload(&temp_dir.join("src"), &bad_copy_opts)
-            .is_err());
-
-        // 5b. copy_payload fails for cache directory when out_dir/cache is an existing file
         let cache_valid_dir = temp_dir.join("valid_cache_dir");
         assert!(fs::create_dir_all(&cache_valid_dir).is_ok());
         assert!(fs::write(cache_valid_dir.join("cached.bin"), b"cached").is_ok());
@@ -1887,35 +1871,30 @@ LineWithoutEquals
             ..HarvestPayloadOptions::new()
         };
         assert!(harvester
-            .harvest_payload(&temp_dir.join("src"), &bad_cache_out_opts)
+            .harvest_payload(&src_dir, &bad_cache_out_opts)
             .is_err());
 
-        // 6. Unix permission errors for harvest_directory, generate_manifest, and cache copying
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             // SAFETY: geteuid is a thread-safe POSIX syscall with no preconditions.
             let is_root = unsafe { libc::geteuid() == 0 };
-            let unreadable_sub = temp_dir.join("src/unreadable");
+            let unreadable_sub = src_dir.join("unreadable");
             assert!(fs::create_dir_all(&unreadable_sub).is_ok());
             assert!(
                 fs::set_permissions(&unreadable_sub, fs::Permissions::from_mode(0o000)).is_ok()
             );
-
-            // Fails in harvest_directory
             assert_eq!(
                 harvester
-                    .harvest_payload(&temp_dir.join("src"), &minimal_opts)
+                    .harvest_payload(&src_dir, &HarvestPayloadOptions::new())
                     .is_ok(),
                 is_root
             );
-
             assert!(
                 fs::set_permissions(&unreadable_sub, fs::Permissions::from_mode(0o755)).is_ok()
             );
-            let _ = fs::remove_dir_all(&unreadable_sub);
+            assert!(fs::remove_dir_all(&unreadable_sub).is_ok());
 
-            // Fails in generate_manifest(cache_dir)
             let cache_dir = temp_dir.join("unreadable_cache");
             assert!(fs::create_dir_all(cache_dir.join("sub")).is_ok());
             assert!(
@@ -1928,31 +1907,108 @@ LineWithoutEquals
             };
             assert_eq!(
                 harvester
-                    .harvest_payload(&temp_dir.join("src"), &bad_cache_manifest)
+                    .harvest_payload(&src_dir, &bad_cache_manifest)
                     .is_ok(),
                 is_root
             );
 
-            // Fails in copy_payload(cache_dir)
             let bad_cache_copy = HarvestPayloadOptions {
                 include_cache: Some(cache_dir.clone()),
                 output_dir: Some(temp_dir.join("valid_out")),
                 ..HarvestPayloadOptions::new()
             };
             assert_eq!(
-                harvester
-                    .harvest_payload(&temp_dir.join("src"), &bad_cache_copy)
-                    .is_ok(),
+                harvester.harvest_payload(&src_dir, &bad_cache_copy).is_ok(),
                 is_root
             );
-
-            let _ = fs::set_permissions(cache_dir.join("sub"), fs::Permissions::from_mode(0o755));
-            let _ = fs::remove_dir_all(&cache_dir);
+            assert!(
+                fs::set_permissions(cache_dir.join("sub"), fs::Permissions::from_mode(0o755))
+                    .is_ok()
+            );
+            assert!(fs::remove_dir_all(&cache_dir).is_ok());
         }
-
-        let _ = fs::remove_dir_all(&temp_dir);
     }
-    #[allow(clippy::cognitive_complexity)]
+
+    /// Tests `harvest_payload` with various combinations of optional parameters and error conditions.
+    #[test]
+    fn test_harvest_payload_optional_branches() {
+        let temp_dir = std::env::temp_dir().join(format!("msi_harvest_opt_{}", std::process::id()));
+        drop(fs::remove_dir_all(&temp_dir));
+        assert!(fs::create_dir_all(temp_dir.join("src")).is_ok());
+        assert!(fs::write(temp_dir.join("src/app.bin"), b"bin").is_ok());
+
+        let harvester = Harvester::new();
+        let minimal_opts = HarvestPayloadOptions::new();
+        assert_eq!(
+            harvester
+                .harvest_payload(&temp_dir.join("src"), &minimal_opts)
+                .unwrap_or_default()
+                .file_count,
+            1
+        );
+
+        let cache_file = temp_dir.join("not_a_cache_dir.txt");
+        assert!(fs::write(&cache_file, b"data").is_ok());
+        let bad_cache_opts = HarvestPayloadOptions {
+            include_cache: Some(cache_file.clone()),
+            ..HarvestPayloadOptions::new()
+        };
+        assert_eq!(
+            harvester
+                .harvest_payload(&temp_dir.join("src"), &bad_cache_opts)
+                .unwrap_or_default()
+                .file_count,
+            1
+        );
+
+        let empty_dir = temp_dir.join("empty_src");
+        assert!(fs::create_dir_all(&empty_dir).is_ok());
+        let empty_mf = temp_dir.join("empty_mf.txt");
+        let empty_opts = HarvestPayloadOptions {
+            manifest_file: Some(empty_mf.clone()),
+            ..HarvestPayloadOptions::new()
+        };
+        assert_eq!(
+            harvester
+                .harvest_payload(&empty_dir, &empty_opts)
+                .unwrap_or_default()
+                .file_count,
+            0
+        );
+        assert!(empty_mf.exists());
+
+        let out_dir = temp_dir.join("out");
+        let opts_no_cache = HarvestPayloadOptions {
+            output_dir: Some(out_dir.clone()),
+            include_cache: None,
+            ..HarvestPayloadOptions::new()
+        };
+        assert_eq!(
+            harvester
+                .harvest_payload(&temp_dir.join("src"), &opts_no_cache)
+                .unwrap_or_default()
+                .file_count,
+            1
+        );
+        assert!(out_dir.join("app.bin").exists());
+
+        let opts_bad_cache_out = HarvestPayloadOptions {
+            output_dir: Some(temp_dir.join("out2")),
+            include_cache: Some(cache_file),
+            ..HarvestPayloadOptions::new()
+        };
+        assert_eq!(
+            harvester
+                .harvest_payload(&temp_dir.join("src"), &opts_bad_cache_out)
+                .unwrap_or_default()
+                .file_count,
+            1
+        );
+
+        assert_harvest_payload_error_branches(&harvester, &temp_dir, &empty_dir);
+        assert!(fs::remove_dir_all(&temp_dir).is_ok());
+    }
+
     /// Tests `LibScript` parity: RFC 4122 v5 GUID generation, default artifact exclusions, `include_msi` toggle, and deep path ID hashing.
     #[test]
     fn test_harvest_libscript_parity_and_guid_v5() {
@@ -1999,7 +2055,7 @@ LineWithoutEquals
         // 3. Test default exclusion filtering for artifacts (.git, tests_tmp, __pycache__, .DS_Store, Thumbs.db, .pyc, .tmp, .msi)
         let temp_dir =
             std::env::temp_dir().join(format!("msi_harvest_parity_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&temp_dir);
+        drop(fs::remove_dir_all(&temp_dir));
         assert!(fs::create_dir_all(temp_dir.join(".git")).is_ok());
         assert!(fs::create_dir_all(temp_dir.join("tests_tmp")).is_ok());
         assert!(fs::create_dir_all(temp_dir.join("sub/__pycache__")).is_ok());
@@ -2078,7 +2134,7 @@ LineWithoutEquals
             .unwrap_or_default();
         assert!(!xml_win32.contains("Win64=\"yes\""));
 
-        let _ = fs::remove_dir_all(&temp_dir);
+        drop(fs::remove_dir_all(&temp_dir));
     }
 
     /// Tests generating `CMake` Package Registry fragments for per-machine and per-user scopes.

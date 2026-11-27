@@ -1,8 +1,9 @@
-//! String conversion and translation utilities for Win32 API endpoints.
+//! String conversion and output-buffer sizing utilities for Win32 MSI API endpoints.
 //!
-//! Handles safe conversion from UTF-8 strings in Rust to ANSI (`A`) and Unicode (`W`)
-//! string representations requested by Win32 callers.
+//! Translates UTF-8 Rust strings to and from ANSI (`LPCSTR`/`LPSTR`) and UTF-16LE (`LPCWSTR`/`LPWSTR`)
+//! buffers using the standard Windows Installer `ERROR_MORE_DATA` sizing protocol.
 
+use std::ffi::CStr;
 use std::slice;
 
 use super::{
@@ -10,130 +11,140 @@ use super::{
     ERROR_SUCCESS,
 };
 
-/// A strongly-typed wrapper for a null-terminated UTF-16 Win32 string pointer (`LPCWSTR`).
+/// Strongly-typed wrapper around a NUL-terminated UTF-16 Win32 string pointer (`LPCWSTR`).
 #[repr(transparent)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WideString(pub Lpcwstr);
 
 impl WideString {
-    /// Safely converts this `WideString` into a Rust `String`.
+    /// Decodes this NUL-terminated UTF-16 pointer into an owned Rust [`String`].
     ///
     /// # Returns
     ///
-    /// * `Some(String)` if successful.
-    /// * `None` if the pointer is null or string is improperly formed.
+    /// `Some(String)` if non-null and valid UTF-16, or `None` if null or ill-formed.
+    ///
+    /// # Safety
+    ///
+    /// If `self.0` is non-null, it must point to a valid NUL-terminated sequence of `u16` code units.
     #[must_use]
-    pub fn to_string(&self) -> Option<String> {
-        lpcwstr_to_string(self.0)
+    pub unsafe fn to_string(&self) -> Option<String> {
+        // SAFETY: Caller upholds the `LPCWSTR` NUL-termination invariant on `self.0`.
+        unsafe { lpcwstr_to_string(self.0) }
     }
 }
 
-/// A strongly-typed wrapper for a null-terminated ANSI Win32 string pointer (`LPCSTR`).
+/// Strongly-typed wrapper around a NUL-terminated ANSI/UTF-8 Win32 string pointer (`LPCSTR`).
 #[repr(transparent)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AnsiString(pub Lpcstr);
 
 impl AnsiString {
-    /// Safely converts this `AnsiString` into a Rust `String`.
+    /// Decodes this NUL-terminated `LPCSTR` pointer into an owned Rust [`String`].
     ///
     /// # Returns
     ///
-    /// * `Some(String)` if successful.
-    /// * `None` if the pointer is null or string is improperly formed.
+    /// `Some(String)` if non-null and valid UTF-8/ASCII, or `None` if null or ill-formed.
+    ///
+    /// # Safety
+    ///
+    /// If `self.0` is non-null, it must point to a valid NUL-terminated C string.
     #[must_use]
-    pub fn to_string(&self) -> Option<String> {
-        lpcstr_to_string(self.0)
+    pub unsafe fn to_string(&self) -> Option<String> {
+        // SAFETY: Caller upholds the `LPCSTR` NUL-termination invariant on `self.0`.
+        unsafe { lpcstr_to_string(self.0) }
     }
 }
 
-/// Safely converts a null-terminated UTF-16 Win32 string (`LPCWSTR`) into a Rust `String`.
+/// Converts a NUL-terminated UTF-16 Win32 string (`LPCWSTR`) into a Rust [`String`].
 ///
 /// # Arguments
 ///
-/// * `s` - Pointer to the null-terminated UTF-16 string.
+/// * `s` - Pointer to a NUL-terminated UTF-16 string, or `NULL`.
 ///
 /// # Returns
 ///
-/// * `Some(String)` if successful.
-/// * `None` if the pointer is null or string is improperly formed.
+/// `Some(String)` when `s` is non-null and valid UTF-16, or `None` otherwise.
+///
+/// # Safety
+///
+/// If `s` is non-null, it must point to readable `u16` memory terminated by a `0u16` code unit.
 #[must_use]
-#[allow(clippy::not_unsafe_ptr_arg_deref)]
-pub fn lpcwstr_to_string(s: Lpcwstr) -> Option<String> {
+pub unsafe fn lpcwstr_to_string(s: Lpcwstr) -> Option<String> {
     if s.is_null() {
         return None;
     }
 
-    // Find the null terminator
-    let mut len = 0;
-    // SAFETY: We assume the pointer is valid and properly null-terminated per Win32 conventions.
+    let mut len = 0usize;
+    // SAFETY: Caller guarantees non-null `s` is a valid NUL-terminated `u16` sequence.
     unsafe {
         while *s.add(len) != 0 {
-            len += 1;
+            len = len.saturating_add(1);
         }
     }
 
-    // SAFETY: Slice is within bounds of the null-terminated string.
+    // SAFETY: `s` has `len` contiguous `u16` elements prior to the NUL terminator.
     let slice = unsafe { slice::from_raw_parts(s, len) };
     String::from_utf16(slice).ok()
 }
 
-/// Safely converts a null-terminated ANSI Win32 string (`LPCSTR`) into a Rust `String`.
+/// Converts a NUL-terminated narrow Win32 string (`LPCSTR`) into a Rust [`String`].
 ///
 /// # Arguments
 ///
-/// * `s` - Pointer to the null-terminated string.
+/// * `s` - Pointer to a NUL-terminated byte string, or `NULL`.
 ///
 /// # Returns
 ///
-/// * `Some(String)` if successful.
-/// * `None` if the pointer is null or string is improperly formed.
+/// `Some(String)` when `s` is non-null and valid UTF-8/ASCII, or `None` otherwise.
+///
+/// # Safety
+///
+/// If `s` is non-null, it must point to readable `i8` memory terminated by a NUL (`0`) byte.
 #[must_use]
-#[allow(clippy::not_unsafe_ptr_arg_deref)]
-pub fn lpcstr_to_string(s: Lpcstr) -> Option<String> {
+pub unsafe fn lpcstr_to_string(s: Lpcstr) -> Option<String> {
     if s.is_null() {
         return None;
     }
 
-    // SAFETY: We assume the pointer is valid and properly null-terminated.
-    let c_str = unsafe { std::ffi::CStr::from_ptr(s) };
-
-    // In a real implementation, this would translate from the active code page (ACP)
-    // to UTF-8. For non-Windows environments and standard MSI properties, UTF-8 or ASCII
-    // is assumed as a baseline.
+    // SAFETY: Caller guarantees non-null `s` points to a valid NUL-terminated C string.
+    let c_str = unsafe { CStr::from_ptr(s) };
     c_str.to_str().ok().map(ToOwned::to_owned)
 }
 
-/// Copies a Rust string into a Win32 Unicode (`W`) output buffer.
+/// Copies a UTF-8 string into a Win32 Unicode (`LPWSTR`) output buffer following the MSI sizing contract.
 ///
-/// Calculates length required, and populates the buffer if sufficient space is available.
-/// If `buffer` is null or `pcch` is insufficient, `pcch` is updated with the required size
-/// (not including the null terminator) and `ERROR_MORE_DATA` is returned.
+/// When `buffer` is `NULL` or `*pcch <= required_chars`, updates `*pcch` to `required_chars`
+/// (excluding the trailing NUL) and returns `ERROR_MORE_DATA` (or `ERROR_SUCCESS` if both `buffer`
+/// and `pcch` are `NULL`).
 ///
 /// # Arguments
 ///
-/// * `value` - The string to copy.
-/// * `buffer` - Pointer to the output buffer (`LPWSTR`).
-/// * `pcch` - Pointer to the `DWORD` specifying the buffer size (in characters). Updated on return.
+/// * `value` - Source UTF-8 string to encode as UTF-16LE.
+/// * `buffer` - Optional destination `LPWSTR` buffer.
+/// * `pcch` - In/out character count pointer (`DWORD*`), updated to character length excluding NUL.
 ///
 /// # Returns
 ///
-/// `ERROR_SUCCESS` or `ERROR_MORE_DATA`.
-#[allow(clippy::not_unsafe_ptr_arg_deref)]
-pub fn string_to_lpwstr(value: &str, buffer: Lpwstr, pcch: *mut Dword) -> u32 {
+/// `ERROR_SUCCESS`, `ERROR_MORE_DATA`, or `ERROR_INVALID_PARAMETER`.
+///
+/// # Safety
+///
+/// If `pcch` is non-null, it must point to a readable and writable `Dword`.
+/// If `buffer` is non-null and `pcch` is non-null, `buffer` must be writable for at least `*pcch` `u16` elements.
+pub unsafe fn string_to_lpwstr(value: &str, buffer: Lpwstr, pcch: *mut Dword) -> Uint {
     let utf16: Vec<u16> = value.encode_utf16().collect();
     let req_chars = Dword::try_from(utf16.len()).unwrap_or(0);
 
     if pcch.is_null() {
-        // Technically an invalid parameter if buffer is provided, but Windows MSI tolerates it
-        // if we just return SUCCESS when buffer is null too, but let's be strict or safe.
         if !buffer.is_null() {
             return ERROR_INVALID_PARAMETER;
         }
-        return ERROR_SUCCESS; // Just a length probe without a length pointer? Not useful.
+        return ERROR_SUCCESS;
     }
 
-    // SAFETY: We assume `pcch` is a valid pointer.
+    // SAFETY: `pcch` is non-null and caller guarantees it points to a valid readable/writable `Dword`.
     let provided_chars = unsafe { *pcch };
+    // SAFETY: `pcch` is non-null and writable.
     unsafe {
         *pcch = req_chars;
     }
@@ -142,34 +153,38 @@ pub fn string_to_lpwstr(value: &str, buffer: Lpwstr, pcch: *mut Dword) -> u32 {
         return ERROR_MORE_DATA;
     }
 
-    // Copy the string and add the null terminator.
-    // SAFETY: We have verified `provided_chars` is strictly greater than `req_chars`.
+    // SAFETY: `buffer` is non-null and `provided_chars > req_chars == utf16.len()`, so writing
+    // `utf16.len() + 1` `u16` units stays within caller-allocated writable capacity.
     unsafe {
-        let slice = slice::from_raw_parts_mut(buffer, provided_chars as usize);
-        slice[..utf16.len()].copy_from_slice(&utf16);
-        slice[utf16.len()] = 0;
+        let out = slice::from_raw_parts_mut(buffer, provided_chars as usize);
+        msi::slice_copy(out, ..utf16.len(), &utf16);
+        msi::slice_set(out, utf16.len(), 0);
     }
 
     ERROR_SUCCESS
 }
 
-/// Copies a Rust string into a Win32 ANSI (`A`) output buffer.
+/// Copies a UTF-8 string into a Win32 narrow (`LPSTR`) output buffer following the MSI sizing contract.
 ///
-/// Calculates length required, and populates the buffer if sufficient space is available.
-/// If `buffer` is null or `pcch` is insufficient, `pcch` is updated with the required size
-/// (not including the null terminator) and `ERROR_MORE_DATA` is returned.
+/// When `buffer` is `NULL` or `*pcch <= required_bytes`, updates `*pcch` to `required_bytes`
+/// (excluding the trailing NUL) and returns `ERROR_MORE_DATA` (or `ERROR_SUCCESS` if both `buffer`
+/// and `pcch` are `NULL`).
 ///
 /// # Arguments
 ///
-/// * `value` - The string to copy.
-/// * `buffer` - Pointer to the output buffer (`LPSTR`).
-/// * `pcch` - Pointer to the `DWORD` specifying the buffer size (in characters). Updated on return.
+/// * `value` - Source UTF-8 string to write into `buffer`.
+/// * `buffer` - Optional destination `LPSTR` buffer.
+/// * `pcch` - In/out character count pointer (`DWORD*`), updated to byte length excluding NUL.
 ///
 /// # Returns
 ///
-/// `ERROR_SUCCESS` or `ERROR_MORE_DATA`.
-#[allow(clippy::not_unsafe_ptr_arg_deref)]
-pub fn string_to_lpstr(value: &str, buffer: Lpstr, pcch: *mut Dword) -> u32 {
+/// `ERROR_SUCCESS`, `ERROR_MORE_DATA`, or `ERROR_INVALID_PARAMETER`.
+///
+/// # Safety
+///
+/// If `pcch` is non-null, it must point to a readable and writable `Dword`.
+/// If `buffer` is non-null and `pcch` is non-null, `buffer` must be writable for at least `*pcch` bytes.
+pub unsafe fn string_to_lpstr(value: &str, buffer: Lpstr, pcch: *mut Dword) -> Uint {
     let bytes = value.as_bytes();
     let req_chars = Dword::try_from(bytes.len()).unwrap_or(0);
 
@@ -180,8 +195,9 @@ pub fn string_to_lpstr(value: &str, buffer: Lpstr, pcch: *mut Dword) -> u32 {
         return ERROR_SUCCESS;
     }
 
-    // SAFETY: We assume `pcch` is a valid pointer.
+    // SAFETY: `pcch` is non-null and caller guarantees it points to a valid readable/writable `Dword`.
     let provided_chars = unsafe { *pcch };
+    // SAFETY: `pcch` is non-null and writable.
     unsafe {
         *pcch = req_chars;
     }
@@ -190,401 +206,400 @@ pub fn string_to_lpstr(value: &str, buffer: Lpstr, pcch: *mut Dword) -> u32 {
         return ERROR_MORE_DATA;
     }
 
-    // Copy the string and add the null terminator.
-    // SAFETY: We have verified `provided_chars` is strictly greater than `req_chars`.
+    // SAFETY: `buffer` is non-null and `provided_chars > req_chars == bytes.len()`, so writing
+    // `bytes.len() + 1` bytes stays within caller-allocated writable capacity.
     unsafe {
-        let slice = slice::from_raw_parts_mut(buffer.cast::<u8>(), provided_chars as usize);
-        slice[..bytes.len()].copy_from_slice(bytes);
-        slice[bytes.len()] = 0;
+        let out = slice::from_raw_parts_mut(buffer.cast::<u8>(), provided_chars as usize);
+        msi::slice_copy(out, ..bytes.len(), bytes);
+        msi::slice_set(out, bytes.len(), 0);
     }
 
     ERROR_SUCCESS
 }
 
-/// Load localized string from resources (Unicode).
+/// Writes a UTF-8 string into a Win32 Unicode (`LPWSTR`) output buffer or probes its length.
+///
+/// When `buffer == NULL` and `pcch != NULL`, sets `*pcch = required_chars` and returns `ERROR_SUCCESS`;
+/// otherwise delegates to [`string_to_lpwstr`].
+///
+/// # Arguments
+///
+/// * `value` - UTF-8 string value to write.
+/// * `buffer` - Optional UTF-16 destination buffer (`LPWSTR`).
+/// * `pcch` - In/out buffer capacity pointer (`DWORD*`).
+///
+/// # Returns
+///
+/// `ERROR_SUCCESS`, `ERROR_MORE_DATA`, or `ERROR_INVALID_PARAMETER`.
+///
+/// # Safety
+///
+/// Same pointer validity requirements as [`string_to_lpwstr`].
+pub unsafe fn write_win32_out_string_w(value: &str, buffer: Lpwstr, pcch: *mut Dword) -> Uint {
+    if buffer.is_null() && !pcch.is_null() {
+        let req_chars = Dword::try_from(value.encode_utf16().count()).unwrap_or(0);
+        // SAFETY: `pcch` was checked non-null and caller guarantees writability.
+        unsafe {
+            *pcch = req_chars;
+        }
+        return ERROR_SUCCESS;
+    }
+    // SAFETY: Caller upholds `buffer` and `pcch` pointer validity invariants.
+    unsafe { string_to_lpwstr(value, buffer, pcch) }
+}
+
+/// Writes a UTF-8 string into a Win32 narrow (`LPSTR`) output buffer or probes its length.
+///
+/// When `buffer == NULL` and `pcch != NULL`, sets `*pcch = required_bytes` and returns `ERROR_SUCCESS`;
+/// otherwise delegates to [`string_to_lpstr`].
+///
+/// # Arguments
+///
+/// * `value` - UTF-8 string value to write.
+/// * `buffer` - Optional narrow destination buffer (`LPSTR`).
+/// * `pcch` - In/out buffer capacity pointer (`DWORD*`).
+///
+/// # Returns
+///
+/// `ERROR_SUCCESS`, `ERROR_MORE_DATA`, or `ERROR_INVALID_PARAMETER`.
+///
+/// # Safety
+///
+/// Same pointer validity requirements as [`string_to_lpstr`].
+pub unsafe fn write_win32_out_string_a(value: &str, buffer: Lpstr, pcch: *mut Dword) -> Uint {
+    if buffer.is_null() && !pcch.is_null() {
+        let req_chars = Dword::try_from(value.len()).unwrap_or(0);
+        // SAFETY: `pcch` was checked non-null and caller guarantees writability.
+        unsafe {
+            *pcch = req_chars;
+        }
+        return ERROR_SUCCESS;
+    }
+    // SAFETY: Caller upholds `buffer` and `pcch` pointer validity invariants.
+    unsafe { string_to_lpstr(value, buffer, pcch) }
+}
+
+/// Writes a 38-character canonical GUID plus NUL into a fixed 39-`WCHAR` Win32 buffer (`lpProductBuf`).
+///
+/// # Arguments
+///
+/// * `guid` - Formatted GUID string (up to 38 characters).
+/// * `buffer` - Destination 39-`u16` buffer (`LPWSTR`).
+///
+/// # Returns
+///
+/// `ERROR_SUCCESS` when copied, `ERROR_INVALID_PARAMETER` if `buffer` is null, or `ERROR_MORE_DATA` if `guid` exceeds 38 chars.
+///
+/// # Safety
+///
+/// If `buffer` is non-null, it must point to at least 39 writable `u16` elements.
+pub unsafe fn write_win32_guid_buf39_w(guid: &str, buffer: Lpwstr) -> Uint {
+    if buffer.is_null() {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let mut cch: Dword = 39;
+    // SAFETY: `buffer` is non-null with 39 writable `u16` units and `cch` is a valid local `Dword`.
+    unsafe { string_to_lpwstr(guid, buffer, &raw mut cch) }
+}
+
+/// Writes a 38-character canonical GUID plus NUL into a fixed 39-byte Win32 buffer (`lpProductBuf`).
+///
+/// # Arguments
+///
+/// * `guid` - Formatted GUID string (up to 38 bytes).
+/// * `buffer` - Destination 39-byte buffer (`LPSTR`).
+///
+/// # Returns
+///
+/// `ERROR_SUCCESS` when copied, `ERROR_INVALID_PARAMETER` if `buffer` is null, or `ERROR_MORE_DATA` if `guid` exceeds 38 bytes.
+///
+/// # Safety
+///
+/// If `buffer` is non-null, it must point to at least 39 writable `i8` elements.
+pub unsafe fn write_win32_guid_buf39_a(guid: &str, buffer: Lpstr) -> Uint {
+    if buffer.is_null() {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let mut cch: Dword = 39;
+    // SAFETY: `buffer` is non-null with 39 writable bytes and `cch` is a valid local `Dword`.
+    unsafe { string_to_lpstr(guid, buffer, &raw mut cch) }
+}
+
+/// Loads a localized installer string resource into a UTF-16 buffer (`MsiLoadStringW`).
+///
+/// # Arguments
+///
+/// * `hInstall` - Optional installer handle (`MSIHANDLE`).
+/// * `uStringID` - Numeric string resource identifier.
+/// * `lpValueBuf` - Destination UTF-16 buffer, or `NULL` when querying size.
+/// * `pcchValueBuf` - In/out buffer capacity in `WCHAR`s.
+///
+/// # Returns
+///
+/// `ERROR_SUCCESS` on valid buffer/size arguments, or `ERROR_INVALID_PARAMETER` if both pointers are `NULL`.
+///
+/// # Safety
+///
+/// If `lpValueBuf` or `pcchValueBuf` is non-null, it must point to valid writable memory matching `*pcchValueBuf`.
 #[cfg_attr(not(test), no_mangle)]
 #[inline(never)]
-#[allow(non_snake_case)]
-#[allow(unused_variables)]
-pub extern "system" fn MsiLoadStringW(
-    hInstall: crate::handles::MsiHandle,
+pub unsafe extern "system" fn MsiLoadStringW(
+    hInstall: crate::handles::RawMsiHandle,
     uStringID: Uint,
     lpValueBuf: Lpwstr,
     pcchValueBuf: *mut Dword,
 ) -> Uint {
-    let result = std::panic::catch_unwind(|| {
+    std::panic::catch_unwind(|| {
         if lpValueBuf.is_null() && pcchValueBuf.is_null() {
             return ERROR_INVALID_PARAMETER;
         }
-        ERROR_SUCCESS
-    });
-    result.unwrap_or(super::ERROR_INSTALL_FAILURE)
+        // SAFETY: Caller guarantees valid output buffer / length pointers.
+        unsafe { write_win32_out_string_w("", lpValueBuf, pcchValueBuf) }
+    })
+    .unwrap_or(super::ERROR_INSTALL_FAILURE)
 }
 
-/// Load localized string from resources (ANSI).
+/// Loads a localized installer string resource into an ANSI buffer (`MsiLoadStringA`).
+///
+/// # Arguments
+///
+/// * `hInstall` - Optional installer handle (`MSIHANDLE`).
+/// * `uStringID` - Numeric string resource identifier.
+/// * `lpValueBuf` - Destination narrow buffer, or `NULL` when querying size.
+/// * `pcchValueBuf` - In/out buffer capacity in bytes.
+///
+/// # Returns
+///
+/// `ERROR_SUCCESS` on valid buffer/size arguments, or `ERROR_INVALID_PARAMETER` if both pointers are `NULL`.
+///
+/// # Safety
+///
+/// If `lpValueBuf` or `pcchValueBuf` is non-null, it must point to valid writable memory matching `*pcchValueBuf`.
 #[cfg_attr(not(test), no_mangle)]
 #[inline(never)]
-#[allow(non_snake_case)]
-#[allow(unused_variables)]
-pub extern "system" fn MsiLoadStringA(
-    hInstall: crate::handles::MsiHandle,
+pub unsafe extern "system" fn MsiLoadStringA(
+    hInstall: crate::handles::RawMsiHandle,
     uStringID: Uint,
     lpValueBuf: Lpstr,
     pcchValueBuf: *mut Dword,
 ) -> Uint {
-    let result = std::panic::catch_unwind(|| {
+    std::panic::catch_unwind(|| {
         if lpValueBuf.is_null() && pcchValueBuf.is_null() {
             return ERROR_INVALID_PARAMETER;
         }
-        ERROR_SUCCESS
-    });
-    result.unwrap_or(super::ERROR_INSTALL_FAILURE)
+        // SAFETY: Caller guarantees valid output buffer / length pointers.
+        unsafe { write_win32_out_string_a("", lpValueBuf, pcchValueBuf) }
+    })
+    .unwrap_or(super::ERROR_INSTALL_FAILURE)
 }
 
 #[cfg(test)]
 mod tests {
-    #![allow(
-        clippy::too_many_lines,
-        clippy::cognitive_complexity,
-        clippy::similar_names,
-        clippy::shadow_unrelated,
-        clippy::borrow_as_ptr
-    )]
     use super::*;
     use std::ptr;
 
+    /// Verifies `WideString`, `AnsiString`, `lpcwstr_to_string`, and `lpcstr_to_string` decoding and null/invalid handling.
     #[test]
-    fn test_wide_string_ansi_string_wrappers() {
+    fn test_wide_and_ansi_string_decoding() {
         let mut utf16: Vec<u16> = "TestW".encode_utf16().collect();
         utf16.push(0);
-        let ws = WideString(utf16.as_ptr());
-        assert_eq!(ws.to_string().as_deref(), Some("TestW"));
-        let ws_null = WideString(ptr::null());
-        assert_eq!(ws_null.to_string(), None);
-
+        let bad_utf16 = [0xD800u16, 0u16];
         let bytes = b"TestA\0";
-        let as_str = AnsiString(bytes.as_ptr().cast::<i8>());
-        assert_eq!(as_str.to_string().as_deref(), Some("TestA"));
-        let as_null = AnsiString(ptr::null());
-        assert_eq!(as_null.to_string(), None);
+        let bad_utf8 = [0xFFu8, 0u8];
+
+        // SAFETY: All test arrays are stack-allocated and NUL-terminated.
+        unsafe {
+            assert_eq!(
+                WideString(utf16.as_ptr()).to_string().as_deref(),
+                Some("TestW")
+            );
+            assert_eq!(WideString(ptr::null()).to_string(), None);
+            assert_eq!(lpcwstr_to_string(bad_utf16.as_ptr()), None);
+
+            assert_eq!(
+                AnsiString(bytes.as_ptr().cast::<i8>())
+                    .to_string()
+                    .as_deref(),
+                Some("TestA")
+            );
+            assert_eq!(AnsiString(ptr::null()).to_string(), None);
+            assert_eq!(lpcstr_to_string(bad_utf8.as_ptr().cast::<i8>()), None);
+        }
     }
 
+    /// Verifies `string_to_lpwstr`, `write_win32_out_string_w`, `write_win32_guid_buf39_w`, and `MsiLoadStringW`.
     #[test]
-    fn test_lpcwstr_to_string() {
-        assert_eq!(lpcwstr_to_string(ptr::null()), None);
+    fn test_wide_output_buffer_helpers() {
+        let mut pcch: Dword = 0;
+        let mut buf = [0u16; 40];
 
-        let mut utf16: Vec<u16> = "Hello".encode_utf16().collect();
-        utf16.push(0);
+        // SAFETY: All buffers and `pcch` are valid local stack variables with accurate capacities.
+        unsafe {
+            assert_eq!(
+                string_to_lpwstr("Test", ptr::null_mut(), &raw mut pcch),
+                ERROR_MORE_DATA
+            );
+            assert_eq!(pcch, 4);
 
-        let s = lpcwstr_to_string(utf16.as_ptr());
-        assert_eq!(s.as_deref(), Some("Hello"));
+            assert_eq!(
+                write_win32_out_string_w("Test", ptr::null_mut(), &raw mut pcch),
+                ERROR_SUCCESS
+            );
+            assert_eq!(pcch, 4);
+
+            pcch = 5;
+            assert_eq!(
+                write_win32_out_string_w("Test", buf.as_mut_ptr(), &raw mut pcch),
+                ERROR_SUCCESS
+            );
+            assert_eq!(pcch, 4);
+            assert_eq!(&buf[..5], &[84, 101, 115, 116, 0]);
+
+            pcch = 4;
+            assert_eq!(
+                string_to_lpwstr("Test", buf.as_mut_ptr(), &raw mut pcch),
+                ERROR_MORE_DATA
+            );
+            assert_eq!(
+                string_to_lpwstr("Test", ptr::null_mut(), ptr::null_mut()),
+                ERROR_SUCCESS
+            );
+            assert_eq!(
+                string_to_lpwstr("Test", buf.as_mut_ptr(), ptr::null_mut()),
+                ERROR_INVALID_PARAMETER
+            );
+
+            assert_eq!(
+                write_win32_guid_buf39_w("{00000000-0000-0000-0000-000000000001}", ptr::null_mut()),
+                ERROR_INVALID_PARAMETER
+            );
+            assert_eq!(
+                write_win32_guid_buf39_w(
+                    "{00000000-0000-0000-0000-000000000001}",
+                    buf.as_mut_ptr()
+                ),
+                ERROR_SUCCESS
+            );
+
+            assert_eq!(
+                MsiLoadStringW(
+                    crate::handles::RawMsiHandle::NULL,
+                    0,
+                    ptr::null_mut(),
+                    ptr::null_mut()
+                ),
+                ERROR_INVALID_PARAMETER
+            );
+            assert_eq!(
+                MsiLoadStringW(
+                    crate::handles::RawMsiHandle::NULL,
+                    0,
+                    ptr::null_mut(),
+                    &raw mut pcch
+                ),
+                ERROR_SUCCESS
+            );
+            pcch = 4;
+            assert_eq!(
+                MsiLoadStringW(
+                    crate::handles::RawMsiHandle::NULL,
+                    0,
+                    buf.as_mut_ptr(),
+                    &raw mut pcch
+                ),
+                ERROR_SUCCESS
+            );
+        }
     }
 
+    /// Verifies `string_to_lpstr`, `write_win32_out_string_a`, `write_win32_guid_buf39_a`, and `MsiLoadStringA`.
     #[test]
-    fn test_lpcstr_to_string() {
-        assert_eq!(lpcstr_to_string(ptr::null()), None);
+    fn test_ansi_output_buffer_helpers() {
+        let mut pcch: Dword = 0;
+        let mut buf = [0i8; 40];
 
-        let bytes = b"World\0";
-        let s = lpcstr_to_string(bytes.as_ptr().cast::<i8>());
-        assert_eq!(s.as_deref(), Some("World"));
-    }
+        // SAFETY: All buffers and `pcch` are valid local stack variables with accurate capacities.
+        unsafe {
+            assert_eq!(
+                string_to_lpstr("Test", ptr::null_mut(), &raw mut pcch),
+                ERROR_MORE_DATA
+            );
+            assert_eq!(pcch, 4);
 
-    #[test]
-    fn test_string_to_lpwstr() {
-        let mut pcch: Dword = 0;
-        let res = string_to_lpwstr("Test", ptr::null_mut(), &raw mut pcch);
-        assert_eq!(res, ERROR_MORE_DATA);
-        assert_eq!(pcch, 4);
+            assert_eq!(
+                write_win32_out_string_a("Test", ptr::null_mut(), &raw mut pcch),
+                ERROR_SUCCESS
+            );
+            assert_eq!(pcch, 4);
 
-        let mut buf = vec![0u16; 5];
-        pcch = 5;
-        let res2 = string_to_lpwstr("Test", buf.as_mut_ptr(), &raw mut pcch);
-        assert_eq!(res2, ERROR_SUCCESS);
-        assert_eq!(pcch, 4);
-        assert_eq!(buf[..4], [84, 101, 115, 116]);
-        assert_eq!(buf[4], 0);
+            pcch = 5;
+            assert_eq!(
+                write_win32_out_string_a("Test", buf.as_mut_ptr(), &raw mut pcch),
+                ERROR_SUCCESS
+            );
+            assert_eq!(pcch, 4);
+            assert_eq!(buf[4], 0);
 
-        // Insufficient buffer
-        let mut buf_small = vec![0u16; 4];
-        pcch = 4; // Not enough for null terminator
-        let res3 = string_to_lpwstr("Test", buf_small.as_mut_ptr(), &raw mut pcch);
-        assert_eq!(res3, ERROR_MORE_DATA);
-        assert_eq!(pcch, 4);
+            assert_eq!(
+                string_to_lpstr("Test", ptr::null_mut(), ptr::null_mut()),
+                ERROR_SUCCESS
+            );
+            assert_eq!(
+                string_to_lpstr("Test", buf.as_mut_ptr(), ptr::null_mut()),
+                ERROR_INVALID_PARAMETER
+            );
 
-        // Null pcch
-        assert_eq!(
-            string_to_lpwstr("Test", ptr::null_mut(), ptr::null_mut()),
-            ERROR_SUCCESS
-        );
-        assert_eq!(
-            string_to_lpwstr("Test", buf.as_mut_ptr(), ptr::null_mut()),
-            ERROR_INVALID_PARAMETER
-        );
-        let mut val_w = [0u16; 10];
-        let mut val_a = [0i8; 10];
-        let mut pcch: Dword = 0;
-        assert_eq!(
-            MsiLoadStringW(0, 0, val_w.as_mut_ptr(), ptr::null_mut()),
-            ERROR_SUCCESS
-        );
-        assert_eq!(
-            MsiLoadStringW(0, 0, ptr::null_mut(), &raw mut pcch),
-            ERROR_SUCCESS
-        );
-        assert_eq!(
-            MsiLoadStringA(0, 0, val_a.as_mut_ptr(), ptr::null_mut()),
-            ERROR_SUCCESS
-        );
-        assert_eq!(
-            MsiLoadStringA(0, 0, ptr::null_mut(), &raw mut pcch),
-            ERROR_SUCCESS
-        );
-        let mut val_w = [0u16; 10];
-        let mut val_a = [0i8; 10];
-        let mut pcch: Dword = 0;
-        assert_eq!(
-            MsiLoadStringW(0, 0, val_w.as_mut_ptr(), ptr::null_mut()),
-            ERROR_SUCCESS
-        );
-        assert_eq!(
-            MsiLoadStringW(0, 0, ptr::null_mut(), &raw mut pcch),
-            ERROR_SUCCESS
-        );
-        assert_eq!(
-            MsiLoadStringA(0, 0, val_a.as_mut_ptr(), ptr::null_mut()),
-            ERROR_SUCCESS
-        );
-        assert_eq!(
-            MsiLoadStringA(0, 0, ptr::null_mut(), &raw mut pcch),
-            ERROR_SUCCESS
-        );
+            assert_eq!(
+                write_win32_guid_buf39_a("{00000000-0000-0000-0000-000000000001}", ptr::null_mut()),
+                ERROR_INVALID_PARAMETER
+            );
+            assert_eq!(
+                write_win32_guid_buf39_a(
+                    "{00000000-0000-0000-0000-000000000001}",
+                    buf.as_mut_ptr()
+                ),
+                ERROR_SUCCESS
+            );
 
-        let mut val_w = [0u16; 10];
-        let mut val_a = [0i8; 10];
-        let mut pcch: Dword = 0;
-        assert_eq!(
-            MsiLoadStringW(0, 0, val_w.as_mut_ptr(), ptr::null_mut()),
-            ERROR_SUCCESS
-        );
-        assert_eq!(
-            MsiLoadStringW(0, 0, ptr::null_mut(), &raw mut pcch),
-            ERROR_SUCCESS
-        );
-        assert_eq!(
-            MsiLoadStringA(0, 0, val_a.as_mut_ptr(), ptr::null_mut()),
-            ERROR_SUCCESS
-        );
-        assert_eq!(
-            MsiLoadStringA(0, 0, ptr::null_mut(), &raw mut pcch),
-            ERROR_SUCCESS
-        );
-    }
+            assert_eq!(
+                MsiLoadStringA(
+                    crate::handles::RawMsiHandle::NULL,
+                    0,
+                    ptr::null_mut(),
+                    ptr::null_mut()
+                ),
+                ERROR_INVALID_PARAMETER
+            );
+            assert_eq!(
+                MsiLoadStringA(
+                    crate::handles::RawMsiHandle::NULL,
+                    0,
+                    ptr::null_mut(),
+                    &raw mut pcch
+                ),
+                ERROR_SUCCESS
+            );
+            pcch = 4;
+            assert_eq!(
+                MsiLoadStringA(
+                    crate::handles::RawMsiHandle::NULL,
+                    0,
+                    buf.as_mut_ptr(),
+                    &raw mut pcch
+                ),
+                ERROR_SUCCESS
+            );
 
-    #[test]
-    fn test_string_to_lpstr() {
-        let mut pcch: Dword = 0;
-        let res = string_to_lpstr("Test", ptr::null_mut(), &raw mut pcch);
-        assert_eq!(res, ERROR_MORE_DATA);
-        assert_eq!(pcch, 4);
-
-        let mut buf = vec![0i8; 5];
-        pcch = 5;
-        let res2 = string_to_lpstr("Test", buf.as_mut_ptr(), &raw mut pcch);
-        assert_eq!(res2, ERROR_SUCCESS);
-        assert_eq!(pcch, 4);
-        assert_eq!(buf[4], 0);
-
-        // Null pcch
-        assert_eq!(
-            string_to_lpstr("Test", ptr::null_mut(), ptr::null_mut()),
-            ERROR_SUCCESS
-        );
-        assert_eq!(
-            string_to_lpstr("Test", buf.as_mut_ptr(), ptr::null_mut()),
-            ERROR_INVALID_PARAMETER
-        );
-        let mut val_w = [0u16; 10];
-        let mut val_a = [0i8; 10];
-        let mut pcch: Dword = 0;
-        assert_eq!(
-            MsiLoadStringW(0, 0, val_w.as_mut_ptr(), ptr::null_mut()),
-            ERROR_SUCCESS
-        );
-        assert_eq!(
-            MsiLoadStringW(0, 0, ptr::null_mut(), &raw mut pcch),
-            ERROR_SUCCESS
-        );
-        assert_eq!(
-            MsiLoadStringA(0, 0, val_a.as_mut_ptr(), ptr::null_mut()),
-            ERROR_SUCCESS
-        );
-        assert_eq!(
-            MsiLoadStringA(0, 0, ptr::null_mut(), &raw mut pcch),
-            ERROR_SUCCESS
-        );
-        let mut val_w = [0u16; 10];
-        let mut val_a = [0i8; 10];
-        let mut pcch: Dword = 0;
-        assert_eq!(
-            MsiLoadStringW(0, 0, val_w.as_mut_ptr(), ptr::null_mut()),
-            ERROR_SUCCESS
-        );
-        assert_eq!(
-            MsiLoadStringW(0, 0, ptr::null_mut(), &raw mut pcch),
-            ERROR_SUCCESS
-        );
-        assert_eq!(
-            MsiLoadStringA(0, 0, val_a.as_mut_ptr(), ptr::null_mut()),
-            ERROR_SUCCESS
-        );
-        assert_eq!(
-            MsiLoadStringA(0, 0, ptr::null_mut(), &raw mut pcch),
-            ERROR_SUCCESS
-        );
-
-        let mut val_w = [0u16; 10];
-        let mut val_a = [0i8; 10];
-        let mut pcch: Dword = 0;
-        assert_eq!(
-            MsiLoadStringW(0, 0, val_w.as_mut_ptr(), ptr::null_mut()),
-            ERROR_SUCCESS
-        );
-        assert_eq!(
-            MsiLoadStringW(0, 0, ptr::null_mut(), &raw mut pcch),
-            ERROR_SUCCESS
-        );
-        assert_eq!(
-            MsiLoadStringA(0, 0, val_a.as_mut_ptr(), ptr::null_mut()),
-            ERROR_SUCCESS
-        );
-        assert_eq!(
-            MsiLoadStringA(0, 0, ptr::null_mut(), &raw mut pcch),
-            ERROR_SUCCESS
-        );
-
-        assert_eq!(
-            MsiLoadStringW(0, 0, ptr::null_mut(), ptr::null_mut()),
-            ERROR_INVALID_PARAMETER
-        );
-        let mut val_w = [0u16; 10];
-        let mut val_a = [0i8; 10];
-        let mut pcch: Dword = 0;
-        assert_eq!(
-            MsiLoadStringW(0, 0, val_w.as_mut_ptr(), ptr::null_mut()),
-            ERROR_SUCCESS
-        );
-        assert_eq!(
-            MsiLoadStringW(0, 0, ptr::null_mut(), &raw mut pcch),
-            ERROR_SUCCESS
-        );
-        assert_eq!(
-            MsiLoadStringA(0, 0, val_a.as_mut_ptr(), ptr::null_mut()),
-            ERROR_SUCCESS
-        );
-        assert_eq!(
-            MsiLoadStringA(0, 0, ptr::null_mut(), &raw mut pcch),
-            ERROR_SUCCESS
-        );
-        let mut val_w = [0u16; 10];
-        let mut val_a = [0i8; 10];
-        let mut pcch: Dword = 0;
-        assert_eq!(
-            MsiLoadStringW(0, 0, val_w.as_mut_ptr(), ptr::null_mut()),
-            ERROR_SUCCESS
-        );
-        assert_eq!(
-            MsiLoadStringW(0, 0, ptr::null_mut(), &raw mut pcch),
-            ERROR_SUCCESS
-        );
-        assert_eq!(
-            MsiLoadStringA(0, 0, val_a.as_mut_ptr(), ptr::null_mut()),
-            ERROR_SUCCESS
-        );
-        assert_eq!(
-            MsiLoadStringA(0, 0, ptr::null_mut(), &raw mut pcch),
-            ERROR_SUCCESS
-        );
-
-        let mut val_w = [0u16; 10];
-        let mut val_a = [0i8; 10];
-        let mut pcch: Dword = 0;
-        assert_eq!(
-            MsiLoadStringW(0, 0, val_w.as_mut_ptr(), ptr::null_mut()),
-            ERROR_SUCCESS
-        );
-        assert_eq!(
-            MsiLoadStringW(0, 0, ptr::null_mut(), &raw mut pcch),
-            ERROR_SUCCESS
-        );
-        assert_eq!(
-            MsiLoadStringA(0, 0, val_a.as_mut_ptr(), ptr::null_mut()),
-            ERROR_SUCCESS
-        );
-        assert_eq!(
-            MsiLoadStringA(0, 0, ptr::null_mut(), &raw mut pcch),
-            ERROR_SUCCESS
-        );
-        assert_eq!(
-            MsiLoadStringA(0, 0, ptr::null_mut(), ptr::null_mut()),
-            ERROR_INVALID_PARAMETER
-        );
-        let mut val_w = [0u16; 10];
-        let mut val_a = [0i8; 10];
-        let mut pcch: Dword = 0;
-        assert_eq!(
-            MsiLoadStringW(0, 0, val_w.as_mut_ptr(), ptr::null_mut()),
-            ERROR_SUCCESS
-        );
-        assert_eq!(
-            MsiLoadStringW(0, 0, ptr::null_mut(), &raw mut pcch),
-            ERROR_SUCCESS
-        );
-        assert_eq!(
-            MsiLoadStringA(0, 0, val_a.as_mut_ptr(), ptr::null_mut()),
-            ERROR_SUCCESS
-        );
-        assert_eq!(
-            MsiLoadStringA(0, 0, ptr::null_mut(), &raw mut pcch),
-            ERROR_SUCCESS
-        );
-        let mut val_w = [0u16; 10];
-        let mut val_a = [0i8; 10];
-        let mut pcch: Dword = 0;
-        assert_eq!(
-            MsiLoadStringW(0, 0, val_w.as_mut_ptr(), ptr::null_mut()),
-            ERROR_SUCCESS
-        );
-        assert_eq!(
-            MsiLoadStringW(0, 0, ptr::null_mut(), &raw mut pcch),
-            ERROR_SUCCESS
-        );
-        assert_eq!(
-            MsiLoadStringA(0, 0, val_a.as_mut_ptr(), ptr::null_mut()),
-            ERROR_SUCCESS
-        );
-        assert_eq!(
-            MsiLoadStringA(0, 0, ptr::null_mut(), &raw mut pcch),
-            ERROR_SUCCESS
-        );
-
-        let mut val_w = [0u16; 10];
-        let mut val_a = [0i8; 10];
-        let mut pcch: Dword = 0;
-        assert_eq!(
-            MsiLoadStringW(0, 0, val_w.as_mut_ptr(), ptr::null_mut()),
-            ERROR_SUCCESS
-        );
-        assert_eq!(
-            MsiLoadStringW(0, 0, ptr::null_mut(), &raw mut pcch),
-            ERROR_SUCCESS
-        );
-        assert_eq!(
-            MsiLoadStringA(0, 0, val_a.as_mut_ptr(), ptr::null_mut()),
-            ERROR_SUCCESS
-        );
-        assert_eq!(
-            MsiLoadStringA(0, 0, ptr::null_mut(), &raw mut pcch),
-            ERROR_SUCCESS
-        );
+            let empty_wide = [0_u16];
+            assert_eq!(lpcwstr_to_string(empty_wide.as_ptr()), Some(String::new()));
+            assert_eq!(
+                write_win32_out_string_w("Test", ptr::null_mut(), ptr::null_mut()),
+                ERROR_SUCCESS
+            );
+            assert_eq!(
+                write_win32_out_string_a("Test", ptr::null_mut(), ptr::null_mut()),
+                ERROR_SUCCESS
+            );
+        }
     }
 }

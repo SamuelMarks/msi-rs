@@ -74,9 +74,9 @@ mod tests {
     fn test_sandbox_timeout_and_terminate() -> Result<()> {
         let sandbox = CustomActionSandbox;
         let cloned = sandbox;
-        assert_eq!(sandbox, cloned);
+        crate::check_eq!(sandbox, cloned);
         let sb_dbg = format!("{sandbox:?}");
-        assert!(sb_dbg.contains("CustomActionSandbox"));
+        crate::check!(sb_dbg.contains("CustomActionSandbox"));
 
         let run_action = |sleep_ms: u64, timeout: Duration| {
             sandbox.execute_with_timeout(timeout, || {
@@ -87,12 +87,12 @@ mod tests {
             })
         };
 
-        assert_eq!(run_action(0, Duration::from_secs(1))?, 42);
-        assert!(run_action(0, Duration::ZERO).is_err());
-        assert!(run_action(5, Duration::from_nanos(1)).is_err());
+        crate::check_eq!(run_action(0, Duration::from_secs(1))?, 42);
+        crate::check!(run_action(0, Duration::ZERO).is_err());
+        crate::check!(run_action(5, Duration::from_nanos(1)).is_err());
 
         sandbox.terminate_process(1234)?;
-        assert!(sandbox.terminate_process(0).is_err());
+        crate::check!(sandbox.terminate_process(0).is_err());
         Ok(())
     }
 }

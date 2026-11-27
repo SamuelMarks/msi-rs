@@ -1,7 +1,8 @@
-"""
-Comprehensive test suite for the msi Python package.
-"""
+"""Comprehensive test suite for the msi Python package."""
 
+from __future__ import annotations
+
+import importlib.abc
 import sys
 import tempfile
 from pathlib import Path
@@ -140,7 +141,13 @@ def test_build_msi_from_directory_tree() -> None:
         progress_events = []
 
         def on_progress(phase: str, cur: int, total: int) -> None:
-            """Helper test callback for on_progress."""
+            """Helper test callback for on_progress.
+
+            Args:
+                phase: Current packaging phase name.
+                cur: Completed item count.
+                total: Total item count.
+            """
             progress_events.append((phase, cur, total))
 
         msi.build_msi(
@@ -301,10 +308,15 @@ def test_error_handling() -> None:
         )
 
 
-def test_windows_stdlib_msilib_collision_resilience() -> None:
-    """Verifies that `msi` rejects CPython's legacy Windows `_msi` (msilib) module lacking `ProductVersion`."""
+def test_windows_stdlib_msilib_collision_resilience(tmp_path: Path) -> None:
+    """Verifies native `_msi` loader across `msi._msi`, `sys.modules`, `CARGO_TARGET_DIR`, `sys.path`, and `ImportError`.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+    """
     import importlib
     import types
+    from unittest.mock import patch
 
     real_ext = sys.modules["_msi"]
     fake_stdlib_msi = types.ModuleType("_msi")
@@ -316,4 +328,184 @@ def test_windows_stdlib_msilib_collision_resilience() -> None:
     finally:
         sys.modules["_msi"] = real_ext
         importlib.reload(msi)
+
+    # 1. Direct msi._msi import branch
+    with patch("importlib.import_module", return_value=real_ext):
+        assert msi._load_native_extension(modules={}) is real_ext
+
+    # 2. Invalid msi._msi falls through to valid existing sys.modules['_msi']
+    with patch("importlib.import_module", return_value=fake_stdlib_msi):
+        mods_valid: dict[str, types.ModuleType] = {"_msi": real_ext}
+        assert msi._load_native_extension(modules=mods_valid) is real_ext
+
+    # 3. Invalid sys.modules['_msi'], CARGO_TARGET_DIR, sys.path msi subdir, glob _msi*.so, spec=None,
+    #    invalid loaded module, corrupt binary (ImportError/OSError), and final ImportError
+    pkg_dir = tmp_path / "a" / "b" / "c" / "msi"
+    pkg_dir.mkdir(parents=True)
+    cargo_target = tmp_path / "custom_target"
+    (cargo_target / "debug").mkdir(parents=True)
+    # Extra globbed `_msi.cpython-39.so` file (corrupt -> triggers except (ImportError, OSError))
+    corrupt_so = cargo_target / "debug" / "_msi.cpython-39.so"
+    corrupt_so.write_bytes(b"not-a-shared-library")
+
+    sp_root = tmp_path / "site_pkg"
+    (sp_root / "msi").mkdir(parents=True)
+    # Duplicate _msi.so already in default names + valid/invalid _try_load_extension_file cases
+    dup_so = sp_root / "msi" / "_msi.so"
+    dup_so.write_bytes(b"corrupt")
+
+    mods_prev: dict[str, types.ModuleType] = {"_msi": fake_stdlib_msi}
+    with pytest.raises(ImportError, match="Could not load native _msi extension"):
+        msi._load_native_extension(
+            pkg_dir=pkg_dir,
+            env={"CARGO_TARGET_DIR": str(cargo_target)},
+            search_path=["", str(pkg_dir.parent), str(sp_root), str(tmp_path / "missing_sp")],
+            modules=mods_prev,
+        )
+    assert "_msi" not in mods_prev
+
+    # _try_load_extension_file: spec is None vs previous module restoration vs invalid module exec
+    prev_mod = types.ModuleType("_msi_prev")
+    mods_restore: dict[str, types.ModuleType] = {"_msi": prev_mod}
+    with patch("importlib.util.spec_from_loader", return_value=None):
+        assert msi._try_load_extension_file(corrupt_so, mods_restore) is None
+    assert mods_restore == {"_msi": prev_mod}
+
+    assert msi._try_load_extension_file(corrupt_so, mods_restore) is None
+    assert mods_restore == {"_msi": prev_mod}
+
+    # Valid spec whose create_module + exec_module succeed, leaving an invalid module (branch 119->124)
+    empty_mods: dict[str, types.ModuleType] = {}
+    with (
+        patch(
+            "importlib.machinery.ExtensionFileLoader.create_module",
+            return_value=types.ModuleType("_msi"),
+        ),
+        patch("importlib.machinery.ExtensionFileLoader.exec_module", return_value=None),
+    ):
+        assert msi._try_load_extension_file(corrupt_so, empty_mods) is None
+    assert "_msi" not in empty_mods
+
+    # Valid binary loaded through directory scan in _load_native_extension (after skipping first file)
+    first_skip = sp_root / "msi" / "lib_msi.so"
+    first_skip.write_bytes(b"skip-me")
+
+    def fake_try_load(
+        binary_path: Path, modules: dict[str, types.ModuleType]
+    ) -> types.ModuleType | None:
+        """Simulates loading real_ext when scanning sp_root/msi/_msi.so after skipping lib_msi.so.
+
+        Args:
+            binary_path: Candidate binary path.
+            modules: Module dictionary.
+
+        Returns:
+            types.ModuleType | None: Loaded extension if matching `dup_so`.
+        """
+        if binary_path == dup_so:
+            modules["_msi"] = real_ext
+            return real_ext
+        return None
+
+    with (
+        patch("importlib.import_module", side_effect=ImportError("no msi._msi")),
+        patch.object(msi, "_try_load_extension_file", side_effect=fake_try_load),
+    ):
+        loaded_mod = msi._load_native_extension(
+            pkg_dir=pkg_dir,
+            env={},
+            search_path=[str(sp_root)],
+            modules={},
+        )
+        assert loaded_mod is real_ext
+
+
+def test_cab_slip_traversal_rejected_in_python(tmp_path: Path) -> None:
+    """Verifies Package.extract_cabinet blocks Cab-Slip '../' traversal entries with ValidationError.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+    """
+    # Build minimal uncompressed CAB containing "../evil.txt"
+    payload = b"pwned"
+    fname = b"../evil.txt\x00"
+    cffile_off = 36 + 8
+    cfdata_off = cffile_off + 16 + len(fname)
+    cab_len = cfdata_off + 8 + len(payload)
+
+    cab = bytearray()
+    cab += b"MSCF" + (0).to_bytes(4, "little") + cab_len.to_bytes(4, "little") + (0).to_bytes(4, "little")
+    cab += cffile_off.to_bytes(4, "little") + (0).to_bytes(4, "little")
+    cab += bytes([3, 1]) + (1).to_bytes(2, "little") + (1).to_bytes(2, "little")
+    cab += (0).to_bytes(2, "little") + (1).to_bytes(2, "little") + (0).to_bytes(2, "little")
+    # CFFOLDER: data_offset, data_count=1, comp_type=0 (None)
+    cab += cfdata_off.to_bytes(4, "little") + (1).to_bytes(2, "little") + (0).to_bytes(2, "little")
+    # CFFILE: file_size, folder_offset=0, folder_index=0, date=0, time=0, attribs=0, filename
+    cab += len(payload).to_bytes(4, "little") + (0).to_bytes(4, "little")
+    cab += (0).to_bytes(2, "little") + (0).to_bytes(2, "little") + (0).to_bytes(2, "little") + (0).to_bytes(2, "little")
+    cab += fname
+    # CFDATA: csum=0 (skipped when 0), cbData, cbUncomp, payload
+    cab += (0).to_bytes(4, "little") + len(payload).to_bytes(2, "little") + len(payload).to_bytes(2, "little") + payload
+
+    with msi.PackageBuilder(
+        "SecApp",
+        "SecCorp",
+        "1.0.0",
+        "{11111111-2222-3333-4444-555555555555}",
+    ) as builder:
+        builder.add_directory("TARGETDIR", None, "SourceDir")
+        builder.add_feature("Main", None, "Main", None, 1, 1, "TARGETDIR", 0)
+        builder.add_embedded_cabinet("#evil.cab", bytes(cab))
+        pkg = builder.build()
+
+    with pkg:
+        with pytest.raises(msi.ValidationError, match="Unsafe relative path"):
+            pkg.extract_cabinet("#evil.cab", tmp_path / "out")
+        assert not (tmp_path / "evil.txt").exists()
+
+
+def test_markdown_python_examples(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Executes every fenced Python code block in README.md, docs/python_guide.md, and USAGE.md.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+        monkeypatch: Pytest monkeypatch fixture for working directory isolation.
+    """
+    import re
+
+    repo_root = Path(__file__).resolve().parent.parent.parent
+    sample_wxs = (
+        '<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">'
+        '<Product Id="{11111111-2222-3333-4444-555555555555}" Name="App" '
+        'Version="1.0.0" Manufacturer="Acme"><Package Description="d"/>'
+        '<Directory Id="TARGETDIR" Name="SourceDir"><Component Id="C1">'
+        '<File Id="F1" Source="test.txt"/></Component></Directory>'
+        '<Feature Id="Main" Title="M" Level="1"><ComponentRef Id="C1"/></Feature>'
+        "</Product></Wix>"
+    )
+
+    for rel_doc in ("README.md", "docs/python_guide.md", "USAGE.md"):
+        doc_text = (repo_root / rel_doc).read_text(encoding="utf-8")
+        blocks: list[str] = re.findall(r"```python[^\n]*\n([\s\S]*?)```", doc_text)
+        assert len(blocks) >= 1
+
+        sandbox = tmp_path / rel_doc.replace("/", "_")
+        for sub in ("path/to/my_application", "dist/my_application", "build", "src"):
+            (sandbox / sub).mkdir(parents=True, exist_ok=True)
+        (sandbox / "path/to/my_application/app.txt").write_text("hi", encoding="utf-8")
+        (sandbox / "dist/my_application/app.txt").write_text("hi", encoding="utf-8")
+        (sandbox / "build/app.exe").write_bytes(b"MZ")
+        (sandbox / "app.exe").write_bytes(b"MZ")
+        (sandbox / "main.py").write_text("print(1)\n", encoding="utf-8")
+        (sandbox / "test.txt").write_text("hello\n", encoding="utf-8")
+        (sandbox / "Product.wxs").write_text(sample_wxs, encoding="utf-8")
+        (sandbox / "src/Product.wxs").write_text(sample_wxs, encoding="utf-8")
+
+        monkeypatch.chdir(sandbox)
+        for idx, code in enumerate(blocks):
+            exec_globals: dict[str, object] = {"__name__": "__main__"}
+            exec(compile(code, f"{rel_doc}#block{idx}", "exec"), exec_globals)
+
 

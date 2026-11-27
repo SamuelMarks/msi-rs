@@ -39,7 +39,7 @@ This document provides a comprehensive technical reference for the architecture,
    - [POSIX Permissions, SDDL Translation & ACLs](#posix-permissions-sddl-translation--acls)
    - [Service Supervision (systemd, launchd, rc.d, SMF)](#service-supervision-systemd-launchd-rcd-smf)
    - [Desktop Integration & Launcher Synthesis](#desktop-integration--launcher-synthesis)
-   - [ACID Registry Emulation (SQLite WAL)](#acid-registry-emulation-sqlite-wal)
+   - [Transactional Registry Emulation & Offline REGF Hives](#transactional-registry-emulation--offline-regf-hives)
 8. [User Interface & Presentation Subsystems](#8-user-interface--presentation-subsystems)
    - [Headless UI Engine & State Machine](#headless-ui-engine--state-machine)
    - [Dialog Math, Font Rasterization & Layout](#dialog-math-font-rasterization--layout)
@@ -63,7 +63,7 @@ graph TB
     subgraph UI_CLI["Presentation & Command Layer"]
         CLI["msi-cli / msiexec<br/>(Drop-In CLI Drop)"]
         WIX_TOOLS["WiX Tools Binaries<br/>(candle, light, dark, heat, lit, pyro, torch, smoke, wix)"]
-        GUI["msi-gui<br/>(egui / wgpu / glow / softbuffer)"]
+        GUI["msi-gui<br/>(X11 PutImage / SoftwareBuffer)"]
         TUI["TerminalWizard<br/>(msi-cli --tui / Raw Mode)"]
     end
 
@@ -137,8 +137,8 @@ graph TD
 | Crate Path | Target Output | Primary Responsibilities |
 | :--- | :--- | :--- |
 | `crates/msi` | `libmsi.rlib` | Core implementation: [MS-CFB] container, CAB & WIM/ESD compression algorithms, relational database tables, SQL parser/executor, WiX compilation/linking pipeline, two-phase transaction execution engine, POSIX translation, bare-metal provisioning, and headless UI engine. |
-| `crates/msi-cli` | 17 Native Binaries | Drop-in replacement for `msiexec.exe` and full suite of standalone WiX and msitools executables: `msi-cli`, `msiexec`, `candle`, `light`, `dark`, `heat`, `lit`, `pyro`, `smoke`, `torch`, `wix`, `wixl`, `msiinfo`, `msibuild`, `msidump`, `msidiff`, `msiextract`. |
-| `crates/msi-gui` | Native Binary `msi-gui` | Interactive cross-platform desktop wizard application powered by `egui` and `eframe`. Supports `wgpu`, `glow`, and pure CPU `softbuffer` rasterizer backends with `AccessKit` screen-reader integration. |
+| `crates/msi-cli` | 19 Native Binaries | Drop-in replacement for `msiexec.exe` and full suite of standalone WiX, msitools, and Windows SDK executables: `msi-cli`, `msiexec`, `candle`, `light`, `dark`, `heat`, `lit`, `pyro`, `smoke`, `torch`, `wix`, `wixl`, `msiinfo`, `msibuild`, `msidb`, `msidump`, `msidiff`, `msiextract`, `msinfo32`. |
+| `crates/msi-gui` | Native Binary `msi-gui` | Interactive cross-platform desktop wizard application powered by `ImmediateLayoutMapper`, `SoftwareBuffer`, and pure-Rust X11R6 `PutImage` window presentation, with deterministic `--headless` / `--screenshot` modes and semantic `AccessibilityTree` node publishing. |
 | `crates/msi-ffi` | `libmsi_ffi.so` / `.dylib` / `.dll` / `.a` | C-compatible Foreign Function Interface (`include/msi.h`), binary-compatible Win32 `msi.dll` drop-in replacement (`stdcall`/`system`), and COM/OLE Automation server (`IUnknown`, `IDispatch`, `IStorage`, `Installer`) with strict panic isolation boundaries (`catch_unwind`). |
 | `crates/msi-python` | `_msi` (C-Extension) | Native Python 3 extension built with PyO3. Exposes object-oriented package creation, version parsing, inspection, and WiX compilation directly to Python codebases. |
 
@@ -273,7 +273,7 @@ graph TD
         LEXER["Lexer<br/>Keywords, Identifiers, Literals"]
         PARSER["Parser<br/>Recursive Descent / Operator Precedence"]
         AST["AST Representation<br/>Select, Insert, Update, Delete, Create, Alter, Drop"]
-        EXEC["Executor<br/>Evaluates against LinkedDatabase"]
+        EXEC["Executor<br/>Evaluates against Database"]
     end
 
     SQL_SUB --> MSI_DB
@@ -310,12 +310,12 @@ graph LR
 `msi-rs` includes a dedicated SQL parser and execution engine that adheres to the Win32 MSI SQL syntax:
 - **Supported Statements**: `SELECT [DISTINCT]`, `INSERT INTO`, `UPDATE`, `DELETE FROM`, `CREATE TABLE`, `ALTER TABLE`, `DROP TABLE`, `HOLD`, `FREE`.
 - **Filtering & Expressions**: Complex `WHERE` clauses supporting `AND`, `OR`, `NOT`, `IS NULL`, `IS NOT NULL`, `=`, `<>`, `<`, `>`, `<=`, `>=`, and `LIKE` pattern matching.
-- **Execution Target**: Operates directly over the in-memory `LinkedDatabase` structure, validating foreign keys, column data types, and primary key constraints.
+- **Execution Target**: Operates directly over the in-memory `Database` structure, validating foreign keys, column data types, and primary key constraints.
 
 ### IDT Table Serialization & Transforms (`.mst`)
 - **IDT Architecture**: Reads and writes standard tab-delimited text representations (`.idt`) matching the Windows Installer SDK specification. Lines 1–3 define column names, type definitions (`s<len>`, `i2`, `i4`, `v0`, etc.), and table/primary key declarations, followed by tab-delimited row records.
 - **Database Transforms (`.mst`)**:
-  - Generates relational diffs between two `LinkedDatabase` instances.
+  - Generates relational diffs between two `Database` instances.
   - Produces structured `TableTransform` operations: added tables, dropped tables, and row-level operations (`Insert`, `Delete`, `Modify`).
   - Supports SDK transform validation masks (`MSITRANSFORM_VALIDATE_PRODUCT`, `UPGRADECODE`, `MAJORVERSION`, etc.).
   - Serializes into CFB transform files or applies `.mst` packages onto existing databases in real time.
@@ -394,6 +394,7 @@ The compiler transforms preprocessed XML trees into an intermediate binary or XM
 - **`heat` (Harvester)**: Recursively scans filesystem directories or registry trees, automatically generating WiX fragments containing `Directory`, `Component`, and `File` elements.
 - **`lit` (Library Builder)**: Packs multiple `.wixobj` intermediate files into a single `.wixlib` archive.
 - **`torch` & `pyro` (Patching Engine)**: Diffing engine computes binary file deltas using in-memory byte comparison, generates `.wixmst` transforms, and packages differential update packages (`.msp`).
+- **`msidb` & `msinfo32` (Windows SDK & System Utilities)**: `msidb` provides command-line database manipulation (`.idt` table import/export, database merging, stream/storage injection/extraction, and transform application), while `msinfo32` generates cross-platform plain-text and XML `.nfo` system summary reports.
 
 ---
 
@@ -540,14 +541,14 @@ graph TD
 
     subgraph PLATFORM_ENGINE["Platform Translation Layer (msi-platform)"]
         PATH_TRANS["Path Resolver<br/>TargetOs: Linux, macOS, FreeBSD, illumos"]
-        REG_TRANS["SQLite ACID Registry<br/>WAL Mode, Hierarchical Key Store,<br/>macOS defaults / dconf Bridges"]
+        REG_TRANS["TransactionalPosixStore<br/>MSIR CRC32 Binary Journal, Offline regf,<br/>macOS defaults / dconf Bridges"]
         SVC_TRANS["Host Supervisor Manager<br/>systemd, launchd, rc.d, SMF"]
         DESK_TRANS["Desktop Generator<br/>Freedesktop .desktop & macOS .app Bundles"]
     end
 
     subgraph NATIVE_SYSTEMS["Native Host Environments"]
         N_PATH["Linux: /opt, /usr/local, ~/.config<br/>macOS: /Applications, ~/Library<br/>FreeBSD: /usr/local, /etc"]
-        N_REG["Database: /var/lib/msi/registry.db<br/>User DB: ~/.config/msi/registry.db"]
+        N_REG["System Store: /var/lib/msi/registry.bin<br/>User Store: ~/.config/msi/registry.bin"]
         N_SVC["Linux: /etc/systemd/system/*.service<br/>macOS: /Library/LaunchDaemons/*.plist<br/>FreeBSD: /usr/local/etc/rc.d/*<br/>illumos: /var/svc/manifest/*"]
         N_DESK["Linux: ~/.local/share/applications/*.desktop<br/>macOS: /Applications/*.app"]
     end
@@ -587,12 +588,11 @@ The `PathResolver` maps standard Windows directory identifiers based on target o
 - **Freedesktop (`.desktop`)**: Converts MSI `Shortcut` entries into standard XDG `.desktop` files written to `/usr/share/applications` or `~/.local/share/applications`. Automatically extracts embedded icon bitmaps and installs them into the XDG hicolor icon theme hierarchy.
 - **macOS (`.app` Bundles)**: Synthesizes fully structured macOS application bundles (`AppName.app/Contents/MacOS/AppName`, `Info.plist`, `Resources/AppIcon.icns`).
 
-### ACID Registry Emulation (SQLite WAL)
-Because non-Windows operating systems lack a system registry, `msi-rs` provides an ACID registry emulation engine:
-- Backed by an embedded SQLite store (`/var/lib/msi/registry.db` for machine entries and `~/.config/msi/registry.db` for user entries).
-- Operates in Write-Ahead Logging (WAL) mode for concurrent reader/writer isolation.
-- Tables index root keys (`HKEY_LOCAL_MACHINE`, `HKEY_CURRENT_USER`, `HKEY_CLASSES_ROOT`, `HKEY_USERS`), subkeys, value names, types (`REG_SZ`, `REG_DWORD`, `REG_BINARY`, `REG_MULTI_SZ`, `REG_EXPAND_SZ`), and raw data.
-- Bridges values to desktop settings stores: syncs `HKEY_CURRENT_USER` configuration to macOS `defaults write` domains and Linux `dconf` / `gsettings` schemas.
+### Transactional Registry Emulation & Offline REGF Hives
+Because non-Windows operating systems lack a live Win32 kernel registry, `msi-rs` provides deterministic pure-Rust registry backends:
+- **Transactional POSIX Store (`platform::registry_store`)**: Length-prefixed binary journal store (`MSIR` magic header with atomic temp-file rename commits) indexing root hives (`HKEY_LOCAL_MACHINE`, `HKEY_CURRENT_USER`, `HKEY_CLASSES_ROOT`, `HKEY_USERS`), subkeys, value names, and typed values (`REG_SZ`, `REG_EXPAND_SZ`, `REG_BINARY`, `REG_DWORD`, `REG_MULTI_SZ`, `REG_QWORD`).
+- **Offline Windows `regf` Hive Serializer (`platform::hive::OfflineRegistryHive`)**: Reads and writes binary Windows NT `regf` / `hbin` hive files (`nk` key cells, `lh` subkey lists, `vk` value cells, and inline/out-of-line data cells) directly on disk images without a running Windows kernel.
+- **Wine Prefix Text Hive Compatibility (`platform::registry`)**: Parses and emits Wine `system.reg` / `user.reg` text hive files when targeting Wine prefixes, and delegates to native Win32 Registry APIs when compiled for Windows.
 
 ---
 
@@ -609,23 +609,21 @@ graph TD
     end
 
     subgraph FRONTENDS["Rendering Frontends"]
-        GUI_FRONTEND["msi-gui (Desktop GUI)<br/>EguiLayoutMapper"]
+        GUI_FRONTEND["msi-gui (Desktop GUI)<br/>ImmediateLayoutMapper & GuiDesktopRuntime"]
         TUI_FRONTEND["TerminalWizard (Terminal TUI)<br/>msi-cli --tui & Raw Terminal Controller"]
     end
 
-    subgraph RENDERING_BACKENDS["Hardware & Software Backends"]
-        WGPU["wgpu Backend<br/>DirectX 12, Metal, Vulkan"]
-        GLOW["glow Backend<br/>OpenGL 3.3+"]
-        SOFT["softbuffer Backend<br/>Pure CPU Software Framebuffer"]
-        TERM_RAW["ANSI / VT100 Terminal<br/>Unicode Box Drawing"]
+    subgraph RENDERING_BACKENDS["Compiled Display Backends (DisplayBackendType)"]
+        X11_WIN["NativeWindow Backend<br/>Pure-Rust X11R6 PutImage Window & Event Loop"]
+        SOFT["SoftwareFramebuffer Backend<br/>Pure-Rust RGBA SoftwareBuffer & PNG Encoder"]
+        TERM_RAW["TerminalTui Backend<br/>ANSI / VT100 Unicode Box Drawing"]
     end
 
     ENGINE --> LAYOUT
     ENGINE --> DISPATCH
     DISPATCH --> FRONTENDS
 
-    GUI_FRONTEND --> WGPU
-    GUI_FRONTEND --> GLOW
+    GUI_FRONTEND --> X11_WIN
     GUI_FRONTEND --> SOFT
     TUI_FRONTEND --> TERM_RAW
 ```
@@ -643,10 +641,13 @@ graph TD
 - **Volume Costing Presentation**: Integrates directly with `DiskCostEngine`, formatting disk requirements for display in `VolumeCostList` controls.
 
 ### Desktop Native GUI Runtime (`msi-gui`)
-- Built on `eframe` and `egui`.
-- Provides WiX style presets out of the box (`WixUI_Mondo`, `WixUI_InstallDir`, `WixUI_FeatureTree`, `Minimal`).
-- Multi-backend rendering: hardware-accelerated GPU pipelines (`wgpu`, `glow`) with fallback to pure CPU software rasterization (`softbuffer`) for headless cloud instances or virtual environments without GPU drivers.
-- **Accessibility Integration**: Integrates with `AccessKit` to publish accessible node trees to operating system screen readers (VoiceOver on macOS, Orca on Linux, Narrator on Windows).
+- Powered by `ImmediateLayoutMapper`, `SoftwareBuffer`, and `GuiDesktopRuntime` with zero external C GUI toolkit dependencies.
+- Provides WiX style presets out of the box (`WixUI_Mondo`, `WixUI_InstallDir`, `WixUI_FeatureTree`, `WixUI_Minimal`).
+- **Compiled Display Backends (`DisplayBackendType`)**:
+  - `NativeWindow`: Pure-Rust X11R6 Core Protocol client (`X11Session`) connecting over Unix domain sockets (`/tmp/.X11-unix/X*` or `XQuartz` launchd sockets) or TCP, blitting `SoftwareBuffer` scanlines via `PutImage` and pumping native `Expose`, `KeyPress`, `ButtonPress`, and `DestroyNotify` events.
+  - `SoftwareFramebuffer`: Deterministic CPU RGBA rasterizer (`SoftwareBuffer`) supporting `--headless`, `--script-events`, and direct `--screenshot <out.png>` PNG encoding.
+  - `TerminalTui`: Interactive ANSI/VT100 terminal wizard fallback when no display server is present.
+- **Semantic Accessibility Tree**: Publishes a per-frame `AccessibilityTree` of `AccessibleNode` entries (`AccessibleRole`, pixel bounds, focus, enabled, and checked states) synchronized with keyboard tab navigation.
 
 ### Terminal Text Wizard (`TerminalWizard` / `msi-cli --tui`)
 - Implemented in `msi::ui::tui::TerminalWizard` and executed via `msi-cli install <package> --tui` (or activated automatically in headless/non-display environments).

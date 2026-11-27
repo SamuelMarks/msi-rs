@@ -45,10 +45,12 @@ fn determine_patch_sequence_inner(product_code: Option<String>) -> u32 {
     };
     let paths: Vec<std::path::PathBuf> = vec![];
     let path_refs: Vec<&std::path::Path> = paths.iter().map(AsRef::as_ref).collect();
-    let _ = msi::execution::patching::PatchEngine::determine_patch_sequence(
-        &product_code,
-        "1.0.0",
-        &path_refs,
+    drop(
+        msi::execution::patching::PatchEngine::determine_patch_sequence(
+            &product_code,
+            "1.0.0",
+            &path_refs,
+        ),
     );
     0
 }
@@ -89,6 +91,10 @@ fn remove_patches_inner(patch_list: Option<String>, product_code: Option<String>
 /// * `e_install_type` - Type of installation.
 /// * `sz_command_line` - Command line arguments.
 ///
+/// # Returns
+///
+/// Win32 status code (`0` = `ERROR_SUCCESS`, `87` = `ERROR_INVALID_PARAMETER`, `1603` = `ERROR_INSTALL_FAILURE`).
+///
 /// # Errors
 ///
 /// Returns `87` (`ERROR_INVALID_PARAMETER`) if `sz_patch_package` is NULL.
@@ -105,8 +111,13 @@ pub unsafe extern "system" fn MsiApplyPatchA(
     _e_install_type: i32,
     _sz_command_line: *const c_char,
 ) -> u32 {
-    catch_unwind(|| apply_patch_inner(crate::win32::strings::lpcstr_to_string(sz_patch_package)))
+    // SAFETY: FFI pointers and buffers in this scope satisfy NUL-termination or null/capacity invariants.
+    unsafe {
+        catch_unwind(|| {
+            apply_patch_inner(crate::win32::strings::lpcstr_to_string(sz_patch_package))
+        })
         .unwrap_or(1603)
+    }
 }
 
 /// Applies a patch using a Unicode patch package path.
@@ -117,6 +128,10 @@ pub unsafe extern "system" fn MsiApplyPatchA(
 /// * `sz_install_package` - Path to the install package.
 /// * `e_install_type` - Type of installation.
 /// * `sz_command_line` - Command line arguments.
+///
+/// # Returns
+///
+/// Win32 status code (`0` = `ERROR_SUCCESS`, `87` = `ERROR_INVALID_PARAMETER`, `1603` = `ERROR_INSTALL_FAILURE`).
 ///
 /// # Errors
 ///
@@ -134,8 +149,13 @@ pub unsafe extern "system" fn MsiApplyPatchW(
     _e_install_type: i32,
     _sz_command_line: *const u16,
 ) -> u32 {
-    catch_unwind(|| apply_patch_inner(crate::win32::strings::lpcwstr_to_string(sz_patch_package)))
+    // SAFETY: FFI pointers and buffers in this scope satisfy NUL-termination or null/capacity invariants.
+    unsafe {
+        catch_unwind(|| {
+            apply_patch_inner(crate::win32::strings::lpcwstr_to_string(sz_patch_package))
+        })
         .unwrap_or(1603)
+    }
 }
 
 /// Determines the sequence of patches using ANSI strings.
@@ -147,6 +167,10 @@ pub unsafe extern "system" fn MsiApplyPatchW(
 /// * `u_context` - User context.
 /// * `_c_patch_info` - Count of patch infos.
 /// * `_p_patch_info` - Patch infos array.
+///
+/// # Returns
+///
+/// Win32 status code (`0` = `ERROR_SUCCESS`, `87` = `ERROR_INVALID_PARAMETER`, `1603` = `ERROR_INSTALL_FAILURE`).
 ///
 /// # Errors
 ///
@@ -165,7 +189,12 @@ pub unsafe extern "system" fn MsiDeterminePatchSequenceA(
     _p_patch_info: *mut std::ffi::c_void,
 ) -> u32 {
     catch_unwind(|| {
-        determine_patch_sequence_inner(crate::win32::strings::lpcstr_to_string(sz_product_code.0))
+        // SAFETY: Caller upholds the FFI pointer and buffer validity contract; null cases are checked.
+        unsafe {
+            determine_patch_sequence_inner(crate::win32::strings::lpcstr_to_string(
+                sz_product_code.0,
+            ))
+        }
     })
     .unwrap_or(1603)
 }
@@ -179,6 +208,10 @@ pub unsafe extern "system" fn MsiDeterminePatchSequenceA(
 /// * `u_context` - User context.
 /// * `_c_patch_info` - Count of patch infos.
 /// * `_p_patch_info` - Patch infos array.
+///
+/// # Returns
+///
+/// Win32 status code (`0` = `ERROR_SUCCESS`, `87` = `ERROR_INVALID_PARAMETER`, `1603` = `ERROR_INSTALL_FAILURE`).
 ///
 /// # Errors
 ///
@@ -197,7 +230,12 @@ pub unsafe extern "system" fn MsiDeterminePatchSequenceW(
     _p_patch_info: *mut std::ffi::c_void,
 ) -> u32 {
     catch_unwind(|| {
-        determine_patch_sequence_inner(crate::win32::strings::lpcwstr_to_string(sz_product_code.0))
+        // SAFETY: Caller upholds the FFI pointer and buffer validity contract; null cases are checked.
+        unsafe {
+            determine_patch_sequence_inner(crate::win32::strings::lpcwstr_to_string(
+                sz_product_code.0,
+            ))
+        }
     })
     .unwrap_or(1603)
 }
@@ -210,6 +248,10 @@ pub unsafe extern "system" fn MsiDeterminePatchSequenceW(
 /// * `dw_flags` - Flags.
 /// * `sz_xml_data` - Output XML data buffer.
 /// * `pcch_xml_data` - Buffer size.
+///
+/// # Returns
+///
+/// Win32 status code (`0` = `ERROR_SUCCESS`, `87` = `ERROR_INVALID_PARAMETER`, `1603` = `ERROR_INSTALL_FAILURE`).
 ///
 /// # Errors
 ///
@@ -227,15 +269,17 @@ pub unsafe extern "system" fn MsiExtractPatchXMLDataA(
     pcch_xml_data: *mut u32,
 ) -> u32 {
     catch_unwind(|| {
-        match extract_patch_xml_string(crate::win32::strings::lpcstr_to_string(sz_patch_path)) {
-            Ok(xml) => {
-                if !sz_xml_data.is_null() && !pcch_xml_data.is_null() {
-                    let _ =
+        // SAFETY: Caller upholds the FFI pointer and buffer validity contract; null cases are checked.
+        unsafe {
+            match extract_patch_xml_string(crate::win32::strings::lpcstr_to_string(sz_patch_path)) {
+                Ok(xml) => {
+                    if !sz_xml_data.is_null() && !pcch_xml_data.is_null() {
                         crate::win32::strings::string_to_lpstr(&xml, sz_xml_data, pcch_xml_data);
+                    }
+                    0
                 }
-                0
+                Err(code) => code,
             }
-            Err(code) => code,
         }
     })
     .unwrap_or(1603)
@@ -249,6 +293,10 @@ pub unsafe extern "system" fn MsiExtractPatchXMLDataA(
 /// * `dw_flags` - Flags.
 /// * `sz_xml_data` - Output XML data buffer.
 /// * `pcch_xml_data` - Buffer size.
+///
+/// # Returns
+///
+/// Win32 status code (`0` = `ERROR_SUCCESS`, `87` = `ERROR_INVALID_PARAMETER`, `1603` = `ERROR_INSTALL_FAILURE`).
 ///
 /// # Errors
 ///
@@ -266,15 +314,18 @@ pub unsafe extern "system" fn MsiExtractPatchXMLDataW(
     pcch_xml_data: *mut u32,
 ) -> u32 {
     catch_unwind(|| {
-        match extract_patch_xml_string(crate::win32::strings::lpcwstr_to_string(sz_patch_path)) {
-            Ok(xml) => {
-                if !sz_xml_data.is_null() && !pcch_xml_data.is_null() {
-                    let _ =
+        // SAFETY: Caller upholds the FFI pointer and buffer validity contract; null cases are checked.
+        unsafe {
+            match extract_patch_xml_string(crate::win32::strings::lpcwstr_to_string(sz_patch_path))
+            {
+                Ok(xml) => {
+                    if !sz_xml_data.is_null() && !pcch_xml_data.is_null() {
                         crate::win32::strings::string_to_lpwstr(&xml, sz_xml_data, pcch_xml_data);
+                    }
+                    0
                 }
-                0
+                Err(code) => code,
             }
-            Err(code) => code,
         }
     })
     .unwrap_or(1603)
@@ -288,6 +339,10 @@ pub unsafe extern "system" fn MsiExtractPatchXMLDataW(
 /// * `sz_product_code` - Target product code.
 /// * `e_uninstall_type` - Uninstall type.
 /// * `sz_property_list` - Properties.
+///
+/// # Returns
+///
+/// Win32 status code (`0` = `ERROR_SUCCESS`, `87` = `ERROR_INVALID_PARAMETER`, `1603` = `ERROR_INSTALL_FAILURE`).
 ///
 /// # Errors
 ///
@@ -306,10 +361,13 @@ pub unsafe extern "system" fn MsiRemovePatchesA(
     _sz_property_list: *const c_char,
 ) -> u32 {
     catch_unwind(|| {
-        remove_patches_inner(
-            crate::win32::strings::lpcstr_to_string(sz_patch_list),
-            crate::win32::strings::lpcstr_to_string(sz_product_code),
-        )
+        // SAFETY: Caller upholds the FFI pointer and buffer validity contract; null cases are checked.
+        unsafe {
+            remove_patches_inner(
+                crate::win32::strings::lpcstr_to_string(sz_patch_list),
+                crate::win32::strings::lpcstr_to_string(sz_product_code),
+            )
+        }
     })
     .unwrap_or(1603)
 }
@@ -322,6 +380,10 @@ pub unsafe extern "system" fn MsiRemovePatchesA(
 /// * `sz_product_code` - Target product code.
 /// * `e_uninstall_type` - Uninstall type.
 /// * `sz_property_list` - Properties.
+///
+/// # Returns
+///
+/// Win32 status code (`0` = `ERROR_SUCCESS`, `87` = `ERROR_INVALID_PARAMETER`, `1603` = `ERROR_INSTALL_FAILURE`).
 ///
 /// # Errors
 ///
@@ -340,10 +402,13 @@ pub unsafe extern "system" fn MsiRemovePatchesW(
     _sz_property_list: *const u16,
 ) -> u32 {
     catch_unwind(|| {
-        remove_patches_inner(
-            crate::win32::strings::lpcwstr_to_string(sz_patch_list),
-            crate::win32::strings::lpcwstr_to_string(sz_product_code),
-        )
+        // SAFETY: Caller upholds the FFI pointer and buffer validity contract; null cases are checked.
+        unsafe {
+            remove_patches_inner(
+                crate::win32::strings::lpcwstr_to_string(sz_patch_list),
+                crate::win32::strings::lpcwstr_to_string(sz_product_code),
+            )
+        }
     })
     .unwrap_or(1603)
 }
@@ -362,19 +427,21 @@ mod tests {
             keywords: Some("FamilyA".to_string()),
             ..msi::database::summary_info::SummaryInfo::default()
         };
-        let _ = writer.add_stream(msi::cfb::SUMMARY_INFORMATION_STREAM, &si.to_bytes());
-        let _ = writer.add_stream("Transform.mst", &[1, 2, 3]);
+        drop(writer.add_stream(msi::cfb::SUMMARY_INFORMATION_STREAM, &si.to_bytes()));
+        drop(writer.add_stream("Transform.mst", &[1, 2, 3]));
         writer.build()
     }
 
     #[test]
     fn test_msi_apply_patch_a() {
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe { MsiApplyPatchA(ptr::null(), ptr::null(), 0, ptr::null()) },
             87
         );
         let dummy = [0_i8; 1];
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe { MsiApplyPatchA(dummy.as_ptr().cast(), ptr::null(), 0, ptr::null()) },
             110 // ERROR_OPEN_FAILED
         );
@@ -384,20 +451,23 @@ mod tests {
         assert!(std::fs::write(&p, make_valid_msp_bytes()).is_ok());
         let path_str = std::ffi::CString::new(p.to_str().unwrap_or("")).unwrap_or_default();
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe { MsiApplyPatchA(path_str.as_ptr(), ptr::null(), 0, ptr::null()) },
             0 // ERROR_SUCCESS
         );
-        let _ = std::fs::remove_file(&p);
+        drop(std::fs::remove_file(&p));
     }
 
     #[test]
     fn test_msi_apply_patch_w() {
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe { MsiApplyPatchW(ptr::null(), ptr::null(), 0, ptr::null()) },
             87
         );
         let dummy = [0_u16; 1];
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe { MsiApplyPatchW(dummy.as_ptr(), ptr::null(), 0, ptr::null()) },
             110 // ERROR_OPEN_FAILED
         );
@@ -408,15 +478,17 @@ mod tests {
         let mut path_w: Vec<u16> = p.to_string_lossy().encode_utf16().collect();
         path_w.push(0);
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe { MsiApplyPatchW(path_w.as_ptr(), ptr::null(), 0, ptr::null()) },
             0 // ERROR_SUCCESS
         );
-        let _ = std::fs::remove_file(&p);
+        drop(std::fs::remove_file(&p));
     }
 
     #[test]
     fn test_msi_determine_patch_sequence_a() {
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe {
                 MsiDeterminePatchSequenceA(
                     TargetProductCodeA(ptr::null()),
@@ -430,6 +502,7 @@ mod tests {
         );
         let dummy = [0_i8; 1];
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe {
                 MsiDeterminePatchSequenceA(
                     TargetProductCodeA(dummy.as_ptr().cast()),
@@ -446,6 +519,7 @@ mod tests {
     #[test]
     fn test_msi_determine_patch_sequence_w() {
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe {
                 MsiDeterminePatchSequenceW(
                     TargetProductCodeW(ptr::null()),
@@ -459,6 +533,7 @@ mod tests {
         );
         let dummy = [0_u16; 1];
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe {
                 MsiDeterminePatchSequenceW(
                     TargetProductCodeW(dummy.as_ptr()),
@@ -475,11 +550,13 @@ mod tests {
     #[test]
     fn test_msi_extract_patch_xml_data_a() {
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe { MsiExtractPatchXMLDataA(ptr::null(), 0, ptr::null_mut(), ptr::null_mut()) },
             87
         );
         let dummy = [0_i8; 1];
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe {
                 MsiExtractPatchXMLDataA(dummy.as_ptr().cast(), 0, ptr::null_mut(), ptr::null_mut())
             },
@@ -493,24 +570,28 @@ mod tests {
         let mut buf = vec![0_i8; 1024];
         let mut size = 1024;
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe {
                 MsiExtractPatchXMLDataA(path_str.as_ptr(), 0, buf.as_mut_ptr(), &raw mut size)
             },
             0 // ERROR_SUCCESS
         );
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe {
                 MsiExtractPatchXMLDataA(path_str.as_ptr(), 0, ptr::null_mut(), ptr::null_mut())
             },
             0 // ERROR_SUCCESS
         );
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe {
                 MsiExtractPatchXMLDataA(path_str.as_ptr(), 0, ptr::null_mut(), &raw mut size)
             },
             0
         );
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe {
                 MsiExtractPatchXMLDataA(path_str.as_ptr(), 0, buf.as_mut_ptr(), ptr::null_mut())
             },
@@ -521,23 +602,26 @@ mod tests {
         assert!(std::fs::File::create(&p_inv).is_ok());
         let path_inv_str = std::ffi::CString::new(p_inv.to_str().unwrap_or("")).unwrap_or_default();
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe {
                 MsiExtractPatchXMLDataA(path_inv_str.as_ptr(), 0, buf.as_mut_ptr(), &raw mut size)
             },
             1603 // ERROR_INSTALL_FAILURE
         );
-        let _ = std::fs::remove_file(&p);
-        let _ = std::fs::remove_file(&p_inv);
+        drop(std::fs::remove_file(&p));
+        drop(std::fs::remove_file(&p_inv));
     }
 
     #[test]
     fn test_msi_extract_patch_xml_data_w() {
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe { MsiExtractPatchXMLDataW(ptr::null(), 0, ptr::null_mut(), ptr::null_mut()) },
             87
         );
         let dummy = [0_u16; 1];
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe { MsiExtractPatchXMLDataW(dummy.as_ptr(), 0, ptr::null_mut(), ptr::null_mut()) },
             110 // ERROR_OPEN_FAILED (since path is invalid)
         );
@@ -551,20 +635,24 @@ mod tests {
         let mut buf = vec![0_u16; 1024];
         let mut size = 1024;
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe { MsiExtractPatchXMLDataW(path_w.as_ptr(), 0, buf.as_mut_ptr(), &raw mut size) },
             0 // ERROR_SUCCESS
         );
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe {
                 MsiExtractPatchXMLDataW(path_w.as_ptr(), 0, ptr::null_mut(), ptr::null_mut())
             },
             0 // ERROR_SUCCESS
         );
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe { MsiExtractPatchXMLDataW(path_w.as_ptr(), 0, ptr::null_mut(), &raw mut size) },
             0
         );
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe {
                 MsiExtractPatchXMLDataW(path_w.as_ptr(), 0, buf.as_mut_ptr(), ptr::null_mut())
             },
@@ -576,34 +664,39 @@ mod tests {
         let mut path_inv_w: Vec<u16> = p_inv.to_string_lossy().encode_utf16().collect();
         path_inv_w.push(0);
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe {
                 MsiExtractPatchXMLDataW(path_inv_w.as_ptr(), 0, buf.as_mut_ptr(), &raw mut size)
             },
             1603 // ERROR_INSTALL_FAILURE
         );
-        let _ = std::fs::remove_file(&p);
-        let _ = std::fs::remove_file(&p_inv);
+        drop(std::fs::remove_file(&p));
+        drop(std::fs::remove_file(&p_inv));
     }
 
     #[test]
     fn test_msi_remove_patches_a() {
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe { MsiRemovePatchesA(ptr::null(), ptr::null(), 0, ptr::null()) },
             87
         );
         let dummy = std::ffi::CString::new("patch").unwrap_or_default();
         let prod = std::ffi::CString::new("prod").unwrap_or_default();
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe { MsiRemovePatchesA(dummy.as_ptr(), ptr::null(), 0, ptr::null()) },
             87
         );
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe { MsiRemovePatchesA(dummy.as_ptr(), prod.as_ptr(), 0, ptr::null()) },
             0 // ERROR_SUCCESS
         );
 
         let inv = std::ffi::CString::new("invalid!").unwrap_or_default();
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe { MsiRemovePatchesA(inv.as_ptr(), prod.as_ptr(), 0, ptr::null()) },
             1603 // ERROR_INSTALL_FAILURE
         );
@@ -612,22 +705,26 @@ mod tests {
     #[test]
     fn test_msi_remove_patches_w() {
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe { MsiRemovePatchesW(ptr::null(), ptr::null(), 0, ptr::null()) },
             87
         );
         let dummy: Vec<u16> = "patch\0".encode_utf16().collect();
         let prod: Vec<u16> = "prod\0".encode_utf16().collect();
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe { MsiRemovePatchesW(dummy.as_ptr(), ptr::null(), 0, ptr::null()) },
             87
         );
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe { MsiRemovePatchesW(dummy.as_ptr(), prod.as_ptr(), 0, ptr::null()) },
             0 // ERROR_SUCCESS
         );
 
         let inv: Vec<u16> = "invalid!\0".encode_utf16().collect();
         assert_eq!(
+            // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
             unsafe { MsiRemovePatchesW(inv.as_ptr(), prod.as_ptr(), 0, ptr::null()) },
             1603 // ERROR_INSTALL_FAILURE
         );

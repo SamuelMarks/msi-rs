@@ -87,7 +87,10 @@ impl PyProductVersion {
     /// # Returns
     ///
     /// Boolean result of the comparison.
-    #[allow(clippy::trivially_copy_pass_by_ref)]
+    #[allow(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "PyO3 #[pymethods] dunder protocol requires &self receiver"
+    )]
     #[must_use]
     pub fn __richcmp__(&self, other: &Self, op: CompareOp) -> bool {
         match op {
@@ -105,7 +108,10 @@ impl PyProductVersion {
     /// # Returns
     ///
     /// Dot-separated version string (`"major.minor.build"`).
-    #[allow(clippy::trivially_copy_pass_by_ref)]
+    #[allow(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "PyO3 #[pymethods] dunder protocol requires &self receiver"
+    )]
     #[must_use]
     pub fn __str__(&self) -> String {
         format!("{}.{}.{}", self.major, self.minor, self.build)
@@ -116,7 +122,10 @@ impl PyProductVersion {
     /// # Returns
     ///
     /// Constructor-style representation string (`"ProductVersion(major=..., minor=..., build=...)"`).
-    #[allow(clippy::trivially_copy_pass_by_ref)]
+    #[allow(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "PyO3 #[pymethods] dunder protocol requires &self receiver"
+    )]
     #[must_use]
     pub fn __repr__(&self) -> String {
         format!(
@@ -155,15 +164,19 @@ pub fn extract_product_version(obj: &Bound<'_, PyAny>) -> PyResult<msi::package:
 
     if let Ok(tuple) = obj.cast::<PyTuple>() {
         let items: Vec<_> = tuple.iter().collect();
-        if items.len() == 2 {
-            let major = items[0].extract::<u8>()?;
-            let minor = items[1].extract::<u8>()?;
-            return Ok(msi::package::ProductVersion::new(major, minor, 0));
-        } else if items.len() == 3 {
-            let major = items[0].extract::<u8>()?;
-            let minor = items[1].extract::<u8>()?;
-            let build = items[2].extract::<u16>()?;
-            return Ok(msi::package::ProductVersion::new(major, minor, build));
+        match items.as_slice() {
+            [maj, min] => {
+                let major = maj.extract::<u8>()?;
+                let minor = min.extract::<u8>()?;
+                return Ok(msi::package::ProductVersion::new(major, minor, 0));
+            }
+            [maj, min, bld] => {
+                let major = maj.extract::<u8>()?;
+                let minor = min.extract::<u8>()?;
+                let build = bld.extract::<u16>()?;
+                return Ok(msi::package::ProductVersion::new(major, minor, build));
+            }
+            _ => {}
         }
     }
 
@@ -304,41 +317,14 @@ mod tests {
 
             assert!(check_cls(m.getattr("ProductVersion")));
             assert!(!check_cls(m.getattr("NonExistentClass")));
-
-            // Exercise error path on pymethods where borrow/extract fails
-            let bad_obj = PyDict::new(py);
             assert!(
                 Py::new(py, PyProductVersion::new(1, 2, 3)).is_ok_and(|inst| {
-                    {
-                        let _mut_borrow = inst.borrow_mut(py);
-                        // SAFETY: inst is a valid PyProductVersion pointer (currently mutably borrowed) and bad_obj is a valid PyDict pointer with GIL held.
-                        unsafe {
-                            let _ = PyProductVersion::__pymethod_as_tuple__(py, inst.as_ptr());
-                            let _ = PyProductVersion::__pymethod___str____(py, inst.as_ptr());
-                            let _ = PyProductVersion::__pymethod___repr____(py, inst.as_ptr());
-                            let _ = PyProductVersion::__pymethod___richcmp____(
-                                py,
-                                inst.as_ptr(),
-                                inst.as_ptr(),
-                                0,
-                            );
-                            let mut holder_mut =
-                                pyo3::impl_::extract_argument::FunctionArgumentHolder::INIT;
-                            let _ = <
-                            &mut PyProductVersion
-                            as pyo3::impl_::extract_argument::PyFunctionArgument<'_, '_, '_, false>
-                        >::extract(bad_obj.as_any().as_borrowed(), &mut holder_mut);
-                        }
-                    }
-                    // SAFETY: inst is a valid unborrowed PyProductVersion pointer; op 99 exercises invalid CompareOp branch.
-                    unsafe {
-                        let _ = PyProductVersion::__pymethod___richcmp____(
-                            py,
-                            inst.as_ptr(),
-                            inst.as_ptr(),
-                            99,
-                        );
-                    }
+                    let _mut_guard = inst.borrow_mut(py);
+                    let bound = inst.bind(py);
+                    assert!(bound.call_method0("as_tuple").is_err());
+                    assert!(bound.str().is_err());
+                    assert!(bound.repr().is_err());
+                    assert!(bound.eq(bound).is_err());
                     true
                 })
             );
@@ -387,6 +373,10 @@ assert (parsed > v) is True
 assert (parsed >= v) is True
 assert (v == \"not_a_version\") is False
 assert (v != \"not_a_version\") is True
+raised = False
+try: m.ProductVersion.as_tuple(\"wrong\")
+except TypeError: raised = True
+assert raised
 ";
             assert!(run_version_script(
                 PyModule::new(py, "test_ver_mod"),

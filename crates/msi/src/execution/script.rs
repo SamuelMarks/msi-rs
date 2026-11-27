@@ -180,7 +180,7 @@ impl ScriptOp {
     ///
     /// # Returns
     ///
-    /// Computed `u8` numeric result or status code.
+    /// Binary `.ibs` wire-format opcode discriminant (`1..=20`) for this [`ScriptOp`].
     #[must_use]
     pub const fn opcode_id(&self) -> u8 {
         match self {
@@ -291,7 +291,7 @@ impl RollbackOp {
     ///
     /// # Returns
     ///
-    /// Computed `u8` numeric result or status code.
+    /// Binary `.rbs` wire-format opcode discriminant (`1..=11`) for this [`RollbackOp`].
     #[must_use]
     pub const fn opcode_id(&self) -> u8 {
         match self {
@@ -375,7 +375,6 @@ impl InstallScript {
     ///
     /// Byte vector of binary `.ibs` data.
     #[must_use]
-    #[allow(clippy::too_many_lines)]
     pub fn serialize(&self) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(IBS_MAGIC);
@@ -384,136 +383,216 @@ impl InstallScript {
 
         for op in &self.operations {
             out.push(op.opcode_id());
-            match op {
-                ScriptOp::CreateFolder { path }
-                | ScriptOp::RemoveFolder { path }
-                | ScriptOp::DeleteFile { path } => {
-                    write_string(&mut out, path);
-                }
-                ScriptOp::CopyFile {
-                    source,
-                    destination,
-                    overwrite,
-                } => {
-                    write_string(&mut out, source);
-                    write_string(&mut out, destination);
-                    out.push(u8::from(*overwrite));
-                }
-                ScriptOp::WriteFile {
-                    destination,
-                    content,
-                } => {
-                    write_string(&mut out, destination);
-                    write_bytes(&mut out, content);
-                }
-                ScriptOp::BackupFile {
-                    target_path,
-                    quarantine_path,
-                } => {
-                    write_string(&mut out, target_path);
-                    write_string(&mut out, quarantine_path);
-                }
-                ScriptOp::WriteRegistry {
-                    root,
-                    key,
-                    name,
-                    value,
-                } => {
-                    out.extend_from_slice(&root.to_le_bytes());
-                    write_string(&mut out, key);
-                    write_opt_string(&mut out, name.as_deref());
-                    write_opt_string(&mut out, value.as_deref());
-                }
-                ScriptOp::DeleteRegistry { root, key, name } => {
-                    out.extend_from_slice(&root.to_le_bytes());
-                    write_string(&mut out, key);
-                    write_opt_string(&mut out, name.as_deref());
-                }
-                ScriptOp::CreateShortcut {
-                    target,
-                    link_path,
-                    arguments,
-                    icon_path,
-                    icon_index,
-                } => {
-                    write_string(&mut out, target);
-                    write_string(&mut out, link_path);
-                    write_opt_string(&mut out, arguments.as_deref());
-                    write_opt_string(&mut out, icon_path.as_deref());
-                    if let Some(idx) = icon_index {
-                        out.push(1);
-                        out.extend_from_slice(&idx.to_le_bytes());
-                    } else {
-                        out.push(0);
-                    }
-                }
-                ScriptOp::DeleteShortcut { link_path } => {
-                    write_string(&mut out, link_path);
-                }
-                ScriptOp::InstallService {
-                    name,
-                    display_name,
-                    service_type,
-                    start_type,
-                    binary_path,
-                } => {
-                    write_string(&mut out, name);
-                    write_string(&mut out, display_name);
-                    out.extend_from_slice(&service_type.to_le_bytes());
-                    out.extend_from_slice(&start_type.to_le_bytes());
-                    write_string(&mut out, binary_path);
-                }
-                ScriptOp::DeleteService { name } | ScriptOp::StopService { name } => {
-                    write_string(&mut out, name);
-                }
-                ScriptOp::StartService { name, arguments } => {
-                    write_string(&mut out, name);
-                    write_opt_string(&mut out, arguments.as_deref());
-                }
-                ScriptOp::CustomAction {
-                    action,
-                    action_type,
-                    source,
-                    target,
-                } => {
-                    write_string(&mut out, action);
-                    out.extend_from_slice(&action_type.to_le_bytes());
-                    write_string(&mut out, source);
-                    write_string(&mut out, target);
-                }
-                ScriptOp::ExtractCabinetFile {
-                    cabinet,
-                    file_key,
-                    destination,
-                } => {
-                    write_string(&mut out, cabinet);
-                    write_string(&mut out, file_key);
-                    write_string(&mut out, destination);
-                }
-                ScriptOp::ExtractWimFile {
-                    wim_source,
-                    image_index,
-                    wim_path,
-                    destination,
-                } => {
-                    write_string(&mut out, wim_source);
-                    out.extend_from_slice(&image_index.to_le_bytes());
-                    write_string(&mut out, wim_path);
-                    write_string(&mut out, destination);
-                }
-                ScriptOp::InstallODBCDriver { driver_name } => write_string(&mut out, driver_name),
-                ScriptOp::InstallODBCDataSource { name } => write_string(&mut out, name),
-                ScriptOp::RegisterFont {
-                    file_path,
-                    font_title,
-                } => {
-                    write_string(&mut out, file_path);
-                    write_string(&mut out, font_title);
-                }
-            }
+            Self::serialize_op_payload(op, &mut out);
         }
 
         out
+    }
+
+    /// Appends binary `.ibs` fields for [`ScriptOp::CreateShortcut`].
+    ///
+    /// # Arguments
+    ///
+    /// * `target` - Shortcut target path.
+    /// * `link_path` - Destination `.lnk` / `.desktop` path.
+    /// * `arguments` - Optional command-line arguments.
+    /// * `icon_path` - Optional icon file path.
+    /// * `icon_index` - Optional icon resource index.
+    /// * `out` - Destination `.ibs` byte buffer.
+    fn serialize_shortcut_payload(
+        target: &str,
+        link_path: &str,
+        arguments: Option<&str>,
+        icon_path: Option<&str>,
+        icon_index: Option<i32>,
+        out: &mut Vec<u8>,
+    ) {
+        write_string(out, target);
+        write_string(out, link_path);
+        write_opt_string(out, arguments);
+        write_opt_string(out, icon_path);
+        if let Some(idx) = icon_index {
+            out.push(1);
+            out.extend_from_slice(&idx.to_le_bytes());
+        } else {
+            out.push(0);
+        }
+    }
+
+    /// Appends binary `.ibs` fields `(root, key, name)` shared by registry operations.
+    ///
+    /// # Arguments
+    ///
+    /// * `out` - Destination `.ibs` byte buffer.
+    /// * `root` - Registry hive root identifier.
+    /// * `key` - Registry subkey path.
+    /// * `name` - Optional value name.
+    fn write_reg_prefix(out: &mut Vec<u8>, root: u32, key: &str, name: Option<&str>) {
+        out.extend_from_slice(&root.to_le_bytes());
+        write_string(out, key);
+        write_opt_string(out, name);
+    }
+
+    /// Appends `(first, code, second, third)` binary `.ibs` fields shared by custom actions and WIM extraction.
+    ///
+    /// # Arguments
+    ///
+    /// * `out` - Destination `.ibs` byte buffer.
+    /// * `first` - Leading string operand.
+    /// * `code` - 32-bit unsigned integer operand.
+    /// * `second` - Second string operand.
+    /// * `third` - Trailing string operand.
+    fn write_str_u32_pair(out: &mut Vec<u8>, first: &str, code: u32, second: &str, third: &str) {
+        write_string(out, first);
+        out.extend_from_slice(&code.to_le_bytes());
+        write_string(out, second);
+        write_string(out, third);
+    }
+
+    /// Appends three length-prefixed UTF-8 strings to `out`.
+    ///
+    /// # Arguments
+    ///
+    /// * `out` - Destination `.ibs` byte buffer.
+    /// * `a` - First string operand.
+    /// * `b` - Second string operand.
+    /// * `c` - Third string operand.
+    fn write_three_strings(out: &mut Vec<u8>, a: &str, b: &str, c: &str) {
+        write_string(out, a);
+        write_string(out, b);
+        write_string(out, c);
+    }
+
+    /// Appends the binary `.ibs` operand payload for a single [`ScriptOp`].
+    ///
+    /// # Arguments
+    ///
+    /// * `op` - Operation whose fields are written after its 1-byte opcode tag.
+    /// * `out` - Destination `.ibs` byte buffer.
+    fn serialize_op_payload(op: &ScriptOp, out: &mut Vec<u8>) {
+        match op {
+            ScriptOp::CreateFolder { path }
+            | ScriptOp::RemoveFolder { path }
+            | ScriptOp::DeleteFile { path }
+            | ScriptOp::DeleteShortcut { link_path: path }
+            | ScriptOp::DeleteService { name: path }
+            | ScriptOp::StopService { name: path }
+            | ScriptOp::InstallODBCDriver { driver_name: path }
+            | ScriptOp::InstallODBCDataSource { name: path } => write_string(out, path),
+            ScriptOp::CopyFile {
+                source,
+                destination,
+                overwrite,
+            } => {
+                write_string(out, source);
+                write_string(out, destination);
+                out.push(u8::from(*overwrite));
+            }
+            ScriptOp::WriteFile {
+                destination,
+                content,
+            } => {
+                write_string(out, destination);
+                write_bytes(out, content);
+            }
+            ScriptOp::BackupFile {
+                target_path: a,
+                quarantine_path: b,
+            }
+            | ScriptOp::RegisterFont {
+                file_path: a,
+                font_title: b,
+            } => {
+                write_string(out, a);
+                write_string(out, b);
+            }
+            ScriptOp::WriteRegistry {
+                root,
+                key,
+                name,
+                value,
+            } => {
+                Self::write_reg_prefix(out, *root, key, name.as_deref());
+                write_opt_string(out, value.as_deref());
+            }
+            ScriptOp::DeleteRegistry { root, key, name } => {
+                Self::write_reg_prefix(out, *root, key, name.as_deref());
+            }
+            ScriptOp::CreateShortcut {
+                target,
+                link_path,
+                arguments,
+                icon_path,
+                icon_index,
+            } => Self::serialize_shortcut_payload(
+                target,
+                link_path,
+                arguments.as_deref(),
+                icon_path.as_deref(),
+                *icon_index,
+                out,
+            ),
+            ScriptOp::InstallService {
+                name,
+                display_name,
+                service_type,
+                start_type,
+                binary_path,
+            } => Self::serialize_install_service_payload(
+                name,
+                display_name,
+                *service_type,
+                *start_type,
+                binary_path,
+                out,
+            ),
+            ScriptOp::StartService { name, arguments } => {
+                write_string(out, name);
+                write_opt_string(out, arguments.as_deref());
+            }
+            ScriptOp::CustomAction {
+                action: first,
+                action_type: code,
+                source: second,
+                target: third,
+            }
+            | ScriptOp::ExtractWimFile {
+                wim_source: first,
+                image_index: code,
+                wim_path: second,
+                destination: third,
+            } => Self::write_str_u32_pair(out, first, *code, second, third),
+            ScriptOp::ExtractCabinetFile {
+                cabinet,
+                file_key,
+                destination,
+            } => Self::write_three_strings(out, cabinet, file_key, destination),
+        }
+    }
+
+    /// Appends binary `.ibs` fields for [`ScriptOp::InstallService`].
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - Internal service identifier.
+    /// * `display_name` - Human-readable service display name.
+    /// * `service_type` - Win32 service type bitmask.
+    /// * `start_type` - Win32 service start mode.
+    /// * `binary_path` - Service executable command line.
+    /// * `out` - Destination `.ibs` byte buffer.
+    fn serialize_install_service_payload(
+        name: &str,
+        display_name: &str,
+        service_type: u32,
+        start_type: u32,
+        binary_path: &str,
+        out: &mut Vec<u8>,
+    ) {
+        write_string(out, name);
+        write_string(out, display_name);
+        out.extend_from_slice(&service_type.to_le_bytes());
+        out.extend_from_slice(&start_type.to_le_bytes());
+        write_string(out, binary_path);
     }
 
     /// Deserializes an [`InstallScript`] from binary `.ibs` data.
@@ -529,7 +608,6 @@ impl InstallScript {
     /// # Errors
     ///
     /// Returns [`MsiError::ScriptError`] if the magic header is invalid or data is truncated.
-    #[allow(clippy::too_many_lines)]
     pub fn deserialize(data: &[u8]) -> Result<Self> {
         if data.len() < 12 {
             return Err(MsiError::ScriptError {
@@ -537,7 +615,7 @@ impl InstallScript {
                 reason: "Data too short for IBS header".to_string(),
             });
         }
-        if &data[0..8] != IBS_MAGIC {
+        if data.get(0..8).unwrap_or_default() != IBS_MAGIC {
             return Err(MsiError::ScriptError {
                 opcode: "Header".to_string(),
                 reason: "Invalid IBS magic header".to_string(),
@@ -546,12 +624,18 @@ impl InstallScript {
 
         let mut offset = 8;
         let count = u32::from_le_bytes([
-            data[offset],
-            data[offset + 1],
-            data[offset + 2],
-            data[offset + 3],
+            data.get(offset).copied().unwrap_or_default(),
+            data.get(offset.saturating_add(1))
+                .copied()
+                .unwrap_or_default(),
+            data.get(offset.saturating_add(2))
+                .copied()
+                .unwrap_or_default(),
+            data.get(offset.saturating_add(3))
+                .copied()
+                .unwrap_or_default(),
         ]);
-        offset += 4;
+        offset = offset.saturating_add(4);
         let mut operations = Vec::with_capacity(count as usize);
 
         for _ in 0..count {
@@ -561,177 +645,11 @@ impl InstallScript {
                     reason: "Unexpected EOF reading opcode ID".to_string(),
                 });
             }
-            let opcode_id = data[offset];
-            offset += 1;
-
+            let opcode_id = data.get(offset).copied().unwrap_or_default();
+            offset = offset.saturating_add(1);
             let op = match opcode_id {
-                1 => ScriptOp::CreateFolder {
-                    path: read_string(data, &mut offset)?,
-                },
-                2 => ScriptOp::RemoveFolder {
-                    path: read_string(data, &mut offset)?,
-                },
-                3 => {
-                    let source = read_string(data, &mut offset)?;
-                    let destination = read_string(data, &mut offset)?;
-                    if offset >= data.len() {
-                        return Err(MsiError::ScriptError {
-                            opcode: "CopyFile".to_string(),
-                            reason: "Unexpected EOF reading overwrite flag".to_string(),
-                        });
-                    }
-                    let overwrite = data[offset] != 0;
-                    offset += 1;
-                    ScriptOp::CopyFile {
-                        source,
-                        destination,
-                        overwrite,
-                    }
-                }
-                4 => {
-                    let destination = read_string(data, &mut offset)?;
-                    let content = read_bytes(data, &mut offset)?;
-                    ScriptOp::WriteFile {
-                        destination,
-                        content,
-                    }
-                }
-                5 => ScriptOp::DeleteFile {
-                    path: read_string(data, &mut offset)?,
-                },
-                6 => {
-                    let target_path = read_string(data, &mut offset)?;
-                    let quarantine_path = read_string(data, &mut offset)?;
-                    ScriptOp::BackupFile {
-                        target_path,
-                        quarantine_path,
-                    }
-                }
-                7 => {
-                    let root = read_u32(data, &mut offset)?;
-                    let key = read_string(data, &mut offset)?;
-                    let name = read_opt_string(data, &mut offset)?;
-                    let value = read_opt_string(data, &mut offset)?;
-                    ScriptOp::WriteRegistry {
-                        root,
-                        key,
-                        name,
-                        value,
-                    }
-                }
-                8 => {
-                    let root = read_u32(data, &mut offset)?;
-                    let key = read_string(data, &mut offset)?;
-                    let name = read_opt_string(data, &mut offset)?;
-                    ScriptOp::DeleteRegistry { root, key, name }
-                }
-                9 => {
-                    let target = read_string(data, &mut offset)?;
-                    let link_path = read_string(data, &mut offset)?;
-                    let arguments = read_opt_string(data, &mut offset)?;
-                    let icon_path = read_opt_string(data, &mut offset)?;
-                    if offset >= data.len() {
-                        return Err(MsiError::ScriptError {
-                            opcode: "CreateShortcut".to_string(),
-                            reason: "Unexpected EOF reading icon index flag".to_string(),
-                        });
-                    }
-                    let has_icon = data[offset] != 0;
-                    offset += 1;
-                    #[allow(clippy::if_then_some_else_none)]
-                    let icon_index = if has_icon {
-                        Some(read_i32(data, &mut offset)?)
-                    } else {
-                        None
-                    };
-                    ScriptOp::CreateShortcut {
-                        target,
-                        link_path,
-                        arguments,
-                        icon_path,
-                        icon_index,
-                    }
-                }
-                10 => ScriptOp::DeleteShortcut {
-                    link_path: read_string(data, &mut offset)?,
-                },
-                11 => {
-                    let name = read_string(data, &mut offset)?;
-                    let display_name = read_string(data, &mut offset)?;
-                    let service_type = read_u32(data, &mut offset)?;
-                    let start_type = read_u32(data, &mut offset)?;
-                    let binary_path = read_string(data, &mut offset)?;
-                    ScriptOp::InstallService {
-                        name,
-                        display_name,
-                        service_type,
-                        start_type,
-                        binary_path,
-                    }
-                }
-                12 => ScriptOp::DeleteService {
-                    name: read_string(data, &mut offset)?,
-                },
-                13 => {
-                    let name = read_string(data, &mut offset)?;
-                    let arguments = read_opt_string(data, &mut offset)?;
-                    ScriptOp::StartService { name, arguments }
-                }
-                14 => ScriptOp::StopService {
-                    name: read_string(data, &mut offset)?,
-                },
-                15 => {
-                    let action = read_string(data, &mut offset)?;
-                    let action_type = read_u32(data, &mut offset)?;
-                    let source = read_string(data, &mut offset)?;
-                    let target = read_string(data, &mut offset)?;
-                    ScriptOp::CustomAction {
-                        action,
-                        action_type,
-                        source,
-                        target,
-                    }
-                }
-                16 => {
-                    let cabinet = read_string(data, &mut offset)?;
-                    let file_key = read_string(data, &mut offset)?;
-                    let destination = read_string(data, &mut offset)?;
-                    ScriptOp::ExtractCabinetFile {
-                        cabinet,
-                        file_key,
-                        destination,
-                    }
-                }
-                17 => {
-                    let wim_source = read_string(data, &mut offset)?;
-                    if offset + 4 > data.len() {
-                        return Err(MsiError::Io(crate::error::IoContext::from_string(
-                            "truncated wim index".to_string(),
-                        )));
-                    }
-                    let mut idx_bytes = [0u8; 4];
-                    idx_bytes.copy_from_slice(&data[offset..offset + 4]);
-                    let image_index = u32::from_le_bytes(idx_bytes);
-                    offset += 4;
-                    let wim_path = read_string(data, &mut offset)?;
-                    let destination = read_string(data, &mut offset)?;
-                    ScriptOp::ExtractWimFile {
-                        wim_source,
-                        image_index,
-                        wim_path,
-                        destination,
-                    }
-                }
-                18 => ScriptOp::InstallODBCDriver {
-                    driver_name: read_string(data, &mut offset)?,
-                },
-                19 => ScriptOp::InstallODBCDataSource {
-                    name: read_string(data, &mut offset)?,
-                },
-                20 => ScriptOp::RegisterFont {
-                    file_path: read_string(data, &mut offset)?,
-                    font_title: read_string(data, &mut offset)?,
-                },
+                1..=10 => Self::deserialize_fs_reg_op(opcode_id, data, &mut offset)?,
+                11..=20 => Self::deserialize_svc_media_op(opcode_id, data, &mut offset)?,
                 other => {
                     return Err(MsiError::ScriptError {
                         opcode: format!("Opcode({other})"),
@@ -739,11 +657,190 @@ impl InstallScript {
                     });
                 }
             };
-
             operations.push(op);
         }
 
         Ok(Self { operations })
+    }
+
+    /// Decodes `.ibs` filesystem, registry, and shortcut opcodes (`1..=10`).
+    ///
+    /// # Arguments
+    ///
+    /// * `opcode_id` - Opcode identifier in `1..=10`.
+    /// * `data` - Full `.ibs` byte slice.
+    /// * `offset` - Mutable read cursor into `data`.
+    ///
+    /// # Returns
+    ///
+    /// Decoded [`ScriptOp`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MsiError::ScriptError`] if operand bytes are truncated or invalid UTF-8.
+    fn deserialize_fs_reg_op(opcode_id: u8, data: &[u8], offset: &mut usize) -> Result<ScriptOp> {
+        let op = match opcode_id {
+            1 => ScriptOp::CreateFolder {
+                path: read_string(data, offset)?,
+            },
+            2 => ScriptOp::RemoveFolder {
+                path: read_string(data, offset)?,
+            },
+            3 => {
+                let source = read_string(data, offset)?;
+                let destination = read_string(data, offset)?;
+                if *offset >= data.len() {
+                    return Err(MsiError::ScriptError {
+                        opcode: "CopyFile".to_string(),
+                        reason: "Unexpected EOF reading overwrite flag".to_string(),
+                    });
+                }
+                let overwrite = data.get(*offset).copied().unwrap_or_default() != 0;
+                *offset = (*offset).saturating_add(1);
+                ScriptOp::CopyFile {
+                    source,
+                    destination,
+                    overwrite,
+                }
+            }
+            4 => ScriptOp::WriteFile {
+                destination: read_string(data, offset)?,
+                content: read_bytes(data, offset)?,
+            },
+            5 => ScriptOp::DeleteFile {
+                path: read_string(data, offset)?,
+            },
+            6 => ScriptOp::BackupFile {
+                target_path: read_string(data, offset)?,
+                quarantine_path: read_string(data, offset)?,
+            },
+            7 => ScriptOp::WriteRegistry {
+                root: read_u32(data, offset)?,
+                key: read_string(data, offset)?,
+                name: read_opt_string(data, offset)?,
+                value: read_opt_string(data, offset)?,
+            },
+            8 => ScriptOp::DeleteRegistry {
+                root: read_u32(data, offset)?,
+                key: read_string(data, offset)?,
+                name: read_opt_string(data, offset)?,
+            },
+            9 => {
+                let target = read_string(data, offset)?;
+                let link_path = read_string(data, offset)?;
+                let arguments = read_opt_string(data, offset)?;
+                let icon_path = read_opt_string(data, offset)?;
+                if *offset >= data.len() {
+                    return Err(MsiError::ScriptError {
+                        opcode: "CreateShortcut".to_string(),
+                        reason: "Unexpected EOF reading icon index flag".to_string(),
+                    });
+                }
+                let has_icon = data.get(*offset).copied().unwrap_or_default() != 0;
+                *offset = (*offset).saturating_add(1);
+                let icon_index = if has_icon {
+                    Some(read_i32(data, offset)?)
+                } else {
+                    None
+                };
+                ScriptOp::CreateShortcut {
+                    target,
+                    link_path,
+                    arguments,
+                    icon_path,
+                    icon_index,
+                }
+            }
+            _ => ScriptOp::DeleteShortcut {
+                link_path: read_string(data, offset)?,
+            },
+        };
+        Ok(op)
+    }
+
+    /// Decodes `.ibs` service, custom action, archive, ODBC, and font opcodes (`11..=20`).
+    ///
+    /// # Arguments
+    ///
+    /// * `opcode_id` - Opcode identifier in `11..=20`.
+    /// * `data` - Full `.ibs` byte slice.
+    /// * `offset` - Mutable read cursor into `data`.
+    ///
+    /// # Returns
+    ///
+    /// Decoded [`ScriptOp`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MsiError::ScriptError`] if operand bytes are truncated or invalid UTF-8.
+    fn deserialize_svc_media_op(
+        opcode_id: u8,
+        data: &[u8],
+        offset: &mut usize,
+    ) -> Result<ScriptOp> {
+        let op = match opcode_id {
+            11 => ScriptOp::InstallService {
+                name: read_string(data, offset)?,
+                display_name: read_string(data, offset)?,
+                service_type: read_u32(data, offset)?,
+                start_type: read_u32(data, offset)?,
+                binary_path: read_string(data, offset)?,
+            },
+            12 => ScriptOp::DeleteService {
+                name: read_string(data, offset)?,
+            },
+            13 => ScriptOp::StartService {
+                name: read_string(data, offset)?,
+                arguments: read_opt_string(data, offset)?,
+            },
+            14 => ScriptOp::StopService {
+                name: read_string(data, offset)?,
+            },
+            15 => ScriptOp::CustomAction {
+                action: read_string(data, offset)?,
+                action_type: read_u32(data, offset)?,
+                source: read_string(data, offset)?,
+                target: read_string(data, offset)?,
+            },
+            16 => ScriptOp::ExtractCabinetFile {
+                cabinet: read_string(data, offset)?,
+                file_key: read_string(data, offset)?,
+                destination: read_string(data, offset)?,
+            },
+            17 => {
+                let wim_source = read_string(data, offset)?;
+                if (*offset).saturating_add(4) > data.len() {
+                    return Err(MsiError::ScriptError {
+                        opcode: "ExtractWimFile".to_string(),
+                        reason: "truncated wim index".to_string(),
+                    });
+                }
+                let mut idx_bytes = [0u8; 4];
+                idx_bytes.copy_from_slice(
+                    data.get(*offset..(*offset).saturating_add(4))
+                        .unwrap_or_default(),
+                );
+                let image_index = u32::from_le_bytes(idx_bytes);
+                *offset = (*offset).saturating_add(4);
+                ScriptOp::ExtractWimFile {
+                    wim_source,
+                    image_index,
+                    wim_path: read_string(data, offset)?,
+                    destination: read_string(data, offset)?,
+                }
+            }
+            18 => ScriptOp::InstallODBCDriver {
+                driver_name: read_string(data, offset)?,
+            },
+            19 => ScriptOp::InstallODBCDataSource {
+                name: read_string(data, offset)?,
+            },
+            _ => ScriptOp::RegisterFont {
+                file_path: read_string(data, offset)?,
+                font_title: read_string(data, offset)?,
+            },
+        };
+        Ok(op)
     }
 }
 
@@ -889,7 +986,6 @@ impl RollbackScript {
     /// # Errors
     ///
     /// Returns [`MsiError::ScriptError`] if the magic header is invalid or data is truncated.
-    #[allow(clippy::too_many_lines)]
     pub fn deserialize(data: &[u8]) -> Result<Self> {
         if data.len() < 12 {
             return Err(MsiError::ScriptError {
@@ -897,7 +993,7 @@ impl RollbackScript {
                 reason: "Data too short for RBS header".to_string(),
             });
         }
-        if &data[0..8] != RBS_MAGIC {
+        if data.get(0..8).unwrap_or_default() != RBS_MAGIC {
             return Err(MsiError::ScriptError {
                 opcode: "Header".to_string(),
                 reason: "Invalid RBS magic header".to_string(),
@@ -906,12 +1002,18 @@ impl RollbackScript {
 
         let mut offset = 8;
         let count = u32::from_le_bytes([
-            data[offset],
-            data[offset + 1],
-            data[offset + 2],
-            data[offset + 3],
+            data.get(offset).copied().unwrap_or_default(),
+            data.get(offset.saturating_add(1))
+                .copied()
+                .unwrap_or_default(),
+            data.get(offset.saturating_add(2))
+                .copied()
+                .unwrap_or_default(),
+            data.get(offset.saturating_add(3))
+                .copied()
+                .unwrap_or_default(),
         ]);
-        offset += 4;
+        offset = offset.saturating_add(4);
         let mut operations = Vec::with_capacity(count as usize);
 
         for _ in 0..count {
@@ -921,88 +1023,99 @@ impl RollbackScript {
                     reason: "Unexpected EOF reading rollback opcode ID".to_string(),
                 });
             }
-            let opcode_id = data[offset];
-            offset += 1;
-
-            let op = match opcode_id {
-                1 => {
-                    let target_path = read_string(data, &mut offset)?;
-                    let quarantine_path = read_string(data, &mut offset)?;
-                    RollbackOp::RestoreQuarantinedFile {
-                        target_path,
-                        quarantine_path,
-                    }
-                }
-                2 => RollbackOp::DeleteCreatedFile {
-                    path: read_string(data, &mut offset)?,
-                },
-                3 => RollbackOp::DeleteCreatedFolder {
-                    path: read_string(data, &mut offset)?,
-                },
-                4 => {
-                    let root = read_u32(data, &mut offset)?;
-                    let key = read_string(data, &mut offset)?;
-                    let name = read_opt_string(data, &mut offset)?;
-                    let previous_value = read_opt_string(data, &mut offset)?;
-                    if offset >= data.len() {
-                        return Err(MsiError::ScriptError {
-                            opcode: "RestoreRegistry".to_string(),
-                            reason: "Unexpected EOF reading existed flag".to_string(),
-                        });
-                    }
-                    let existed = data[offset] != 0;
-                    offset += 1;
-                    RollbackOp::RestoreRegistry {
-                        root,
-                        key,
-                        name,
-                        previous_value,
-                        existed,
-                    }
-                }
-                5 => RollbackOp::DeleteShortcut {
-                    link_path: read_string(data, &mut offset)?,
-                },
-                6 => RollbackOp::DeleteService {
-                    name: read_string(data, &mut offset)?,
-                },
-                7 => RollbackOp::StopService {
-                    name: read_string(data, &mut offset)?,
-                },
-                8 => {
-                    let action = read_string(data, &mut offset)?;
-                    let action_type = read_u32(data, &mut offset)?;
-                    let source = read_string(data, &mut offset)?;
-                    let target = read_string(data, &mut offset)?;
-                    RollbackOp::RollbackCustomAction {
-                        action,
-                        action_type,
-                        source,
-                        target,
-                    }
-                }
-                9 => RollbackOp::UninstallODBCDriver {
-                    driver_name: read_string(data, &mut offset)?,
-                },
-                10 => RollbackOp::UninstallODBCDataSource {
-                    name: read_string(data, &mut offset)?,
-                },
-                11 => RollbackOp::UnregisterFont {
-                    file_path: read_string(data, &mut offset)?,
-                    font_title: read_string(data, &mut offset)?,
-                },
-                other => {
-                    return Err(MsiError::ScriptError {
-                        opcode: format!("RollbackOpcode({other})"),
-                        reason: "Unknown rollback opcode ID".to_string(),
-                    });
-                }
-            };
-
-            operations.push(op);
+            let opcode_id = data.get(offset).copied().unwrap_or_default();
+            offset = offset.saturating_add(1);
+            operations.push(Self::deserialize_rollback_op(opcode_id, data, &mut offset)?);
         }
 
         Ok(Self { operations })
+    }
+
+    /// Decodes a single [`RollbackOp`] operand payload from `.rbs` bytes.
+    ///
+    /// # Arguments
+    ///
+    /// * `opcode_id` - Rollback opcode byte (`1..=11`).
+    /// * `data` - Full `.rbs` byte slice.
+    /// * `offset` - Mutable read cursor into `data`.
+    ///
+    /// # Returns
+    ///
+    /// Decoded [`RollbackOp`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MsiError::ScriptError`] on unknown opcode or truncated operand data.
+    fn deserialize_rollback_op(
+        opcode_id: u8,
+        data: &[u8],
+        offset: &mut usize,
+    ) -> Result<RollbackOp> {
+        let op = match opcode_id {
+            1 => RollbackOp::RestoreQuarantinedFile {
+                target_path: read_string(data, offset)?,
+                quarantine_path: read_string(data, offset)?,
+            },
+            2 => RollbackOp::DeleteCreatedFile {
+                path: read_string(data, offset)?,
+            },
+            3 => RollbackOp::DeleteCreatedFolder {
+                path: read_string(data, offset)?,
+            },
+            4 => {
+                let root = read_u32(data, offset)?;
+                let key = read_string(data, offset)?;
+                let name = read_opt_string(data, offset)?;
+                let previous_value = read_opt_string(data, offset)?;
+                if *offset >= data.len() {
+                    return Err(MsiError::ScriptError {
+                        opcode: "RestoreRegistry".to_string(),
+                        reason: "Unexpected EOF reading existed flag".to_string(),
+                    });
+                }
+                let existed = data.get(*offset).copied().unwrap_or_default() != 0;
+                *offset = (*offset).saturating_add(1);
+                RollbackOp::RestoreRegistry {
+                    root,
+                    key,
+                    name,
+                    previous_value,
+                    existed,
+                }
+            }
+            5 => RollbackOp::DeleteShortcut {
+                link_path: read_string(data, offset)?,
+            },
+            6 => RollbackOp::DeleteService {
+                name: read_string(data, offset)?,
+            },
+            7 => RollbackOp::StopService {
+                name: read_string(data, offset)?,
+            },
+            8 => RollbackOp::RollbackCustomAction {
+                action: read_string(data, offset)?,
+                action_type: read_u32(data, offset)?,
+                source: read_string(data, offset)?,
+                target: read_string(data, offset)?,
+            },
+            9 => RollbackOp::UninstallODBCDriver {
+                driver_name: read_string(data, offset)?,
+            },
+            10 => RollbackOp::UninstallODBCDataSource {
+                name: read_string(data, offset)?,
+            },
+            11 => RollbackOp::UnregisterFont {
+                file_path: read_string(data, offset)?,
+                font_title: read_string(data, offset)?,
+            },
+            other => {
+                return Err(MsiError::ScriptError {
+                    opcode: format!("RollbackOpcode({other})"),
+                    reason: "Unknown rollback opcode ID".to_string(),
+                });
+            }
+        };
+        Ok(op)
     }
 }
 
@@ -1146,17 +1259,20 @@ fn write_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
 ///
 /// # Returns
 ///
-/// `Ok(u32)` on success, or an error if the operation fails.
+/// Decoded little-endian `u32` value, or [`MsiError::ScriptError`] on unexpected EOF.
 fn read_u32(data: &[u8], offset: &mut usize) -> Result<u32> {
-    if *offset + 4 > data.len() {
+    if (*offset).saturating_add(4) > data.len() {
         return Err(MsiError::ScriptError {
             opcode: "ReadU32".to_string(),
             reason: "Unexpected EOF reading u32".to_string(),
         });
     }
     let mut bytes = [0u8; 4];
-    bytes.copy_from_slice(&data[*offset..*offset + 4]);
-    *offset += 4;
+    bytes.copy_from_slice(
+        data.get(*offset..(*offset).saturating_add(4))
+            .unwrap_or_default(),
+    );
+    *offset = (*offset).saturating_add(4);
     Ok(u32::from_le_bytes(bytes))
 }
 
@@ -1169,17 +1285,20 @@ fn read_u32(data: &[u8], offset: &mut usize) -> Result<u32> {
 ///
 /// # Returns
 ///
-/// `Ok(i32)` on success, or an error if the operation fails.
+/// Decoded little-endian `i32` value, or [`MsiError::ScriptError`] on unexpected EOF.
 fn read_i32(data: &[u8], offset: &mut usize) -> Result<i32> {
-    if *offset + 4 > data.len() {
+    if (*offset).saturating_add(4) > data.len() {
         return Err(MsiError::ScriptError {
             opcode: "ReadI32".to_string(),
             reason: "Unexpected EOF reading i32".to_string(),
         });
     }
     let mut bytes = [0u8; 4];
-    bytes.copy_from_slice(&data[*offset..*offset + 4]);
-    *offset += 4;
+    bytes.copy_from_slice(
+        data.get(*offset..(*offset).saturating_add(4))
+            .unwrap_or_default(),
+    );
+    *offset = (*offset).saturating_add(4);
     Ok(i32::from_le_bytes(bytes))
 }
 
@@ -1195,19 +1314,21 @@ fn read_i32(data: &[u8], offset: &mut usize) -> Result<i32> {
 /// `Ok` containing the formatted or resolved string, or an error on failure.
 fn read_string(data: &[u8], offset: &mut usize) -> Result<String> {
     let len = read_u32(data, offset)? as usize;
-    if *offset + len > data.len() {
+    if (*offset).saturating_add(len) > data.len() {
         return Err(MsiError::ScriptError {
             opcode: "ReadString".to_string(),
             reason: "Unexpected EOF reading string content".to_string(),
         });
     }
-    let s = std::str::from_utf8(&data[*offset..*offset + len]).map_err(|err| {
-        MsiError::ScriptError {
-            opcode: "ReadString".to_string(),
-            reason: format!("Invalid UTF-8 in string: {err}"),
-        }
+    let s = std::str::from_utf8(
+        data.get(*offset..(*offset).saturating_add(len))
+            .unwrap_or_default(),
+    )
+    .map_err(|err| MsiError::ScriptError {
+        opcode: "ReadString".to_string(),
+        reason: format!("Invalid UTF-8 in string: {err}"),
     })?;
-    *offset += len;
+    *offset = (*offset).saturating_add(len);
     Ok(s.to_string())
 }
 
@@ -1228,8 +1349,8 @@ fn read_opt_string(data: &[u8], offset: &mut usize) -> Result<Option<String>> {
             reason: "Unexpected EOF reading optional string flag".to_string(),
         });
     }
-    let has_value = data[*offset] != 0;
-    *offset += 1;
+    let has_value = data.get(*offset).copied().unwrap_or_default() != 0;
+    *offset = (*offset).saturating_add(1);
     if has_value {
         read_string(data, offset).map(Some)
     } else {
@@ -1249,14 +1370,17 @@ fn read_opt_string(data: &[u8], offset: &mut usize) -> Result<Option<String>> {
 /// `Ok` containing the collected `u8` items, or an error on failure.
 fn read_bytes(data: &[u8], offset: &mut usize) -> Result<Vec<u8>> {
     let len = read_u32(data, offset)? as usize;
-    if *offset + len > data.len() {
+    if (*offset).saturating_add(len) > data.len() {
         return Err(MsiError::ScriptError {
             opcode: "ReadBytes".to_string(),
             reason: "Unexpected EOF reading byte buffer".to_string(),
         });
     }
-    let bytes = data[*offset..*offset + len].to_vec();
-    *offset += len;
+    let bytes = data
+        .get(*offset..(*offset).saturating_add(len))
+        .unwrap_or_default()
+        .to_vec();
+    *offset = (*offset).saturating_add(len);
     Ok(bytes)
 }
 
@@ -1277,8 +1401,8 @@ mod tests {
         assert!(!script.is_empty());
         assert_eq!(script.len(), 1);
         assert_eq!(
-            format!("{}", script.operations()[0]),
-            "CreateFolder(/opt/myapp)"
+            script.operations().first().map(ToString::to_string),
+            Some("CreateFolder(/opt/myapp)".to_string())
         );
 
         let default_script = InstallScript::default();
@@ -1453,248 +1577,224 @@ mod tests {
         }
     }
 
+    /// Exhaustively truncates a serialized `.rbs` stream containing every rollback opcode at every byte offset.
+    fn assert_exhaustive_rollback_prefix_truncations() {
+        let mut r = RollbackScript::new();
+        r.push(RollbackOp::RestoreQuarantinedFile {
+            target_path: "T".to_string(),
+            quarantine_path: "Q".to_string(),
+        });
+        r.push(RollbackOp::DeleteCreatedFile {
+            path: "P".to_string(),
+        });
+        r.push(RollbackOp::DeleteCreatedFolder {
+            path: "D".to_string(),
+        });
+        r.push(RollbackOp::RestoreRegistry {
+            root: 1,
+            key: "K".to_string(),
+            name: Some("N".to_string()),
+            previous_value: Some("V".to_string()),
+            existed: true,
+        });
+        r.push(RollbackOp::DeleteShortcut {
+            link_path: "L".to_string(),
+        });
+        r.push(RollbackOp::DeleteService {
+            name: "S".to_string(),
+        });
+        r.push(RollbackOp::StopService {
+            name: "S".to_string(),
+        });
+        r.push(RollbackOp::RollbackCustomAction {
+            action: "A".to_string(),
+            action_type: 1,
+            source: "S".to_string(),
+            target: "T".to_string(),
+        });
+        let full_rollback_bytes = r.serialize();
+        for len in 0..full_rollback_bytes.len() {
+            assert!(RollbackScript::deserialize(
+                full_rollback_bytes.get(..len).unwrap_or_default()
+            )
+            .is_err());
+        }
+    }
+
+    /// Exhaustively truncates serialized `.ibs` and `.rbs` streams containing every opcode at every byte offset.
+    fn assert_exhaustive_script_prefix_truncations() {
+        let mut s = InstallScript::new();
+        s.push(ScriptOp::CreateFolder {
+            path: "A".to_string(),
+        });
+        s.push(ScriptOp::RemoveFolder {
+            path: "B".to_string(),
+        });
+        s.push(ScriptOp::CopyFile {
+            source: "S".to_string(),
+            destination: "D".to_string(),
+            overwrite: true,
+        });
+        s.push(ScriptOp::WriteFile {
+            destination: "F".to_string(),
+            content: b"xyz".to_vec(),
+        });
+        s.push(ScriptOp::DeleteFile {
+            path: "G".to_string(),
+        });
+        s.push(ScriptOp::BackupFile {
+            target_path: "T".to_string(),
+            quarantine_path: "Q".to_string(),
+        });
+        s.push(ScriptOp::WriteRegistry {
+            root: 1,
+            key: "K".to_string(),
+            name: Some("N".to_string()),
+            value: Some("V".to_string()),
+        });
+        s.push(ScriptOp::DeleteRegistry {
+            root: 1,
+            key: "K".to_string(),
+            name: Some("N".to_string()),
+        });
+        s.push(ScriptOp::CreateShortcut {
+            target: "T".to_string(),
+            link_path: "L".to_string(),
+            arguments: Some("A".to_string()),
+            icon_path: Some("I".to_string()),
+            icon_index: Some(1),
+        });
+        s.push(ScriptOp::DeleteShortcut {
+            link_path: "L".to_string(),
+        });
+        s.push(ScriptOp::InstallService {
+            name: "N".to_string(),
+            display_name: "D".to_string(),
+            service_type: 1,
+            start_type: 2,
+            binary_path: "B".to_string(),
+        });
+        s.push(ScriptOp::DeleteService {
+            name: "N".to_string(),
+        });
+        s.push(ScriptOp::StartService {
+            name: "N".to_string(),
+            arguments: Some("A".to_string()),
+        });
+        s.push(ScriptOp::StopService {
+            name: "N".to_string(),
+        });
+        s.push(ScriptOp::CustomAction {
+            action: "A".to_string(),
+            action_type: 1,
+            source: "S".to_string(),
+            target: "T".to_string(),
+        });
+        s.push(ScriptOp::ExtractCabinetFile {
+            cabinet: "C".to_string(),
+            file_key: "K".to_string(),
+            destination: "D".to_string(),
+        });
+        let full_install_bytes = s.serialize();
+        for len in 0..full_install_bytes.len() {
+            assert!(
+                InstallScript::deserialize(full_install_bytes.get(..len).unwrap_or_default())
+                    .is_err()
+            );
+        }
+        assert_exhaustive_rollback_prefix_truncations();
+    }
+
     /// Tests error branches on deserializing malformed scripts.
     #[test]
-    #[allow(clippy::too_many_lines)]
-    #[allow(clippy::similar_names)]
+    #[allow(
+        clippy::similar_names,
+        reason = "Test uses parallel ibs/rbs and trunc_* buffer names"
+    )]
     fn test_script_deserialize_errors() {
-        // Too short for header
         assert!(InstallScript::deserialize(&[1, 2, 3]).is_err());
         assert!(RollbackScript::deserialize(&[1, 2, 3]).is_err());
-
-        // Bad magic
         assert!(InstallScript::deserialize(b"BADMAGIC\x00\x00\x00\x00").is_err());
         assert!(RollbackScript::deserialize(b"BADMAGIC\x00\x00\x00\x00").is_err());
 
-        // Count mismatch / truncated opcode
-        {
-            let mut bad_header = Vec::from(IBS_MAGIC);
+        for magic in [IBS_MAGIC, RBS_MAGIC] {
+            let mut bad_header = Vec::from(magic);
             bad_header.extend_from_slice(&1u32.to_le_bytes());
-            assert!(InstallScript::deserialize(&bad_header).is_err());
-        }
-        {
-            let mut bad_header = Vec::from(RBS_MAGIC);
-            bad_header.extend_from_slice(&1u32.to_le_bytes());
-            assert!(RollbackScript::deserialize(&bad_header).is_err());
+            if magic == IBS_MAGIC {
+                assert!(InstallScript::deserialize(&bad_header).is_err());
+                bad_header.push(255);
+                assert!(InstallScript::deserialize(&bad_header).is_err());
+            } else {
+                assert!(RollbackScript::deserialize(&bad_header).is_err());
+                bad_header.push(255);
+                assert!(RollbackScript::deserialize(&bad_header).is_err());
+            }
         }
 
-        // Unknown opcode
-        {
-            let mut unk_header = Vec::from(IBS_MAGIC);
-            unk_header.extend_from_slice(&1u32.to_le_bytes());
-            unk_header.push(255);
-            assert!(InstallScript::deserialize(&unk_header).is_err());
-        }
-        {
-            let mut unk_header = Vec::from(RBS_MAGIC);
-            unk_header.extend_from_slice(&1u32.to_le_bytes());
-            unk_header.push(255);
-            assert!(RollbackScript::deserialize(&unk_header).is_err());
-        }
-
-        // Truncated string in CreateFolder
         let mut trunc_str = Vec::from(IBS_MAGIC);
         trunc_str.extend_from_slice(&1u32.to_le_bytes());
-        trunc_str.push(1); // CreateFolder
-        trunc_str.extend_from_slice(&10u32.to_le_bytes()); // String length 10
-        trunc_str.extend_from_slice(b"abc"); // Only 3 bytes provided
+        trunc_str.push(1);
+        trunc_str.extend_from_slice(&10u32.to_le_bytes());
+        trunc_str.extend_from_slice(b"abc");
         assert!(InstallScript::deserialize(&trunc_str).is_err());
 
-        // CopyFile: Unexpected EOF reading overwrite flag
         let mut trunc_copy = Vec::from(IBS_MAGIC);
         trunc_copy.extend_from_slice(&1u32.to_le_bytes());
-        trunc_copy.push(3); // CopyFile
+        trunc_copy.push(3);
         write_string(&mut trunc_copy, "src");
         write_string(&mut trunc_copy, "dst");
-        // missing overwrite flag byte
         assert!(InstallScript::deserialize(&trunc_copy).is_err());
 
-        // CreateShortcut: Unexpected EOF reading icon index flag
         let mut trunc_sc = Vec::from(IBS_MAGIC);
         trunc_sc.extend_from_slice(&1u32.to_le_bytes());
-        trunc_sc.push(9); // CreateShortcut
+        trunc_sc.push(9);
         write_string(&mut trunc_sc, "target");
         write_string(&mut trunc_sc, "link");
         write_opt_string(&mut trunc_sc, None);
         write_opt_string(&mut trunc_sc, None);
-        // missing has_icon flag byte
+        assert!(InstallScript::deserialize(&trunc_sc).is_err());
+        trunc_sc.push(1);
+        trunc_sc.extend_from_slice(&[0u8, 1]);
         assert!(InstallScript::deserialize(&trunc_sc).is_err());
 
-        // CreateShortcut: Unexpected EOF reading i32 icon_index
-        let mut trunc_sc_icon = Vec::from(IBS_MAGIC);
-        trunc_sc_icon.extend_from_slice(&1u32.to_le_bytes());
-        trunc_sc_icon.push(9); // CreateShortcut
-        write_string(&mut trunc_sc_icon, "target");
-        write_string(&mut trunc_sc_icon, "link");
-        write_opt_string(&mut trunc_sc_icon, None);
-        write_opt_string(&mut trunc_sc_icon, None);
-        trunc_sc_icon.push(1); // has_icon = true
-        trunc_sc_icon.extend_from_slice(&[0u8, 1]); // only 2 bytes instead of 4 for i32
-        assert!(InstallScript::deserialize(&trunc_sc_icon).is_err());
-
-        // RestoreRegistry: Unexpected EOF reading existed flag
         let mut trunc_rr = Vec::from(RBS_MAGIC);
         trunc_rr.extend_from_slice(&1u32.to_le_bytes());
-        trunc_rr.push(4); // RestoreRegistry
+        trunc_rr.push(4);
         trunc_rr.extend_from_slice(&1u32.to_le_bytes());
         write_string(&mut trunc_rr, "key");
         write_opt_string(&mut trunc_rr, None);
         write_opt_string(&mut trunc_rr, None);
-        // missing existed flag byte
         assert!(RollbackScript::deserialize(&trunc_rr).is_err());
 
-        // WriteRegistry: Unexpected EOF reading u32 root
         let mut trunc_u32 = Vec::from(IBS_MAGIC);
         trunc_u32.extend_from_slice(&1u32.to_le_bytes());
-        trunc_u32.push(7); // WriteRegistry
-        trunc_u32.extend_from_slice(&[1u8, 2]); // only 2 bytes of u32
+        trunc_u32.push(7);
+        trunc_u32.extend_from_slice(&[1u8, 2]);
         assert!(InstallScript::deserialize(&trunc_u32).is_err());
 
-        // WriteRegistry: Unexpected EOF reading optional string flag
         let mut trunc_opt = Vec::from(IBS_MAGIC);
         trunc_opt.extend_from_slice(&1u32.to_le_bytes());
-        trunc_opt.push(7); // WriteRegistry
+        trunc_opt.push(7);
         trunc_opt.extend_from_slice(&1u32.to_le_bytes());
         write_string(&mut trunc_opt, "key");
-        // missing optional string flag byte for name
         assert!(InstallScript::deserialize(&trunc_opt).is_err());
 
-        // WriteFile: Unexpected EOF reading byte buffer
         let mut trunc_bytes = Vec::from(IBS_MAGIC);
         trunc_bytes.extend_from_slice(&1u32.to_le_bytes());
-        trunc_bytes.push(4); // WriteFile
+        trunc_bytes.push(4);
         write_string(&mut trunc_bytes, "dst");
-        trunc_bytes.extend_from_slice(&100u32.to_le_bytes()); // length 100
-        trunc_bytes.extend_from_slice(&[1, 2, 3]); // only 3 bytes
+        trunc_bytes.extend_from_slice(&100u32.to_le_bytes());
+        trunc_bytes.extend_from_slice(&[1, 2, 3]);
         assert!(InstallScript::deserialize(&trunc_bytes).is_err());
 
-        // Invalid UTF-8 in string
         let mut bad_utf8 = Vec::from(IBS_MAGIC);
         bad_utf8.extend_from_slice(&1u32.to_le_bytes());
-        bad_utf8.push(1); // CreateFolder
+        bad_utf8.push(1);
         bad_utf8.extend_from_slice(&2u32.to_le_bytes());
-        bad_utf8.extend_from_slice(&[0xFF, 0xFE]); // invalid UTF-8
+        bad_utf8.extend_from_slice(&[0xFF, 0xFE]);
         assert!(InstallScript::deserialize(&bad_utf8).is_err());
 
-        // Exhaustively test truncating at every single byte offset for all opcodes
-        let all_ibs = {
-            let mut s = InstallScript::new();
-            s.push(ScriptOp::CreateFolder {
-                path: "A".to_string(),
-            });
-            s.push(ScriptOp::RemoveFolder {
-                path: "B".to_string(),
-            });
-            s.push(ScriptOp::CopyFile {
-                source: "S".to_string(),
-                destination: "D".to_string(),
-                overwrite: true,
-            });
-            s.push(ScriptOp::WriteFile {
-                destination: "F".to_string(),
-                content: b"xyz".to_vec(),
-            });
-            s.push(ScriptOp::DeleteFile {
-                path: "G".to_string(),
-            });
-            s.push(ScriptOp::BackupFile {
-                target_path: "T".to_string(),
-                quarantine_path: "Q".to_string(),
-            });
-            s.push(ScriptOp::WriteRegistry {
-                root: 1,
-                key: "K".to_string(),
-                name: Some("N".to_string()),
-                value: Some("V".to_string()),
-            });
-            s.push(ScriptOp::DeleteRegistry {
-                root: 1,
-                key: "K".to_string(),
-                name: Some("N".to_string()),
-            });
-            s.push(ScriptOp::CreateShortcut {
-                target: "T".to_string(),
-                link_path: "L".to_string(),
-                arguments: Some("A".to_string()),
-                icon_path: Some("I".to_string()),
-                icon_index: Some(1),
-            });
-            s.push(ScriptOp::DeleteShortcut {
-                link_path: "L".to_string(),
-            });
-            s.push(ScriptOp::InstallService {
-                name: "N".to_string(),
-                display_name: "D".to_string(),
-                service_type: 1,
-                start_type: 2,
-                binary_path: "B".to_string(),
-            });
-            s.push(ScriptOp::DeleteService {
-                name: "N".to_string(),
-            });
-            s.push(ScriptOp::StartService {
-                name: "N".to_string(),
-                arguments: Some("A".to_string()),
-            });
-            s.push(ScriptOp::StopService {
-                name: "N".to_string(),
-            });
-            s.push(ScriptOp::CustomAction {
-                action: "A".to_string(),
-                action_type: 1,
-                source: "S".to_string(),
-                target: "T".to_string(),
-            });
-            s.push(ScriptOp::ExtractCabinetFile {
-                cabinet: "C".to_string(),
-                file_key: "K".to_string(),
-                destination: "D".to_string(),
-            });
-            s.serialize()
-        };
-        for len in 0..all_ibs.len() {
-            assert!(InstallScript::deserialize(&all_ibs[..len]).is_err());
-        }
-
-        let all_rbs = {
-            let mut s = RollbackScript::new();
-            s.push(RollbackOp::RestoreQuarantinedFile {
-                target_path: "T".to_string(),
-                quarantine_path: "Q".to_string(),
-            });
-            s.push(RollbackOp::DeleteCreatedFile {
-                path: "P".to_string(),
-            });
-            s.push(RollbackOp::DeleteCreatedFolder {
-                path: "D".to_string(),
-            });
-            s.push(RollbackOp::RestoreRegistry {
-                root: 1,
-                key: "K".to_string(),
-                name: Some("N".to_string()),
-                previous_value: Some("V".to_string()),
-                existed: true,
-            });
-            s.push(RollbackOp::DeleteShortcut {
-                link_path: "L".to_string(),
-            });
-            s.push(RollbackOp::DeleteService {
-                name: "S".to_string(),
-            });
-            s.push(RollbackOp::StopService {
-                name: "S".to_string(),
-            });
-            s.push(RollbackOp::RollbackCustomAction {
-                action: "A".to_string(),
-                action_type: 1,
-                source: "S".to_string(),
-                target: "T".to_string(),
-            });
-            s.serialize()
-        };
-        for len in 0..all_rbs.len() {
-            assert!(RollbackScript::deserialize(&all_rbs[..len]).is_err());
-        }
+        assert_exhaustive_script_prefix_truncations();
     }
 }
 #[test]
@@ -1729,7 +1829,7 @@ fn test_script_wim_truncation_edge_cases() {
 }
 
 #[test]
-fn test_script_wim_roundtrip_success() -> std::result::Result<(), Box<dyn std::error::Error>> {
+fn test_script_wim_roundtrip_success() -> Result<()> {
     let mut script = InstallScript::new();
     let op = ScriptOp::ExtractWimFile {
         wim_source: "install.wim".to_string(),
@@ -1739,20 +1839,20 @@ fn test_script_wim_roundtrip_success() -> std::result::Result<(), Box<dyn std::e
     };
     script.push(op.clone());
 
-    assert_eq!(format!("{op}"), "ExtractWimFile(install.wim[2]:Windows\\System32\\cmd.exe -> C:\\Windows\\System32\\cmd.exe)");
+    crate::check_eq!(format!("{op}"), "ExtractWimFile(install.wim[2]:Windows\\System32\\cmd.exe -> C:\\Windows\\System32\\cmd.exe)");
 
     let bytes = script.serialize();
     let parsed = InstallScript::deserialize(&bytes)?;
-    assert_eq!(parsed.len(), 1);
-    assert!(matches!(
-        &parsed.operations()[0],
+    crate::check_eq!(parsed.len(), 1);
+    crate::check!(matches!(
+        crate::error::slice_get(parsed.operations(), 0)?,
         ScriptOp::ExtractWimFile { image_index: 2, .. }
     ));
     Ok(())
 }
 
 #[test]
-fn test_script_extra_opcodes() -> std::result::Result<(), Box<dyn std::error::Error>> {
+fn test_script_extra_opcodes() -> Result<()> {
     let ops = vec![
         ScriptOp::InstallODBCDriver {
             driver_name: "A".to_string(),
@@ -1771,7 +1871,7 @@ fn test_script_extra_opcodes() -> std::result::Result<(), Box<dyn std::error::Er
     }
     let serialized = iscript.serialize();
     let deserialized = InstallScript::deserialize(&serialized)?;
-    assert_eq!(iscript.operations, deserialized.operations);
+    crate::check_eq!(iscript.operations, deserialized.operations);
 
     let rops = vec![
         RollbackOp::UninstallODBCDriver {
@@ -1791,7 +1891,7 @@ fn test_script_extra_opcodes() -> std::result::Result<(), Box<dyn std::error::Er
     }
     let r_serialized = rscript.serialize();
     let r_deserialized = RollbackScript::deserialize(&r_serialized)?;
-    assert_eq!(rscript.operations, r_deserialized.operations);
+    crate::check_eq!(rscript.operations, r_deserialized.operations);
     Ok(())
 }
 

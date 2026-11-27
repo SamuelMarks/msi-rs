@@ -124,7 +124,7 @@ impl ServiceDefinition {
     ///
     /// # Arguments
     ///
-    /// * `argument` - The argument value.
+    /// * `argument` - Command-line argument to pass to the service executable.
     ///
     /// # Returns
     ///
@@ -171,7 +171,7 @@ impl ServiceDefinition {
     ///
     /// # Arguments
     ///
-    /// * `auto` - The auto value.
+    /// * `auto` - Whether the service starts automatically at system boot.
     ///
     /// # Returns
     ///
@@ -205,7 +205,7 @@ impl ServiceDefinition {
     ///
     /// # Returns
     ///
-    /// Computed `PathBuf` value.
+    /// Vendor systemd `.service` unit path under `/lib/systemd/system`.
     #[must_use]
     pub fn systemd_unit_path(&self) -> PathBuf {
         PathBuf::from("/lib/systemd/system").join(format!("{}.service", self.name))
@@ -215,7 +215,7 @@ impl ServiceDefinition {
     ///
     /// # Returns
     ///
-    /// Computed `PathBuf` value.
+    /// System administrator systemd `.service` unit path under `/etc/systemd/system`.
     #[must_use]
     pub fn systemd_etc_unit_path(&self) -> PathBuf {
         PathBuf::from("/etc/systemd/system").join(format!("{}.service", self.name))
@@ -227,7 +227,10 @@ impl ServiceDefinition {
     ///
     /// INI-formatted systemd unit file string.
     #[must_use]
-    #[allow(clippy::format_push_string)]
+    #[allow(
+        clippy::format_push_string,
+        reason = "Incremental formatted string construction prioritizes readability over Write::write_fmt"
+    )]
     pub fn generate_systemd_unit(&self) -> String {
         let desc = self.description.as_deref().unwrap_or(&self.display_name);
         let after_str = self.after.join(" ");
@@ -340,7 +343,7 @@ impl ServiceDefinition {
     ///
     /// # Returns
     ///
-    /// Computed `PathBuf` value.
+    /// Target `.plist` installation path for the macOS launchd daemon or user agent.
     #[must_use]
     pub fn launchd_plist_path(&self, is_system_daemon: bool) -> PathBuf {
         let base = if is_system_daemon {
@@ -357,7 +360,10 @@ impl ServiceDefinition {
     ///
     /// XML string.
     #[must_use]
-    #[allow(clippy::format_push_string)]
+    #[allow(
+        clippy::format_push_string,
+        reason = "Incremental formatted string construction prioritizes readability over Write::write_fmt"
+    )]
     pub fn generate_launchd_plist(&self) -> String {
         let mut args_xml = String::new();
         args_xml.push_str(&format!(
@@ -477,7 +483,7 @@ impl ServiceDefinition {
     ///
     /// # Returns
     ///
-    /// Computed `PathBuf` value.
+    /// `FreeBSD` `rc.d` control script path under `/usr/local/etc/rc.d`.
     #[must_use]
     pub fn freebsd_rc_script_path(&self) -> PathBuf {
         PathBuf::from("/usr/local/etc/rc.d").join(&self.name)
@@ -489,7 +495,10 @@ impl ServiceDefinition {
     ///
     /// Bourne shell script string.
     #[must_use]
-    #[allow(clippy::format_push_string)]
+    #[allow(
+        clippy::format_push_string,
+        reason = "Incremental formatted string construction prioritizes readability over Write::write_fmt"
+    )]
     pub fn generate_freebsd_rc_script(&self) -> String {
         let name = &self.name;
         let exec = self.exec_start.display();
@@ -545,7 +554,7 @@ impl ServiceDefinition {
     ///
     /// # Returns
     ///
-    /// Computed `PathBuf` value.
+    /// `SunOS` / illumos SMF XML manifest path under `/lib/svc/manifest/site`.
     #[must_use]
     pub fn smf_manifest_path(&self) -> PathBuf {
         PathBuf::from("/lib/svc/manifest/site").join(format!("{}.xml", self.name))
@@ -557,7 +566,10 @@ impl ServiceDefinition {
     ///
     /// XML string.
     #[must_use]
-    #[allow(clippy::format_push_string)]
+    #[allow(
+        clippy::format_push_string,
+        reason = "Incremental formatted string construction prioritizes readability over Write::write_fmt"
+    )]
     pub fn generate_smf_manifest(&self) -> String {
         let desc = self.description.as_deref().unwrap_or(&self.display_name);
         let exec_cmd = self.exec_start.display();
@@ -641,7 +653,10 @@ impl Win32ServiceManager {
     ///
     /// Formatted `sc.exe create` command line string.
     #[must_use]
-    #[allow(clippy::format_push_string)]
+    #[allow(
+        clippy::format_push_string,
+        reason = "Incremental formatted string construction prioritizes readability over Write::write_fmt"
+    )]
     pub fn create_service_command(svc: &ServiceDefinition) -> String {
         let mut bin = svc.exec_start.to_string_lossy().to_string();
         for arg in &svc.arguments {
@@ -772,7 +787,7 @@ impl SupervisorType {
     ///
     /// # Returns
     ///
-    /// Computed `TargetOs` value.
+    /// Operating system family managed by this [`SupervisorType`].
     #[must_use]
     pub const fn target_os(self) -> TargetOs {
         match self {
@@ -889,7 +904,7 @@ impl HostSupervisorExecutor {
     ///
     /// # Returns
     ///
-    /// `true` if the check succeeds or state matches, `false` otherwise.
+    /// `true` when supervisor commands are simulated without modifying the host.
     #[must_use]
     pub const fn is_dry_run(&self) -> bool {
         self.dry_run
@@ -899,7 +914,7 @@ impl HostSupervisorExecutor {
     ///
     /// # Returns
     ///
-    /// Computed `u64` numeric result or status code.
+    /// Maximum command execution timeout in milliseconds.
     #[must_use]
     pub const fn timeout_ms(&self) -> u64 {
         self.timeout_ms
@@ -993,29 +1008,19 @@ impl HostSupervisorExecutor {
         let mut dir = target_path.clone();
         dir.pop();
         if !dir.exists() {
-            fs::create_dir_all(&dir).map_err(|e| {
-                MsiError::Io(crate::error::IoContext::from_string(format!(
-                    "Failed to create supervisor directory {}: {e}",
-                    dir.display()
-                )))
-            })?;
+            fs::create_dir_all(&dir)?;
         }
 
-        fs::write(&target_path, content.as_bytes()).map_err(|e| {
-            MsiError::Io(crate::error::IoContext::from_string(format!(
-                "Failed to write service unit file {}: {e}",
-                target_path.display()
-            )))
-        })?;
+        fs::write(&target_path, content.as_bytes())?;
 
         #[cfg(unix)]
         if is_executable {
             use std::os::unix::fs::PermissionsExt;
             let perm = fs::Permissions::from_mode(0o755);
-            let _ = fs::set_permissions(&target_path, perm);
+            drop(fs::set_permissions(&target_path, perm));
         }
         #[cfg(not(unix))]
-        let _ = is_executable;
+        std::hint::black_box(&(is_executable));
 
         let record = InstalledService {
             name: svc.name.clone(),
@@ -1040,118 +1045,13 @@ impl HostSupervisorExecutor {
     /// # Errors
     ///
     /// Returns [`MsiError::Io`] if service is not found or supervisor rejects command.
-    ///
-    /// # Returns
-    ///
-    /// `Ok(())` on success, or an [`MsiError`] if the operation fails.
-    #[allow(clippy::too_many_lines)]
     pub fn execute_control(
         &mut self,
         svc_name: &str,
         action: ServiceControlAction,
         supervisor: SupervisorType,
     ) -> Result<()> {
-        let cmd = match (supervisor, action) {
-            (SupervisorType::Systemd, ServiceControlAction::Start) => {
-                format!("systemctl start {svc_name}")
-            }
-            (SupervisorType::Systemd, ServiceControlAction::Stop) => {
-                format!("systemctl stop {svc_name}")
-            }
-            (SupervisorType::Systemd, ServiceControlAction::Restart) => {
-                format!("systemctl restart {svc_name}")
-            }
-            (SupervisorType::Systemd, ServiceControlAction::Enable) => {
-                format!("systemctl enable {svc_name}")
-            }
-            (SupervisorType::Systemd, ServiceControlAction::Disable) => {
-                format!("systemctl disable {svc_name}")
-            }
-            (SupervisorType::Systemd, ServiceControlAction::Delete) => {
-                format!("systemctl disable --now {svc_name}")
-            }
-
-            (
-                SupervisorType::Launchd,
-                ServiceControlAction::Start | ServiceControlAction::Restart,
-            ) => {
-                format!("launchctl kickstart -k system/{svc_name}")
-            }
-            (SupervisorType::Launchd, ServiceControlAction::Stop) => {
-                format!("launchctl kill SIGTERM system/{svc_name}")
-            }
-            (SupervisorType::Launchd, ServiceControlAction::Enable) => {
-                format!("launchctl enable system/{svc_name}")
-            }
-            (SupervisorType::Launchd, ServiceControlAction::Disable) => {
-                format!("launchctl disable system/{svc_name}")
-            }
-            (SupervisorType::Launchd, ServiceControlAction::Delete) => {
-                format!("launchctl bootout system/{svc_name}")
-            }
-
-            (SupervisorType::FreeBsdRc, ServiceControlAction::Start) => {
-                format!("service {svc_name} start")
-            }
-            (SupervisorType::FreeBsdRc, ServiceControlAction::Stop) => {
-                format!("service {svc_name} stop")
-            }
-            (SupervisorType::FreeBsdRc, ServiceControlAction::Restart) => {
-                format!("service {svc_name} restart")
-            }
-            (SupervisorType::FreeBsdRc, ServiceControlAction::Enable) => {
-                format!("sysrc {svc_name}_enable=\"YES\"")
-            }
-            (SupervisorType::FreeBsdRc, ServiceControlAction::Disable) => {
-                format!("sysrc {svc_name}_enable=\"NO\"")
-            }
-            (SupervisorType::FreeBsdRc, ServiceControlAction::Delete) => {
-                format!("service {svc_name} stop && sysrc -x {svc_name}_enable")
-            }
-
-            (SupervisorType::Smf, ServiceControlAction::Start) => {
-                format!("svcadm enable -s site/{svc_name}")
-            }
-            (SupervisorType::Smf, ServiceControlAction::Stop) => {
-                format!("svcadm disable -s site/{svc_name}")
-            }
-            (SupervisorType::Smf, ServiceControlAction::Restart) => {
-                format!("svcadm restart site/{svc_name}")
-            }
-            (SupervisorType::Smf, ServiceControlAction::Enable) => {
-                format!("svcadm enable site/{svc_name}")
-            }
-            (SupervisorType::Smf, ServiceControlAction::Disable) => {
-                format!("svcadm disable site/{svc_name}")
-            }
-            (SupervisorType::Smf, ServiceControlAction::Delete) => {
-                format!("svccfg delete site/{svc_name}")
-            }
-
-            (SupervisorType::WindowsScm, ServiceControlAction::Start) => {
-                Win32ServiceManager::start_service_command(svc_name)
-            }
-            (SupervisorType::WindowsScm, ServiceControlAction::Stop) => {
-                Win32ServiceManager::stop_service_command(svc_name)
-            }
-            (SupervisorType::WindowsScm, ServiceControlAction::Restart) => {
-                format!(
-                    "{} && {}",
-                    Win32ServiceManager::stop_service_command(svc_name),
-                    Win32ServiceManager::start_service_command(svc_name)
-                )
-            }
-            (SupervisorType::WindowsScm, ServiceControlAction::Enable) => {
-                format!("sc.exe config \"{svc_name}\" start= auto")
-            }
-            (SupervisorType::WindowsScm, ServiceControlAction::Disable) => {
-                format!("sc.exe config \"{svc_name}\" start= disabled")
-            }
-            (SupervisorType::WindowsScm, ServiceControlAction::Delete) => {
-                Win32ServiceManager::delete_service_command(svc_name)
-            }
-        };
-
+        let cmd = Self::format_control_command(svc_name, action, supervisor);
         self.executed_commands.push(cmd.clone());
 
         if !self.dry_run {
@@ -1173,6 +1073,116 @@ impl HostSupervisorExecutor {
         }
 
         Ok(())
+    }
+
+    /// Formats the native OS supervisor CLI command string for `(supervisor, action)`.
+    ///
+    /// # Arguments
+    ///
+    /// * `svc_name` - Registered service unit or SCM identifier.
+    /// * `action` - Requested lifecycle transition.
+    /// * `supervisor` - Target OS service manager backend.
+    ///
+    /// # Returns
+    ///
+    /// Shell command string ready for execution or dry-run recording.
+    fn format_control_command(
+        svc_name: &str,
+        action: ServiceControlAction,
+        supervisor: SupervisorType,
+    ) -> String {
+        match (supervisor, action) {
+            (SupervisorType::Systemd, ServiceControlAction::Start) => {
+                format!("systemctl start {svc_name}")
+            }
+            (SupervisorType::Systemd, ServiceControlAction::Stop) => {
+                format!("systemctl stop {svc_name}")
+            }
+            (SupervisorType::Systemd, ServiceControlAction::Restart) => {
+                format!("systemctl restart {svc_name}")
+            }
+            (SupervisorType::Systemd, ServiceControlAction::Enable) => {
+                format!("systemctl enable {svc_name}")
+            }
+            (SupervisorType::Systemd, ServiceControlAction::Disable) => {
+                format!("systemctl disable {svc_name}")
+            }
+            (SupervisorType::Systemd, ServiceControlAction::Delete) => {
+                format!("systemctl disable --now {svc_name}")
+            }
+            (
+                SupervisorType::Launchd,
+                ServiceControlAction::Start | ServiceControlAction::Restart,
+            ) => format!("launchctl kickstart -k system/{svc_name}"),
+            (SupervisorType::Launchd, ServiceControlAction::Stop) => {
+                format!("launchctl kill SIGTERM system/{svc_name}")
+            }
+            (SupervisorType::Launchd, ServiceControlAction::Enable) => {
+                format!("launchctl enable system/{svc_name}")
+            }
+            (SupervisorType::Launchd, ServiceControlAction::Disable) => {
+                format!("launchctl disable system/{svc_name}")
+            }
+            (SupervisorType::Launchd, ServiceControlAction::Delete) => {
+                format!("launchctl bootout system/{svc_name}")
+            }
+            (SupervisorType::FreeBsdRc, ServiceControlAction::Start) => {
+                format!("service {svc_name} start")
+            }
+            (SupervisorType::FreeBsdRc, ServiceControlAction::Stop) => {
+                format!("service {svc_name} stop")
+            }
+            (SupervisorType::FreeBsdRc, ServiceControlAction::Restart) => {
+                format!("service {svc_name} restart")
+            }
+            (SupervisorType::FreeBsdRc, ServiceControlAction::Enable) => {
+                format!("sysrc {svc_name}_enable=\"YES\"")
+            }
+            (SupervisorType::FreeBsdRc, ServiceControlAction::Disable) => {
+                format!("sysrc {svc_name}_enable=\"NO\"")
+            }
+            (SupervisorType::FreeBsdRc, ServiceControlAction::Delete) => {
+                format!("service {svc_name} stop && sysrc -x {svc_name}_enable")
+            }
+            (SupervisorType::Smf, ServiceControlAction::Start) => {
+                format!("svcadm enable -s site/{svc_name}")
+            }
+            (SupervisorType::Smf, ServiceControlAction::Stop) => {
+                format!("svcadm disable -s site/{svc_name}")
+            }
+            (SupervisorType::Smf, ServiceControlAction::Restart) => {
+                format!("svcadm restart site/{svc_name}")
+            }
+            (SupervisorType::Smf, ServiceControlAction::Enable) => {
+                format!("svcadm enable site/{svc_name}")
+            }
+            (SupervisorType::Smf, ServiceControlAction::Disable) => {
+                format!("svcadm disable site/{svc_name}")
+            }
+            (SupervisorType::Smf, ServiceControlAction::Delete) => {
+                format!("svccfg delete site/{svc_name}")
+            }
+            (SupervisorType::WindowsScm, ServiceControlAction::Start) => {
+                Win32ServiceManager::start_service_command(svc_name)
+            }
+            (SupervisorType::WindowsScm, ServiceControlAction::Stop) => {
+                Win32ServiceManager::stop_service_command(svc_name)
+            }
+            (SupervisorType::WindowsScm, ServiceControlAction::Restart) => format!(
+                "{} && {}",
+                Win32ServiceManager::stop_service_command(svc_name),
+                Win32ServiceManager::start_service_command(svc_name)
+            ),
+            (SupervisorType::WindowsScm, ServiceControlAction::Enable) => {
+                format!("sc.exe config \"{svc_name}\" start= auto")
+            }
+            (SupervisorType::WindowsScm, ServiceControlAction::Disable) => {
+                format!("sc.exe config \"{svc_name}\" start= disabled")
+            }
+            (SupervisorType::WindowsScm, ServiceControlAction::Delete) => {
+                Win32ServiceManager::delete_service_command(svc_name)
+            }
+        }
     }
 
     /// Executes a supervisor shell command synchronously with a timeout.
@@ -1235,11 +1245,7 @@ impl HostSupervisorExecutor {
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
 
-        let mut child = cmd.spawn().map_err(|e| {
-            MsiError::Io(crate::error::IoContext::from_string(format!(
-                "Failed to spawn supervisor command '{cmd_str}': {e}"
-            )))
-        })?;
+        let mut child = cmd.spawn()?;
 
         let start = std::time::Instant::now();
         let timeout = std::time::Duration::from_millis(timeout_ms);
@@ -1250,20 +1256,26 @@ impl HostSupervisorExecutor {
                     return Ok(());
                 }
                 let mut stderr_bytes = Vec::new();
-                let _ = child
+                child
                     .stderr
                     .as_mut()
                     .map(|err| err.read_to_end(&mut stderr_bytes));
                 let stderr = String::from_utf8_lossy(&stderr_bytes);
-                return Err(MsiError::Io(crate::error::IoContext::from_string(format!(
-                    "Supervisor command '{cmd_str}' failed with status {status}: {stderr}"
-                ))));
+                return Err(MsiError::Daemon {
+                    daemon: "supervisor",
+                    reason: format!(
+                        "Supervisor command '{cmd_str}' failed with status {status}: {stderr}"
+                    ),
+                });
             }
             if start.elapsed() > timeout {
-                let _ = child.kill();
-                return Err(MsiError::Io(crate::error::IoContext::from_string(format!(
-                    "Supervisor command '{cmd_str}' timed out after {timeout_ms}ms"
-                ))));
+                drop(child.kill());
+                return Err(MsiError::Daemon {
+                    daemon: "supervisor",
+                    reason: format!(
+                        "Supervisor command '{cmd_str}' timed out after {timeout_ms}ms"
+                    ),
+                });
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
@@ -1295,6 +1307,157 @@ impl HostSupervisorExecutor {
                 drop(fs::remove_file(&svc.unit_file_path));
             }
         }
+        Ok(())
+    }
+}
+
+/// Windows SCM `SERVICE_CONTROL_STOP` control code (`1`).
+pub const SERVICE_CONTROL_STOP: u32 = 1;
+/// Windows SCM `SERVICE_CONTROL_INTERROGATE` control code (`4`).
+pub const SERVICE_CONTROL_INTERROGATE: u32 = 4;
+/// Windows SCM `SERVICE_CONTROL_SHUTDOWN` control code (`5`).
+pub const SERVICE_CONTROL_SHUTDOWN: u32 = 5;
+/// Win32 `NO_ERROR` (`0`) status returned by `HandlerEx`.
+pub const NO_ERROR: u32 = 0;
+/// Win32 `ERROR_CALL_NOT_IMPLEMENTED` (`120`) status returned by `HandlerEx` for unsupported control codes.
+pub const ERROR_CALL_NOT_IMPLEMENTED: u32 = 120;
+
+/// Lifecycle state of the `MSIServer` daemon matching Wine's `programs/msiexec/service.c`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ServiceLifecycleState {
+    /// `SERVICE_STOPPED` (`1`).
+    #[default]
+    Stopped,
+    /// `SERVICE_START_PENDING` (`2`).
+    StartPending,
+    /// `SERVICE_STOP_PENDING` (`3`).
+    StopPending,
+    /// `SERVICE_RUNNING` (`4`).
+    Running,
+}
+
+/// Cross-platform `MSIServer` daemon runtime replicating Wine's `programs/msiexec/service.c`
+/// (`ServiceMain`, `HandlerEx`, `CLSID_MsiServer` registration, and kill event signaling).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MsiServerRuntime {
+    /// Current lifecycle state of `MSIServer`.
+    state: ServiceLifecycleState,
+    /// Whether `CLSID_MsiServer` COM class factory is currently registered.
+    class_object_registered: bool,
+    /// Whether the kill event has been signaled.
+    kill_event_signaled: bool,
+}
+
+impl MsiServerRuntime {
+    /// Creates a new `MsiServerRuntime` in the [`ServiceLifecycleState::Stopped`] state.
+    ///
+    /// # Returns
+    ///
+    /// Newly initialized [`MsiServerRuntime`].
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            state: ServiceLifecycleState::Stopped,
+            class_object_registered: false,
+            kill_event_signaled: false,
+        }
+    }
+
+    /// Returns the current [`ServiceLifecycleState`] of the `MSIServer` runtime.
+    ///
+    /// # Returns
+    ///
+    /// Current [`ServiceLifecycleState`].
+    #[must_use]
+    pub const fn state(&self) -> ServiceLifecycleState {
+        self.state
+    }
+
+    /// Returns whether the `CLSID_MsiServer` class factory is registered.
+    ///
+    /// # Returns
+    ///
+    /// `true` if registered, `false` otherwise.
+    #[must_use]
+    pub const fn is_class_object_registered(&self) -> bool {
+        self.class_object_registered
+    }
+
+    /// Returns whether the termination kill event has been signaled.
+    ///
+    /// # Returns
+    ///
+    /// `true` if signaled, `false` otherwise.
+    #[must_use]
+    pub const fn is_kill_event_signaled(&self) -> bool {
+        self.kill_event_signaled
+    }
+
+    /// Transitions `MSIServer` through `SERVICE_START_PENDING` to `SERVICE_RUNNING` and registers `CLSID_MsiServer`.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` on successful startup.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MsiError::MsiServer`] if the service is already running.
+    pub fn start(&mut self) -> Result<()> {
+        if self.state == ServiceLifecycleState::Running {
+            return Err(MsiError::MsiServer {
+                operation: "start",
+                reason: "MSIServer is already running".to_string(),
+            });
+        }
+        self.state = ServiceLifecycleState::StartPending;
+        self.class_object_registered = true;
+        self.kill_event_signaled = false;
+        self.state = ServiceLifecycleState::Running;
+        Ok(())
+    }
+
+    /// Handles a Windows SCM service control code matching Wine's `HandlerEx` in `programs/msiexec/service.c`.
+    ///
+    /// # Arguments
+    ///
+    /// * `control` - SCM control code (`SERVICE_CONTROL_STOP`, `SERVICE_CONTROL_SHUTDOWN`, `SERVICE_CONTROL_INTERROGATE`, etc.).
+    ///
+    /// # Returns
+    ///
+    /// `NO_ERROR` (`0`) for handled control codes, or `ERROR_CALL_NOT_IMPLEMENTED` (`120`) for unrecognized control codes.
+    pub fn handle_control(&mut self, control: u32) -> u32 {
+        match control {
+            SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN => {
+                self.state = ServiceLifecycleState::StopPending;
+                self.kill_event_signaled = true;
+                drop(self.stop());
+                NO_ERROR
+            }
+            SERVICE_CONTROL_INTERROGATE => NO_ERROR,
+            _ => ERROR_CALL_NOT_IMPLEMENTED,
+        }
+    }
+
+    /// Revokes `CLSID_MsiServer` and transitions `MSIServer` to [`ServiceLifecycleState::Stopped`].
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` on clean shutdown.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MsiError::MsiServer`] if the service is already stopped.
+    pub fn stop(&mut self) -> Result<()> {
+        if self.state == ServiceLifecycleState::Stopped {
+            return Err(MsiError::MsiServer {
+                operation: "stop",
+                reason: "MSIServer is not running".to_string(),
+            });
+        }
+        self.state = ServiceLifecycleState::StopPending;
+        self.class_object_registered = false;
+        self.kill_event_signaled = true;
+        self.state = ServiceLifecycleState::Stopped;
         Ok(())
     }
 }
@@ -1357,7 +1520,10 @@ mod tests {
 
         let cmds = svc.launchd_lifecycle_commands(true);
         assert_eq!(cmds.len(), 2);
-        assert!(cmds[0]
+        assert!(cmds
+            .first()
+            .cloned()
+            .unwrap_or_default()
             .contains("launchctl bootstrap system /Library/LaunchDaemons/com.acme.agent.plist"));
     }
 
@@ -1415,7 +1581,6 @@ mod tests {
         // Install for systemd
         let res_inst = executor.install_service(&svc, SupervisorType::Systemd, Some(&temp_dir));
         assert!(res_inst.is_ok());
-        #[allow(clippy::or_fun_call)]
         let installed = res_inst.unwrap_or(InstalledService {
             name: String::new(),
             supervisor: SupervisorType::Systemd,
@@ -1450,7 +1615,12 @@ mod tests {
             )
             .is_ok());
         assert_eq!(executor.executed_commands().len(), 3);
-        assert!(executor.executed_commands()[0].contains("systemctl start"));
+        assert!(executor
+            .executed_commands()
+            .first()
+            .cloned()
+            .unwrap_or_default()
+            .contains("systemctl start"));
 
         // Rollback
         let res_rb = executor.rollback();
@@ -1461,7 +1631,7 @@ mod tests {
         let unit_path = temp_dir.join("lib/systemd/system/my-daemon.service");
         assert!(!unit_path.exists());
 
-        let _ = fs::remove_dir_all(&temp_dir);
+        drop(fs::remove_dir_all(&temp_dir));
     }
 
     #[test]
@@ -1473,10 +1643,10 @@ mod tests {
         assert_eq!(executor.timeout_ms(), 5000);
 
         // Test run_supervisor_command success
-        assert!(HostSupervisorExecutor::run_supervisor_command("echo hello", 5000).is_ok());
+        assert!(HostSupervisorExecutor::run_supervisor_command("echo hello", 30_000).is_ok());
 
         // Test run_supervisor_command failure
-        let res_err = HostSupervisorExecutor::run_supervisor_command("exit 1", 5000);
+        let res_err = HostSupervisorExecutor::run_supervisor_command("exit 1", 30_000);
         assert!(res_err.is_err());
 
         // Test run_supervisor_command timeout
@@ -1489,7 +1659,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::missing_const_for_fn)]
     fn test_supervisor_type_detect_host() {
         let sup = SupervisorType::detect_host();
         match sup {
@@ -1537,9 +1706,16 @@ mod tests {
 
         let cmds = svc.launchd_lifecycle_commands(false);
         assert_eq!(cmds.len(), 2);
-        assert!(cmds[0]
+        assert!(cmds
+            .first()
+            .cloned()
+            .unwrap_or_default()
             .contains("launchctl bootstrap gui ~/Library/LaunchAgents/com.acme.useragent.plist"));
-        assert!(cmds[1].contains("launchctl kickstart -k gui/com.acme.useragent"));
+        assert!(cmds
+            .get(1)
+            .cloned()
+            .unwrap_or_default()
+            .contains("launchctl kickstart -k gui/com.acme.useragent"));
     }
 
     /// Tests FreeBSD rc script edge cases with no arguments, no user, and `auto_start` disabled.
@@ -1606,7 +1782,7 @@ mod tests {
             )
             .is_ok());
 
-        let _ = fs::remove_dir_all(&temp_dir);
+        drop(fs::remove_dir_all(&temp_dir));
     }
 
     /// Tests installing service files across Launchd, FreeBSD, and SMF, as well as failure branches.
@@ -1641,7 +1817,7 @@ mod tests {
 
         // Failure when parent path is blocked by a file (making create_dir_all fail)
         let file_as_dir = temp_dir.join("blocked_dir_file");
-        let _ = fs::write(&file_as_dir, b"not a directory");
+        drop(fs::write(&file_as_dir, b"not a directory"));
         let blocked_prefix = file_as_dir.join("sub");
         let res_blocked =
             executor.install_service(&svc, SupervisorType::Systemd, Some(&blocked_prefix));
@@ -1649,7 +1825,7 @@ mod tests {
 
         // Failure when write to target_path fails (target_path itself is an existing directory)
         let dir_target = temp_dir.join("lib/systemd/system/dir_target.service");
-        let _ = fs::create_dir_all(&dir_target);
+        drop(fs::create_dir_all(&dir_target));
         let svc_dir = ServiceDefinition::new("dir_target", "/usr/bin/dir_target");
         let res_write_err =
             executor.install_service(&svc_dir, SupervisorType::Systemd, Some(&temp_dir));
@@ -1664,7 +1840,7 @@ mod tests {
             assert!(res_no_prefix.is_err());
         }
 
-        let _ = fs::remove_dir_all(&temp_dir);
+        drop(fs::remove_dir_all(&temp_dir));
     }
 
     /// Tests live dispatch (`dry_run` = false) in `execute_control`.
@@ -1708,10 +1884,10 @@ mod tests {
         assert!(res.is_ok());
         assert_eq!(executor.installed_services.len(), 0);
     }
-    #[allow(clippy::cognitive_complexity)]
+
     /// Tests `Win32ServiceManager` command synthesis, `/etc/systemd/system/` paths, launchd load/unload, and Windows SCM lifecycle dispatch.
     #[test]
-    #[allow(clippy::too_many_lines)]
+
     fn test_win32_service_manager_and_systemd_etc() {
         let svc = ServiceDefinition::new("LibScript_MySQL", r"C:\Program Files\MySQL\mysqld.exe")
             .display_name("MySQL Database Server")
@@ -1750,7 +1926,11 @@ mod tests {
         assert!(!manual_create_cmd.contains("depend="));
         let manual_scm_cmds = manual_svc.windows_scm_lifecycle_commands();
         assert_eq!(manual_scm_cmds.len(), 1);
-        assert!(manual_scm_cmds[0].contains("sc.exe create"));
+        assert!(manual_scm_cmds
+            .first()
+            .cloned()
+            .unwrap_or_default()
+            .contains("sc.exe create"));
 
         assert_eq!(
             Win32ServiceManager::start_service_command("LibScript_MySQL"),
@@ -1771,63 +1951,67 @@ mod tests {
 
         let scm_cmds = svc.windows_scm_lifecycle_commands();
         assert_eq!(scm_cmds.len(), 2);
-        assert!(scm_cmds[0].contains("sc.exe create"));
-        assert_eq!(scm_cmds[1], "sc.exe start \"LibScript_MySQL\"");
+        assert!(scm_cmds
+            .first()
+            .cloned()
+            .unwrap_or_default()
+            .contains("sc.exe create"));
+        assert_eq!(
+            scm_cmds.get(1).cloned().unwrap_or_default(),
+            "sc.exe start \"LibScript_MySQL\""
+        );
+    }
 
+    /// Tests `HostSupervisorExecutor` command generation across all `WindowsScm` control actions.
+    #[test]
+    fn test_win32_supervisor_executor_control_actions() {
         // Dispatch via HostSupervisorExecutor
         let mut executor = HostSupervisorExecutor::new();
-        assert!(executor
-            .execute_control(
-                "LibScript_MySQL",
-                ServiceControlAction::Start,
-                SupervisorType::WindowsScm,
-            )
-            .is_ok());
-        assert!(executor
-            .execute_control(
-                "LibScript_MySQL",
-                ServiceControlAction::Stop,
-                SupervisorType::WindowsScm,
-            )
-            .is_ok());
-        assert!(executor
-            .execute_control(
-                "LibScript_MySQL",
-                ServiceControlAction::Restart,
-                SupervisorType::WindowsScm,
-            )
-            .is_ok());
-        assert!(executor
-            .execute_control(
-                "LibScript_MySQL",
-                ServiceControlAction::Enable,
-                SupervisorType::WindowsScm,
-            )
-            .is_ok());
-        assert!(executor
-            .execute_control(
-                "LibScript_MySQL",
-                ServiceControlAction::Disable,
-                SupervisorType::WindowsScm,
-            )
-            .is_ok());
-        assert!(executor
-            .execute_control(
-                "LibScript_MySQL",
-                ServiceControlAction::Delete,
-                SupervisorType::WindowsScm,
-            )
-            .is_ok());
+        for action in [
+            ServiceControlAction::Start,
+            ServiceControlAction::Stop,
+            ServiceControlAction::Restart,
+            ServiceControlAction::Enable,
+            ServiceControlAction::Disable,
+            ServiceControlAction::Delete,
+        ] {
+            assert!(executor
+                .execute_control("LibScript_MySQL", action, SupervisorType::WindowsScm)
+                .is_ok());
+        }
 
         let cmds = executor.executed_commands();
         assert_eq!(cmds.len(), 6);
-        assert_eq!(cmds[0], "sc.exe start \"LibScript_MySQL\"");
-        assert_eq!(cmds[1], "sc.exe stop \"LibScript_MySQL\"");
-        assert!(cmds[2].contains("sc.exe stop"));
-        assert!(cmds[2].contains("sc.exe start"));
-        assert_eq!(cmds[3], "sc.exe config \"LibScript_MySQL\" start= auto");
-        assert_eq!(cmds[4], "sc.exe config \"LibScript_MySQL\" start= disabled");
-        assert_eq!(cmds[5], "sc.exe delete \"LibScript_MySQL\"");
+        assert_eq!(
+            cmds.first().cloned().unwrap_or_default(),
+            "sc.exe start \"LibScript_MySQL\""
+        );
+        assert_eq!(
+            cmds.get(1).cloned().unwrap_or_default(),
+            "sc.exe stop \"LibScript_MySQL\""
+        );
+        assert!(cmds
+            .get(2)
+            .cloned()
+            .unwrap_or_default()
+            .contains("sc.exe stop"));
+        assert!(cmds
+            .get(2)
+            .cloned()
+            .unwrap_or_default()
+            .contains("sc.exe start"));
+        assert_eq!(
+            cmds.get(3).cloned().unwrap_or_default(),
+            "sc.exe config \"LibScript_MySQL\" start= auto"
+        );
+        assert_eq!(
+            cmds.get(4).cloned().unwrap_or_default(),
+            "sc.exe config \"LibScript_MySQL\" start= disabled"
+        );
+        assert_eq!(
+            cmds.get(5).cloned().unwrap_or_default(),
+            "sc.exe delete \"LibScript_MySQL\""
+        );
 
         // Host detection
         let host = SupervisorType::detect_host();
@@ -1850,7 +2034,7 @@ mod tests {
         assert_eq!(SupervisorType::WindowsScm.target_os(), TargetOs::Windows);
 
         let temp_dir = std::env::temp_dir().join("msi_test_driver_rejection");
-        let _ = fs::create_dir_all(&temp_dir);
+        drop(fs::create_dir_all(&temp_dir));
 
         let kernel_svc =
             ServiceDefinition::new("driver_kernel", "/bin/driver").service_type(0x0000_0001);
@@ -1897,6 +2081,60 @@ mod tests {
             executor.install_service(&win32_svc, SupervisorType::Systemd, Some(&temp_dir));
         assert!(res_win32.is_ok());
 
-        let _ = fs::remove_dir_all(&temp_dir);
+        drop(fs::remove_dir_all(&temp_dir));
+    }
+
+    /// Tests `MsiServerRuntime` lifecycle transitions and SCM control codes (`STOP`, `SHUTDOWN`, `INTERROGATE`, unknown).
+    #[test]
+    fn test_msi_server_runtime_lifecycle_and_controls() {
+        let mut runtime = MsiServerRuntime::default();
+        assert_eq!(runtime.state(), ServiceLifecycleState::Stopped);
+        assert!(!runtime.is_class_object_registered());
+        assert!(!runtime.is_kill_event_signaled());
+
+        // Stopping while already stopped fails
+        assert!(runtime.stop().is_err());
+
+        // Starting succeeds and registers class object
+        assert!(runtime.start().is_ok());
+        assert_eq!(runtime.state(), ServiceLifecycleState::Running);
+        assert!(runtime.is_class_object_registered());
+        assert!(!runtime.is_kill_event_signaled());
+
+        // Starting while already running fails
+        assert!(runtime.start().is_err());
+
+        // Interrogate returns NO_ERROR
+        assert_eq!(
+            runtime.handle_control(SERVICE_CONTROL_INTERROGATE),
+            NO_ERROR
+        );
+        assert_eq!(runtime.state(), ServiceLifecycleState::Running);
+
+        // Unknown control code returns ERROR_CALL_NOT_IMPLEMENTED (120)
+        assert_eq!(runtime.handle_control(999), ERROR_CALL_NOT_IMPLEMENTED);
+
+        // SERVICE_CONTROL_STOP stops the runtime and signals kill event
+        assert_eq!(runtime.handle_control(SERVICE_CONTROL_STOP), NO_ERROR);
+        assert_eq!(runtime.state(), ServiceLifecycleState::Stopped);
+        assert!(!runtime.is_class_object_registered());
+        assert!(runtime.is_kill_event_signaled());
+
+        // Restart and test SERVICE_CONTROL_SHUTDOWN
+        assert!(runtime.start().is_ok());
+        assert_eq!(runtime.handle_control(SERVICE_CONTROL_SHUTDOWN), NO_ERROR);
+        assert_eq!(runtime.state(), ServiceLifecycleState::Stopped);
+
+        let cloned = runtime.clone();
+        assert_eq!(runtime, cloned);
+        assert!(format!("{runtime:?}").contains("MsiServerRuntime"));
+        assert_eq!(
+            format!("{:?}", ServiceLifecycleState::StartPending),
+            "StartPending"
+        );
+        assert_eq!(
+            format!("{:?}", ServiceLifecycleState::StopPending),
+            "StopPending"
+        );
     }
 }

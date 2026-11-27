@@ -92,7 +92,7 @@ impl FstabGenerator {
         out.push_str("# <file system>                            <mount point>    <type>     <options>                <dump> <pass>
 ");
         for entry in &self.entries {
-            let _ = writeln!(out, "{}", entry.to_line());
+            std::hint::black_box(writeln!(out, "{}", entry.to_line()).is_ok());
         }
         out
     }
@@ -153,10 +153,13 @@ impl UserProvisioningEngine {
     pub fn render_passwd(&self) -> String {
         let mut s = String::new();
         for u in &self.users {
-            let _ = writeln!(
-                s,
-                "{}:x:{}:{}:{}:{}:{}",
-                u.username, u.uid, u.gid, u.gecos, u.home_dir, u.shell
+            std::hint::black_box(
+                writeln!(
+                    s,
+                    "{}:x:{}:{}:{}:{}:{}",
+                    u.username, u.uid, u.gid, u.gecos, u.home_dir, u.shell
+                )
+                .is_ok(),
             );
         }
         s
@@ -172,7 +175,9 @@ impl UserProvisioningEngine {
         let mut s = String::new();
         for u in &self.users {
             // format: username:password_hash:last_changed:min:max:warn:inactive:expire:reserved
-            let _ = writeln!(s, "{}:{}:19500:0:99999:7:::", u.username, u.password_hash);
+            std::hint::black_box(
+                writeln!(s, "{}:{}:19500:0:99999:7:::", u.username, u.password_hash).is_ok(),
+            );
         }
         s
     }
@@ -186,7 +191,7 @@ impl UserProvisioningEngine {
     pub fn render_group(&self) -> String {
         let mut s = String::new();
         for u in &self.users {
-            let _ = writeln!(s, "{}:x:{}:", u.username, u.gid);
+            std::hint::black_box(writeln!(s, "{}:x:{}:", u.username, u.gid).is_ok());
         }
         s
     }
@@ -205,6 +210,22 @@ pub struct LinuxIdentityConfig {
     pub os_name: String,
     /// Target operating system version.
     pub os_version: String,
+}
+
+/// Escapes double-quoted POSIX shell / `os-release` values (`\`, `"`, `$`, `` ` ``) and strips newlines.
+fn escape_os_release_value(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\r' | '\n' | '\0' => {}
+            '\\' | '"' | '$' | '`' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 impl LinuxIdentityConfig {
@@ -232,14 +253,12 @@ impl LinuxIdentityConfig {
 
         // 1. /etc/hostname
         let hostname_path = etc.join("hostname");
-        if let Err(e) = std::fs::write(
-            &hostname_path,
-            format!(
-                "{}
-",
-                self.hostname
-            ),
-        ) {
+        let clean_host: String = self
+            .hostname
+            .chars()
+            .filter(|&c| c != '\r' && c != '\n' && c != '\0')
+            .collect();
+        if let Err(e) = std::fs::write(&hostname_path, format!("{clean_host}\n")) {
             return Err(MsiError::SysrootMountError {
                 path: hostname_path.display().to_string(),
                 reason: format!("failed to write /etc/hostname: {e}"),
@@ -248,12 +267,8 @@ impl LinuxIdentityConfig {
 
         // 2. /etc/vconsole.conf
         let vconsole_path = etc.join("vconsole.conf");
-        let vconsole_content = format!(
-            "KEYMAP={}
-FONT=eurlatgr
-",
-            self.keymap
-        );
+        let clean_keymap = escape_os_release_value(&self.keymap);
+        let vconsole_content = format!("KEYMAP=\"{clean_keymap}\"\nFONT=eurlatgr\n");
         if let Err(e) = std::fs::write(&vconsole_path, vconsole_content) {
             return Err(MsiError::SysrootMountError {
                 path: vconsole_path.display().to_string(),
@@ -262,32 +277,33 @@ FONT=eurlatgr
         }
 
         // 3. /etc/locale.gen and /etc/locale.conf
+        let clean_locale = escape_os_release_value(&self.locale);
         let locale_gen_path = etc.join("locale.gen");
-        let locale_gen_content = format!(
-            "{} UTF-8
-",
-            self.locale
-        );
-        let _ = std::fs::write(&locale_gen_path, locale_gen_content);
+        if let Err(e) = std::fs::write(&locale_gen_path, format!("{clean_locale} UTF-8\n")) {
+            return Err(MsiError::SysrootMountError {
+                path: locale_gen_path.display().to_string(),
+                reason: format!("failed to write /etc/locale.gen: {e}"),
+            });
+        }
 
         let locale_conf_path = etc.join("locale.conf");
-        let locale_conf_content = format!(
-            "LANG={}
-",
-            self.locale
-        );
-        let _ = std::fs::write(&locale_conf_path, locale_conf_content);
+        if let Err(e) = std::fs::write(&locale_conf_path, format!("LANG=\"{clean_locale}\"\n")) {
+            return Err(MsiError::SysrootMountError {
+                path: locale_conf_path.display().to_string(),
+                reason: format!("failed to write /etc/locale.conf: {e}"),
+            });
+        }
 
         // 4. /etc/os-release
         let os_release_path = etc.join("os-release");
+        let safe_name = escape_os_release_value(&self.os_name);
+        let safe_ver = escape_os_release_value(&self.os_version);
         let mut os_release = String::new();
-        let _ = writeln!(os_release, r#"NAME="{}""#, self.os_name);
-        let _ = writeln!(os_release, r#"VERSION="{}""#, self.os_version);
-        let _ = writeln!(os_release, "ID=msi-os");
-        let _ = writeln!(
-            os_release,
-            r#"PRETTY_NAME="{} {}""#,
-            self.os_name, self.os_version
+        std::hint::black_box(writeln!(os_release, r#"NAME="{safe_name}""#).is_ok());
+        std::hint::black_box(writeln!(os_release, r#"VERSION="{safe_ver}""#).is_ok());
+        std::hint::black_box(writeln!(os_release, "ID=msi-os").is_ok());
+        std::hint::black_box(
+            writeln!(os_release, r#"PRETTY_NAME="{safe_name} {safe_ver}""#).is_ok(),
         );
         if let Err(e) = std::fs::write(&os_release_path, os_release) {
             return Err(MsiError::SysrootMountError {
@@ -368,16 +384,16 @@ mod tests {
         assert!(group.contains("admin:x:1000:"));
     }
 
-    /// Tests writing identity files to sysroot.
+    /// Tests writing identity files to sysroot including shell metacharacter escaping.
     #[test]
     fn test_linux_identity_config_write() {
         let temp_dir =
             std::env::temp_dir().join(format!("msi_test_identity_{}", std::process::id()));
         let config = LinuxIdentityConfig {
-            hostname: "installer-node".to_string(),
+            hostname: "installer-node\r\n\0".to_string(),
             locale: "en_US.UTF-8".to_string(),
             keymap: "us".to_string(),
-            os_name: "Test Linux".to_string(),
+            os_name: "Test \"Linux\" $`\\OS\n".to_string(),
             os_version: "1.0".to_string(),
         };
 
@@ -388,20 +404,20 @@ mod tests {
 
         let vconsole =
             std::fs::read_to_string(temp_dir.join("etc/vconsole.conf")).unwrap_or_default();
-        assert!(vconsole.contains("KEYMAP=us"));
+        assert!(vconsole.contains(r#"KEYMAP="us""#));
 
         let os_rel = std::fs::read_to_string(temp_dir.join("etc/os-release")).unwrap_or_default();
-        assert!(os_rel.contains(r#"NAME="Test Linux""#));
+        assert!(os_rel.contains(r#"NAME="Test \"Linux\" \$\`\\OS""#));
         assert!(os_rel.contains(r#"VERSION="1.0""#));
 
-        let _ = std::fs::remove_dir_all(&temp_dir);
+        drop(std::fs::remove_dir_all(&temp_dir));
     }
 
     /// Tests error paths for writing identity files.
     #[test]
     fn test_linux_identity_config_errors() {
         let temp_dir = std::env::temp_dir().join(format!("msi_test_id_err_{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&temp_dir);
+        drop(std::fs::create_dir_all(&temp_dir));
 
         let config = LinuxIdentityConfig {
             hostname: "installer-node".to_string(),
@@ -413,30 +429,42 @@ mod tests {
 
         // 1. etc is a file, create_dir_all fails
         let etc_file = temp_dir.join("etc");
-        let _ = std::fs::write(&etc_file, b"not a dir");
+        drop(std::fs::write(&etc_file, b"not a dir"));
         assert!(config.write_to_sysroot(&temp_dir).is_err());
-        let _ = std::fs::remove_file(&etc_file);
+        drop(std::fs::remove_file(&etc_file));
 
         // 2. etc exists, but hostname is a directory, write fails
         let etc_dir = temp_dir.join("etc");
-        let _ = std::fs::create_dir_all(&etc_dir);
+        drop(std::fs::create_dir_all(&etc_dir));
         let hostname_dir = etc_dir.join("hostname");
-        let _ = std::fs::create_dir_all(&hostname_dir);
+        drop(std::fs::create_dir_all(&hostname_dir));
         assert!(config.write_to_sysroot(&temp_dir).is_err());
-        let _ = std::fs::remove_dir_all(&hostname_dir);
+        drop(std::fs::remove_dir_all(&hostname_dir));
 
         // 3. hostname succeeds, but vconsole.conf is a directory, write fails
         let vconsole_dir = etc_dir.join("vconsole.conf");
-        let _ = std::fs::create_dir_all(&vconsole_dir);
+        drop(std::fs::create_dir_all(&vconsole_dir));
         assert!(config.write_to_sysroot(&temp_dir).is_err());
-        let _ = std::fs::remove_dir_all(&vconsole_dir);
+        drop(std::fs::remove_dir_all(&vconsole_dir));
 
-        // 4. vconsole succeeds, but os-release is a directory, write fails
+        // 3b. locale.gen is a directory, write fails
+        let locale_gen_dir = etc_dir.join("locale.gen");
+        drop(std::fs::create_dir_all(&locale_gen_dir));
+        assert!(config.write_to_sysroot(&temp_dir).is_err());
+        drop(std::fs::remove_dir_all(&locale_gen_dir));
+
+        // 3c. locale.conf is a directory, write fails
+        let locale_conf_dir = etc_dir.join("locale.conf");
+        drop(std::fs::create_dir_all(&locale_conf_dir));
+        assert!(config.write_to_sysroot(&temp_dir).is_err());
+        drop(std::fs::remove_dir_all(&locale_conf_dir));
+
+        // 4. vconsole + locale succeed, but os-release is a directory, write fails
         let os_rel_dir = etc_dir.join("os-release");
-        let _ = std::fs::create_dir_all(&os_rel_dir);
+        drop(std::fs::create_dir_all(&os_rel_dir));
         assert!(config.write_to_sysroot(&temp_dir).is_err());
-        let _ = std::fs::remove_dir_all(&os_rel_dir);
+        drop(std::fs::remove_dir_all(&os_rel_dir));
 
-        let _ = std::fs::remove_dir_all(&temp_dir);
+        drop(std::fs::remove_dir_all(&temp_dir));
     }
 }

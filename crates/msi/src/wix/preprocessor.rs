@@ -165,7 +165,11 @@ impl PreprocessorContext {
     /// * `value` - Variable string value.
     pub fn define_var(&mut self, name: impl Into<String>, value: impl Into<String>) {
         let idx = self.scopes.len().saturating_sub(1);
-        self.scopes[idx].insert(name.into(), value.into());
+        let key = name.into();
+        let val = value.into();
+        crate::error::slice_with_mut(&mut self.scopes, idx, |scope| {
+            scope.insert(key, val);
+        });
     }
 
     /// Parses and defines a variable from a definition string (e.g. `VAR=VALUE` or `VAR`).
@@ -189,7 +193,7 @@ impl PreprocessorContext {
     /// Pops the innermost variable scope from the stack.
     pub fn pop_scope(&mut self) {
         if self.scopes.len() > 1 {
-            let _ = self.scopes.pop();
+            self.scopes.pop();
         }
     }
 
@@ -292,22 +296,25 @@ impl Preprocessor {
         let (processed_lines, _) = self.process_lines(&lines, 0, ctx, true)?;
         Ok(processed_lines.join("\n"))
     }
-    #[allow(clippy::cognitive_complexity)]
+
     /// Recursively processes a slice of source lines starting at `start_idx`.
     ///
     /// Returns `(output_lines, next_line_index)`.
     ///
     /// # Arguments
     ///
-    /// * `lines` - The lines value.
-    /// * `idx` - Zero-based index of the target item.
-    /// * `ctx` - Active execution or evaluation context.
-    /// * `is_active` - Boolean flag indicating whether to is active.
+    /// * `lines` - Source `WiX` XML lines split by newline.
+    /// * `idx` - Zero-based index of the starting line.
+    /// * `ctx` - Active variable scope and evaluation context.
+    /// * `is_active` - Whether lines in the current block should be emitted.
     ///
     /// # Returns
     ///
-    /// `Ok((Vec<String>)` on success, or an error if the operation fails.
-    #[allow(clippy::too_many_lines)]
+    /// Tuple `(expanded_lines, next_line_index)` after directives are evaluated.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MsiError::Preprocessor`] on malformed directive syntax, failed includes, or `<?error?>`.
     fn process_lines(
         &self,
         lines: &[&str],
@@ -318,214 +325,284 @@ impl Preprocessor {
         let mut out = Vec::new();
 
         while idx < lines.len() {
-            let line = lines[idx];
+            let line = lines.get(idx).copied().unwrap_or_default();
             let trimmed = line.trim();
 
             if trimmed.starts_with("<?if ") {
-                let expr = trimmed
-                    .trim_start_matches("<?if ")
-                    .trim_end_matches("?>")
-                    .trim();
-                let cond_val = is_active && self.eval_expression(expr, ctx)?;
-                let mut condition_met = cond_val;
-
-                idx += 1;
-                let (branch_lines, next_idx) = self.process_lines(lines, idx, ctx, cond_val)?;
-                if cond_val {
-                    out.extend(branch_lines);
-                }
+                let (if_out, next_idx) = self.process_if_block(lines, idx, ctx, is_active)?;
+                out.extend(if_out);
                 idx = next_idx;
-
-                // Check for <?elseif?> or <?else?>
-                while idx < lines.len() {
-                    let next_trimmed = lines[idx].trim();
-                    if next_trimmed.starts_with("<?elseif ") {
-                        let next_expr = next_trimmed
-                            .trim_start_matches("<?elseif ")
-                            .trim_end_matches("?>")
-                            .trim();
-                        let branch_active =
-                            is_active && !condition_met && self.eval_expression(next_expr, ctx)?;
-                        if branch_active {
-                            condition_met = true;
-                        }
-                        idx += 1;
-                        let (elif_lines, after_elif) =
-                            self.process_lines(lines, idx, ctx, branch_active)?;
-                        if branch_active {
-                            out.extend(elif_lines);
-                        }
-                        idx = after_elif;
-                    } else if next_trimmed == "<?else?>" || next_trimmed == "<?else ?>" {
-                        let else_active = is_active && !condition_met;
-                        idx += 1;
-                        let (else_lines, after_else) =
-                            self.process_lines(lines, idx, ctx, else_active)?;
-                        if else_active {
-                            out.extend(else_lines);
-                        }
-                        idx = after_else;
-                    } else {
-                        break;
-                    }
-                }
-
-                if idx < lines.len() {
-                    idx += 1;
-                }
-            } else if trimmed.starts_with("<?ifdef ") {
+            } else if trimmed.starts_with("<?ifdef ") || trimmed.starts_with("<?ifndef ") {
+                let is_neg = trimmed.starts_with("<?ifndef ");
+                let prefix = if is_neg { "<?ifndef " } else { "<?ifdef " };
                 let var_name = trimmed
-                    .trim_start_matches("<?ifdef ")
+                    .trim_start_matches(prefix)
                     .trim_end_matches("?>")
                     .trim();
-                let cond_val = is_active && ctx.is_defined(var_name);
-                idx += 1;
-                let (branch_lines, next_idx) = self.process_lines(lines, idx, ctx, cond_val)?;
+                let defined = ctx.is_defined(var_name);
+                let cond_val = is_active && if is_neg { !defined } else { defined };
+                let (branch_lines, next_idx) =
+                    self.process_lines(lines, idx.saturating_add(1), ctx, cond_val)?;
                 if cond_val {
                     out.extend(branch_lines);
                 }
-                idx = next_idx;
-                if idx < lines.len() {
-                    idx += 1;
-                }
-            } else if trimmed.starts_with("<?ifndef ") {
-                let var_name = trimmed
-                    .trim_start_matches("<?ifndef ")
-                    .trim_end_matches("?>")
-                    .trim();
-                let cond_val = is_active && !ctx.is_defined(var_name);
-                idx += 1;
-                let (branch_lines, next_idx) = self.process_lines(lines, idx, ctx, cond_val)?;
-                if cond_val {
-                    out.extend(branch_lines);
-                }
-                idx = next_idx;
-                if idx < lines.len() {
-                    idx += 1;
-                }
+                idx = if next_idx < lines.len() {
+                    next_idx.saturating_add(1)
+                } else {
+                    next_idx
+                };
             } else if trimmed.starts_with("<?elseif ")
                 || trimmed == "<?else?>"
                 || trimmed == "<?else ?>"
                 || trimmed == "<?endif?>"
                 || trimmed == "<?endif ?>"
             {
-                // Reached boundary of current conditional block
                 return Ok((out, idx));
             } else if trimmed.starts_with("<?foreach ") {
-                // <?foreach <var> in <val1;val2;val3> ?>
-                let body = trimmed
-                    .trim_start_matches("<?foreach ")
-                    .trim_end_matches("?>")
-                    .trim();
-                let parts: Vec<&str> = body.split(" in ").collect();
-                if parts.len() != 2 {
-                    return Err(MsiError::Preprocessor {
-                        line: idx + 1,
-                        column: 1,
-                        message: format!("invalid foreach syntax: '{trimmed}'"),
-                    });
-                }
-                let loop_var = parts[0].trim();
-                let raw_items = parts[1].trim();
-                let items: Vec<&str> = raw_items
-                    .split(';')
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .collect();
-
-                // Collect lines up to <?endforeach?>
-                idx += 1;
-                let mut loop_body_lines = Vec::new();
-                let mut depth = 1;
-                while idx < lines.len() {
-                    let cur = lines[idx].trim();
-                    if cur.starts_with("<?foreach ") {
-                        depth += 1;
-                    } else if cur == "<?endforeach?>" || cur == "<?endforeach ?>" {
-                        depth -= 1;
-                        if depth == 0 {
-                            idx += 1;
-                            break;
-                        }
-                    }
-                    loop_body_lines.push(lines[idx]);
-                    idx += 1;
-                }
-
-                if is_active {
-                    for item in items {
-                        ctx.push_scope();
-                        ctx.define_var(loop_var, item);
-                        let (expanded, _) = self.process_lines(&loop_body_lines, 0, ctx, true)?;
-                        out.extend(expanded);
-                        ctx.pop_scope();
-                    }
-                }
-            } else if trimmed.starts_with("<?include ") {
-                if is_active {
-                    let raw_path = trimmed
-                        .trim_start_matches("<?include ")
-                        .trim_end_matches("?>")
-                        .trim();
-                    let inc_content = self.resolve_include(raw_path, ctx, idx + 1)?;
-                    let sub_lines: Vec<&str> = inc_content.lines().collect();
-                    let (sub_processed, _) = self.process_lines(&sub_lines, 0, ctx, true)?;
-                    out.extend(sub_processed);
-                }
-                idx += 1;
-            } else if trimmed.starts_with("<?define ") {
-                if is_active {
-                    let def_body = trimmed
-                        .trim_start_matches("<?define ")
-                        .trim_end_matches("?>")
-                        .trim();
-                    let parts: Vec<&str> = def_body.splitn(2, '=').collect();
-                    let var_name = parts[0].trim();
-                    let var_val = if parts.len() > 1 {
-                        parts[1].trim().trim_matches('"')
-                    } else {
-                        "1"
-                    };
-                    ctx.define_var(var_name, var_val);
-                }
-                idx += 1;
-            } else if trimmed.starts_with("<?undef ") {
-                if is_active {
-                    let var_name = trimmed
-                        .trim_start_matches("<?undef ")
-                        .trim_end_matches("?>")
-                        .trim();
-                    let idx_scope = ctx.scopes.len().saturating_sub(1);
-                    ctx.scopes[idx_scope].remove(var_name);
-                }
-                idx += 1;
-            } else if trimmed.starts_with("<?error ") {
-                if is_active {
-                    let err_msg = trimmed
-                        .trim_start_matches("<?error ")
-                        .trim_end_matches("?>")
-                        .trim();
-                    let expanded_msg = self.expand_macros(err_msg, ctx)?;
-                    return Err(MsiError::Preprocessor {
-                        line: idx + 1,
-                        column: 1,
-                        message: expanded_msg,
-                    });
-                }
-                idx += 1;
-            } else if trimmed.starts_with("<?warning ") || trimmed.starts_with("<?pragma ") {
-                // Warning and pragma directives are logged/recorded without interrupting execution
-                idx += 1;
+                let (loop_out, next_idx) =
+                    self.process_foreach_block(lines, idx, ctx, is_active)?;
+                out.extend(loop_out);
+                idx = next_idx;
             } else {
-                if is_active {
-                    let expanded = self.expand_macros(line, ctx)?;
-                    out.push(expanded);
-                }
-                idx += 1;
+                self.process_single_directive_or_line(
+                    line, trimmed, idx, ctx, is_active, &mut out,
+                )?;
+                idx = idx.saturating_add(1);
             }
         }
 
         Ok((out, idx))
+    }
+
+    /// Evaluates a `<?if ...?>` / `<?elseif ...?>` / `<?else?>` / `<?endif?>` block.
+    ///
+    /// # Arguments
+    ///
+    /// * `lines` - Source `WiX` XML lines.
+    /// * `idx` - Index of the opening `<?if ...?>` line.
+    /// * `ctx` - Active preprocessor variable context.
+    /// * `is_active` - Whether the enclosing block is active.
+    ///
+    /// # Returns
+    ///
+    /// Tuple `(emitted_lines, index_after_endif)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MsiError::Preprocessor`] if condition evaluation or nested directives fail.
+    fn process_if_block(
+        &self,
+        lines: &[&str],
+        mut idx: usize,
+        ctx: &mut PreprocessorContext,
+        is_active: bool,
+    ) -> Result<(Vec<String>, usize)> {
+        let mut out = Vec::new();
+        let expr = crate::error::slice_get(lines, idx)?
+            .trim()
+            .trim_start_matches("<?if ")
+            .trim_end_matches("?>")
+            .trim();
+        let cond_val = is_active && self.eval_expression(expr, ctx)?;
+        let mut condition_met = cond_val;
+
+        let (branch_lines, next_idx) =
+            self.process_lines(lines, idx.saturating_add(1), ctx, cond_val)?;
+        if cond_val {
+            out.extend(branch_lines);
+        }
+        idx = next_idx;
+
+        while idx < lines.len() {
+            let next_trimmed = crate::error::slice_get(lines, idx)?.trim();
+            if next_trimmed.starts_with("<?elseif ") {
+                let next_expr = next_trimmed
+                    .trim_start_matches("<?elseif ")
+                    .trim_end_matches("?>")
+                    .trim();
+                let branch_active =
+                    is_active && !condition_met && self.eval_expression(next_expr, ctx)?;
+                if branch_active {
+                    condition_met = true;
+                }
+                let (elif_lines, after_elif) =
+                    self.process_lines(lines, idx.saturating_add(1), ctx, branch_active)?;
+                if branch_active {
+                    out.extend(elif_lines);
+                }
+                idx = after_elif;
+            } else if next_trimmed == "<?else?>" || next_trimmed == "<?else ?>" {
+                let else_active = is_active && !condition_met;
+                let (else_lines, after_else) =
+                    self.process_lines(lines, idx.saturating_add(1), ctx, else_active)?;
+                if else_active {
+                    out.extend(else_lines);
+                }
+                idx = after_else;
+            } else {
+                break;
+            }
+        }
+
+        if idx < lines.len() {
+            idx = idx.saturating_add(1);
+        }
+        Ok((out, idx))
+    }
+
+    /// Evaluates a `<?foreach var in a;b;c ?> ... <?endforeach?>` loop block.
+    ///
+    /// # Arguments
+    ///
+    /// * `lines` - Source `WiX` XML lines.
+    /// * `idx` - Index of the opening `<?foreach ...?>` line.
+    /// * `ctx` - Active preprocessor variable context.
+    /// * `is_active` - Whether the enclosing block is active.
+    ///
+    /// # Returns
+    ///
+    /// Tuple `(emitted_lines, index_after_endforeach)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MsiError::Preprocessor`] on malformed `foreach` syntax or nested body errors.
+    fn process_foreach_block(
+        &self,
+        lines: &[&str],
+        mut idx: usize,
+        ctx: &mut PreprocessorContext,
+        is_active: bool,
+    ) -> Result<(Vec<String>, usize)> {
+        let trimmed = crate::error::slice_get(lines, idx)?.trim();
+        let body = trimmed
+            .trim_start_matches("<?foreach ")
+            .trim_end_matches("?>")
+            .trim();
+        let parts: Vec<&str> = body.split(" in ").collect();
+        if parts.len() != 2 {
+            return Err(MsiError::Preprocessor {
+                line: idx.saturating_add(1),
+                column: 1,
+                message: format!("invalid foreach syntax: '{trimmed}'"),
+            });
+        }
+        let loop_var = crate::error::slice_get(&parts, 0)?.trim();
+        let items: Vec<&str> = crate::error::slice_get(&parts, 1)?
+            .trim()
+            .split(';')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        idx = idx.saturating_add(1);
+        let mut loop_body_lines = Vec::new();
+        let mut depth = 1_usize;
+        while idx < lines.len() {
+            let cur = crate::error::slice_get(lines, idx)?.trim();
+            if cur.starts_with("<?foreach ") {
+                depth = depth.saturating_add(1);
+            } else if cur == "<?endforeach?>" || cur == "<?endforeach ?>" {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    idx = idx.saturating_add(1);
+                    break;
+                }
+            }
+            loop_body_lines.push(lines.get(idx).copied().unwrap_or_default());
+            idx = idx.saturating_add(1);
+        }
+
+        let mut out = Vec::new();
+        if is_active {
+            for item in items {
+                ctx.push_scope();
+                ctx.define_var(loop_var, item);
+                let (expanded, _) = self.process_lines(&loop_body_lines, 0, ctx, true)?;
+                out.extend(expanded);
+                ctx.pop_scope();
+            }
+        }
+        Ok((out, idx))
+    }
+
+    /// Processes a single-line directive (`<?include?>`, `<?define?>`, `<?undef?>`, `<?error?>`, `<?warning?>`, `<?pragma?>`) or expands macros on a normal XML line.
+    ///
+    /// # Arguments
+    ///
+    /// * `line` - Raw source line preserving indentation.
+    /// * `trimmed` - Whitespace-trimmed view of `line`.
+    /// * `idx` - Zero-based line index for diagnostic reporting.
+    /// * `ctx` - Active preprocessor variable context.
+    /// * `is_active` - Whether the enclosing block is active.
+    /// * `out` - Output buffer receiving expanded XML lines.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MsiError::Preprocessor`] on missing includes, undefined macros, or `<?error?>`.
+    fn process_single_directive_or_line(
+        &self,
+        line: &str,
+        trimmed: &str,
+        idx: usize,
+        ctx: &mut PreprocessorContext,
+        is_active: bool,
+        out: &mut Vec<String>,
+    ) -> Result<()> {
+        if trimmed.starts_with("<?include ") {
+            if is_active {
+                let raw_path = trimmed
+                    .trim_start_matches("<?include ")
+                    .trim_end_matches("?>")
+                    .trim();
+                let inc_content = self.resolve_include(raw_path, ctx, idx.saturating_add(1))?;
+                let sub_lines: Vec<&str> = inc_content.lines().collect();
+                let (sub_processed, _) = self.process_lines(&sub_lines, 0, ctx, true)?;
+                out.extend(sub_processed);
+            }
+        } else if trimmed.starts_with("<?define ") {
+            if is_active {
+                let def_body = trimmed
+                    .trim_start_matches("<?define ")
+                    .trim_end_matches("?>")
+                    .trim();
+                let parts: Vec<&str> = def_body.splitn(2, '=').collect();
+                let var_name = crate::error::slice_get(&parts, 0)?.trim();
+                let var_val = if parts.len() > 1 {
+                    crate::error::slice_get(&parts, 1)?.trim().trim_matches('"')
+                } else {
+                    "1"
+                };
+                ctx.define_var(var_name, var_val);
+            }
+        } else if trimmed.starts_with("<?undef ") {
+            if is_active {
+                let var_name = trimmed
+                    .trim_start_matches("<?undef ")
+                    .trim_end_matches("?>")
+                    .trim();
+                let idx_scope = ctx.scopes.len().saturating_sub(1);
+                crate::error::slice_get_mut(&mut ctx.scopes, idx_scope)?.remove(var_name);
+            }
+        } else if trimmed.starts_with("<?error ") {
+            if is_active {
+                let err_msg = trimmed
+                    .trim_start_matches("<?error ")
+                    .trim_end_matches("?>")
+                    .trim();
+                let expanded_msg = self.expand_macros(err_msg, ctx)?;
+                return Err(MsiError::Preprocessor {
+                    line: idx.saturating_add(1),
+                    column: 1,
+                    message: expanded_msg,
+                });
+            }
+        } else if !trimmed.starts_with("<?warning ")
+            && !trimmed.starts_with("<?pragma ")
+            && is_active
+        {
+            out.push(self.expand_macros(line, ctx)?);
+        }
+        Ok(())
     }
 
     /// Resolves and reads an included file path.
@@ -539,7 +616,10 @@ impl Preprocessor {
     /// # Returns
     ///
     /// `Ok` containing the formatted or resolved string, or an error on failure.
-    #[allow(clippy::unused_self)]
+    #[allow(
+        clippy::unused_self,
+        reason = "Method receiver retained for API consistency and cross-platform dispatch"
+    )]
     fn resolve_include(
         &self,
         raw_path: &str,
@@ -600,7 +680,7 @@ impl Preprocessor {
     ///
     /// # Returns
     ///
-    /// `true` if the check succeeds or state matches, `false` otherwise.
+    /// `true` when `left` and `right` satisfy the relational or equality operator `op`.
     fn eval_comparison(left: &str, op: &str, right: &str) -> bool {
         let l_clean = left.trim().trim_matches('"');
         let r_clean = right.trim().trim_matches('"');
@@ -757,40 +837,47 @@ impl Preprocessor {
         let bytes = input.as_bytes();
 
         while cursor < bytes.len() {
-            if bytes[cursor] == b'$' && cursor + 1 < bytes.len() && bytes[cursor + 1] == b'(' {
+            if bytes.get(cursor).copied().unwrap_or_default() == b'$'
+                && cursor.saturating_add(1) < bytes.len()
+                && bytes
+                    .get(cursor.saturating_add(1))
+                    .copied()
+                    .unwrap_or_default()
+                    == b'('
+            {
                 // Find matching closing parenthesis considering nested parentheses
-                let mut depth = 1;
-                let mut search_idx = cursor + 2;
+                let mut depth = 1_usize;
+                let mut search_idx = cursor.saturating_add(2);
                 let mut found_close = None;
                 while search_idx < bytes.len() {
-                    if bytes[search_idx] == b'(' {
-                        depth += 1;
-                    } else if bytes[search_idx] == b')' {
-                        depth -= 1;
+                    if bytes.get(search_idx).copied().unwrap_or_default() == b'(' {
+                        depth = depth.saturating_add(1);
+                    } else if bytes.get(search_idx).copied().unwrap_or_default() == b')' {
+                        depth = depth.saturating_sub(1);
                         if depth == 0 {
                             found_close = Some(search_idx);
                             break;
                         }
                     }
-                    search_idx += 1;
+                    search_idx = search_idx.saturating_add(1);
                 }
 
                 if let Some(close_idx) = found_close {
-                    let macro_content = &input[cursor + 2..close_idx];
+                    let macro_content = &input[cursor.saturating_add(2)..close_idx];
                     let expanded_content = self.expand_macros(macro_content, ctx)?;
                     let replacement = self.resolve_macro(&expanded_content, ctx)?;
                     out.push_str(&replacement);
-                    cursor = close_idx + 1;
+                    cursor = close_idx.saturating_add(1);
                     continue;
                 }
                 return Err(MsiError::Preprocessor {
                     line: 1,
-                    column: cursor + 1,
+                    column: cursor.saturating_add(1),
                     message: format!("unclosed macro expression in '{input}'"),
                 });
             }
-            out.push(bytes[cursor] as char);
-            cursor += 1;
+            out.push(bytes.get(cursor).copied().unwrap_or_default() as char);
+            cursor = cursor.saturating_add(1);
         }
 
         Ok(out)
@@ -821,7 +908,7 @@ impl Preprocessor {
             });
         };
         let fn_name = expr[..paren_open].trim();
-        let args_str = &expr[paren_open + 1..paren_close];
+        let args_str = &expr[paren_open.saturating_add(1)..paren_close];
         let raw_args: Vec<String> = if args_str.is_empty() {
             Vec::new()
         } else {
@@ -888,7 +975,10 @@ impl Preprocessor {
     /// # Returns
     ///
     /// `Ok` containing the formatted or resolved string, or an error on failure.
-    #[allow(clippy::unused_self)]
+    #[allow(
+        clippy::unused_self,
+        reason = "Method receiver retained for API consistency and cross-platform dispatch"
+    )]
     fn resolve_macro(&self, macro_expr: &str, ctx: &PreprocessorContext) -> Result<String> {
         if let Some(rest) = macro_expr.strip_prefix("fun.") {
             return Self::resolve_fun_macro(rest);
@@ -1069,7 +1159,7 @@ mod tests {
         assert!(result.contains("<Value>Alpha_1</Value>"));
         assert!(result.contains("<Unset>True</Unset>"));
     }
-    #[allow(clippy::cognitive_complexity)]
+
     /// Tests expression evaluations with comparisons and boolean logic operators.
     #[test]
     fn test_expression_operators() {
@@ -1180,7 +1270,7 @@ mod tests {
 
         let temp_dir = std::env::temp_dir();
         let exists_test_file = temp_dir.join("fun_file_exists.txt");
-        let _ = std::fs::write(&exists_test_file, "content");
+        drop(std::fs::write(&exists_test_file, "content"));
         let exists_str = prep
             .expand_macros(
                 &format!("$(fun.FileExists(\"{}\"))", exists_test_file.display()),
@@ -1192,7 +1282,7 @@ mod tests {
             .expand_macros("$(fun.FileExists(\"/nonexistent/file/path\"))", &ctx)
             .unwrap_or_default();
         assert_eq!(not_exists_str, "0");
-        let _ = std::fs::remove_file(exists_test_file);
+        drop(std::fs::remove_file(exists_test_file));
 
         // Error cases for invalid function syntax
         assert!(prep.expand_macros("$(fun.NoParen)", &ctx).is_err());
@@ -1257,7 +1347,7 @@ mod tests {
 
         // Test successful include file resolution and include-once semantics
         let temp_dir = std::env::temp_dir().join(format!("msi_inc_test_{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&temp_dir);
+        drop(std::fs::create_dir_all(&temp_dir));
         let inc_file = temp_dir.join("msi_test_include.wxi");
         assert!(std::fs::write(&inc_file, "<IncludedContent Value=\"1\" />\n").is_ok());
         ctx.add_include_path(&temp_dir);
@@ -1281,7 +1371,7 @@ mod tests {
         let inc_expr = format!("<?include \"{}\"?>", invalid_utf8_inc.display());
         assert!(prep.process(&inc_expr, &mut ctx).is_err());
 
-        let _ = std::fs::remove_dir_all(&temp_dir);
+        drop(std::fs::remove_dir_all(&temp_dir));
     }
 
     /// Tests `Preprocessor::default`, `PreprocessorContext::default`, `set_system_variables`, and `process`.
@@ -1556,14 +1646,14 @@ mod tests {
 
         // 9. process_lines failure inside <?include ?> included content (line 408)
         let temp_dir = std::env::temp_dir().join(format!("msi_inc_err_{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&temp_dir);
+        drop(std::fs::create_dir_all(&temp_dir));
         let err_inc_file = temp_dir.join("err_include.wxi");
         assert!(std::fs::write(&err_inc_file, "<?error IncludedError ?>\n").is_ok());
         ctx.add_include_path(&temp_dir);
         assert!(prep
             .process("<?include \"err_include.wxi\" ?>", &mut ctx)
             .is_err());
-        let _ = std::fs::remove_dir_all(&temp_dir);
+        drop(std::fs::remove_dir_all(&temp_dir));
 
         // 10. expand_macros failure inside <?error ?> (line 444)
         assert!(prep

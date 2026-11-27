@@ -14,7 +14,6 @@ pub const IID_ISTREAM: super::GUID = super::GUID::new(
 /// Large integer wrapper.
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
-#[allow(non_snake_case)]
 pub struct LARGE_INTEGER {
     /// 64-bit value.
     pub QuadPart: i64,
@@ -23,7 +22,6 @@ pub struct LARGE_INTEGER {
 /// Unsigned large integer wrapper.
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
-#[allow(non_snake_case)]
 pub struct ULARGE_INTEGER {
     /// 64-bit unsigned value.
     pub QuadPart: u64,
@@ -32,7 +30,6 @@ pub struct ULARGE_INTEGER {
 /// Status of a stream or storage object.
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
-#[allow(non_snake_case)]
 pub struct STATSTG {
     /// Name.
     pub pwcsName: *mut u16,
@@ -61,7 +58,6 @@ pub struct STATSTG {
 /// Virtual table for `IStream`.
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
-#[allow(non_snake_case)]
 pub struct IStreamVtbl {
     /// Base `IUnknown` methods.
     pub parent: IUnknownVtbl,
@@ -128,7 +124,6 @@ pub struct IStreamVtbl {
 /// COM `IStream` interface.
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
-#[allow(non_snake_case)]
 pub struct IStream {
     /// Pointer to the virtual table.
     pub lpVtbl: *const IStreamVtbl,

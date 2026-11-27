@@ -31,7 +31,7 @@ impl WebAppPoolName {
     ///
     /// # Returns
     ///
-    /// The resolved or formatted string value.
+    /// Borrowed IIS web application pool name slice.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
@@ -67,7 +67,7 @@ impl WebSitePort {
     ///
     /// # Returns
     ///
-    /// Computed `u16` numeric result or status code.
+    /// Underlying 16-bit HTTP/HTTPS listening port number.
     #[must_use]
     pub const fn value(&self) -> u16 {
         self.0
@@ -89,7 +89,7 @@ impl CertificateHash {
     ///
     /// # Arguments
     ///
-    /// * `hash` - The hash value.
+    /// * `hash` - Hexadecimal TLS certificate thumbprint for HTTPS bindings.
     ///
     /// # Returns
     ///
@@ -103,7 +103,7 @@ impl CertificateHash {
     ///
     /// # Returns
     ///
-    /// The resolved or formatted string value.
+    /// Borrowed hexadecimal certificate thumbprint slice.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
@@ -139,7 +139,7 @@ impl VirtualDirectoryPath {
     ///
     /// # Returns
     ///
-    /// The resolved or formatted string value.
+    /// Borrowed virtual directory or document root path slice.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
@@ -157,12 +157,12 @@ pub trait WebServerConfigGenerator {
     /// Generates a configuration block for a web application pool or daemon process.
     ///
     /// # Errors
-    /// Returns [`MsiError::IisConfigurationError`] if the configuration is invalid or unsupported.
+    /// Returns [`MsiError::IisConfiguration`] if the configuration is invalid or unsupported.
     ///
     /// # Arguments
     ///
     /// * `name` - Identifier or name of the target entity.
-    /// * `runtime` - The runtime value.
+    /// * `runtime` - Managed runtime version identifier (e.g., `"v4.0"`).
     ///
     /// # Returns
     ///
@@ -172,12 +172,12 @@ pub trait WebServerConfigGenerator {
     /// Generates a configuration block for a website/virtual host.
     ///
     /// # Errors
-    /// Returns [`MsiError::IisConfigurationError`] if the configuration is invalid or port binding conflicts arise.
+    /// Returns [`MsiError::IisConfiguration`] if the configuration is invalid or port binding conflicts arise.
     ///
     /// # Arguments
     ///
     /// * `name` - Identifier or name of the target entity.
-    /// * `directory` - The directory value.
+    /// * `directory` - Document root or virtual directory path served by the site.
     /// * `port` - TCP/UDP network port number.
     ///
     /// # Returns
@@ -191,6 +191,37 @@ pub trait WebServerConfigGenerator {
     ) -> Result<String>;
 }
 
+/// Escapes XML attribute special characters (`&`, `<`, `>`, `"`, `'`).
+fn escape_xml_attr(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Validates that an Nginx directive token does not contain statement terminators,
+/// block delimiters, or control characters (`;`, `{`, `}`, `\r`, `\n`, `\0`).
+fn validate_nginx_token(field: &str, value: &str) -> Result<()> {
+    if value
+        .chars()
+        .any(|c| matches!(c, ';' | '{' | '}' | '\r' | '\n' | '\0'))
+    {
+        return Err(MsiError::IisConfiguration {
+            target: field.to_string(),
+            reason: format!("Unsafe characters in Nginx {field}"),
+        });
+    }
+    Ok(())
+}
+
 /// Nginx configuration generator.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct NginxGenerator;
@@ -198,13 +229,13 @@ pub struct NginxGenerator;
 impl WebServerConfigGenerator for NginxGenerator {
     fn generate_pool_config(&self, name: &WebAppPoolName, _runtime: &str) -> Result<String> {
         if name.as_str().is_empty() {
-            return Err(MsiError::IisConfigurationError(
-                "App pool name cannot be empty".to_string(),
-            ));
+            return Err(MsiError::IisConfiguration {
+                target: "app_pool".to_string(),
+                reason: "App pool name cannot be empty".to_string(),
+            });
         }
+        validate_nginx_token("app pool name", name.as_str())?;
 
-        // In Nginx, there isn't a direct equivalent to IIS App Pools, but we can configure
-        // FastCGI/uWSGI upstream blocks if needed, or just return a descriptive comment block.
         Ok(format!(
             "# App Pool '{name}' placeholder config (Nginx does not natively support IIS App Pools)"
         ))
@@ -217,22 +248,29 @@ impl WebServerConfigGenerator for NginxGenerator {
         port: WebSitePort,
     ) -> Result<String> {
         if name.is_empty() {
-            return Err(MsiError::IisConfigurationError(
-                "Web site name cannot be empty".to_string(),
-            ));
+            return Err(MsiError::IisConfiguration {
+                target: "site".to_string(),
+                reason: "Web site name cannot be empty".to_string(),
+            });
         }
+        validate_nginx_token("server_name", name)?;
 
         if directory.as_str().is_empty() {
-            return Err(MsiError::IisConfigurationError(
-                "Directory path cannot be empty".to_string(),
-            ));
+            return Err(MsiError::IisConfiguration {
+                target: name.to_string(),
+                reason: "Directory path cannot be empty".to_string(),
+            });
         }
+        validate_nginx_token("root directory", directory.as_str())?;
 
         if port.value() < 1024 && port.value() != 80 && port.value() != 443 {
-            return Err(MsiError::IisConfigurationError(format!(
-                "Port binding conflict: port {} requires root privileges",
-                port.value()
-            )));
+            return Err(MsiError::IisConfiguration {
+                target: name.to_string(),
+                reason: format!(
+                    "Port binding conflict: port {} requires root privileges",
+                    port.value()
+                ),
+            });
         }
 
         let config = format!(
@@ -250,15 +288,16 @@ pub struct WindowsIisExecutor;
 impl WebServerConfigGenerator for WindowsIisExecutor {
     fn generate_pool_config(&self, name: &WebAppPoolName, runtime: &str) -> Result<String> {
         if name.as_str().is_empty() {
-            return Err(MsiError::IisConfigurationError(
-                "App pool name cannot be empty".to_string(),
-            ));
+            return Err(MsiError::IisConfiguration {
+                target: "app_pool".to_string(),
+                reason: "App pool name cannot be empty".to_string(),
+            });
         }
 
-        // Simulating the interaction with AppHostWritableAdminManager / ServerManager COM interfaces
-        // In a real environment, this would call Windows COM APIs, but for now we generate XML.
+        let safe_name = escape_xml_attr(name.as_str());
+        let safe_runtime = escape_xml_attr(runtime);
         Ok(format!(
-            r#"<add name="{name}" managedRuntimeVersion="{runtime}" />"#
+            r#"<add name="{safe_name}" managedRuntimeVersion="{safe_runtime}" />"#
         ))
     }
 
@@ -269,24 +308,28 @@ impl WebServerConfigGenerator for WindowsIisExecutor {
         port: WebSitePort,
     ) -> Result<String> {
         if name.is_empty() {
-            return Err(MsiError::IisConfigurationError(
-                "Web site name cannot be empty".to_string(),
-            ));
+            return Err(MsiError::IisConfiguration {
+                target: "site".to_string(),
+                reason: "Web site name cannot be empty".to_string(),
+            });
         }
 
         if directory.as_str().is_empty() {
-            return Err(MsiError::IisConfigurationError(
-                "Directory path cannot be empty".to_string(),
-            ));
+            return Err(MsiError::IisConfiguration {
+                target: name.to_string(),
+                reason: "Directory path cannot be empty".to_string(),
+            });
         }
 
+        let safe_name = escape_xml_attr(name);
+        let safe_dir = escape_xml_attr(directory.as_str());
         Ok(format!(
-            r#"<site name="{name}" id="1">
+            r#"<site name="{safe_name}" id="1">
     <bindings>
         <binding protocol="http" bindingInformation="*:{port}:" />
     </bindings>
     <application path="/" applicationPool="DefaultAppPool">
-        <virtualDirectory path="/" physicalPath="{directory}" />
+        <virtualDirectory path="/" physicalPath="{safe_dir}" />
     </application>
 </site>"#
         ))
@@ -435,5 +478,26 @@ mod tests {
             .unwrap_or_default()
             .to_string()
             .contains("Directory path cannot be empty"));
+
+        // XML attribute escaping & Nginx directive injection protection
+        let escaped_pool = gen
+            .generate_pool_config(&WebAppPoolName::new(r#"Pool&<"'>1"#), "v4.0")
+            .unwrap_or_default();
+        assert_eq!(
+            escaped_pool,
+            r#"<add name="Pool&amp;&lt;&quot;&apos;&gt;1" managedRuntimeVersion="v4.0" />"#
+        );
+
+        let nginx = NginxGenerator;
+        assert!(nginx
+            .generate_site_config(
+                "evil.com; include /etc/shadow",
+                &VirtualDirectoryPath::new("/var/www"),
+                WebSitePort::new(80)
+            )
+            .is_err());
+        assert!(nginx
+            .generate_pool_config(&WebAppPoolName::new("bad\npool"), "v4.0")
+            .is_err());
     }
 }

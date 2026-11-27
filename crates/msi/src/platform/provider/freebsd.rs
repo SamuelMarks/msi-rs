@@ -77,8 +77,8 @@ impl PlatformProvider for FreeBsdProvider {
 
         if let Some(parent) = shortcut_path.parent() {
             if !parent.as_os_str().is_empty() {
-                let _ = std::fs::create_dir_all(parent);
-                let _ = std::fs::write(shortcut_path, entry.generate_desktop_file());
+                std::fs::create_dir_all(parent)?;
+                std::fs::write(shortcut_path, entry.generate_desktop_file())?;
             }
         }
 
@@ -107,20 +107,23 @@ impl PlatformProvider for FreeBsdProvider {
 }
 
 #[cfg(test)]
-#[allow(clippy::redundant_clone)]
+#[allow(
+    clippy::redundant_clone,
+    reason = "Separate owned value retained across multiple independent test or state mutations"
+)]
 mod tests {
     use super::*;
 
     /// Verifies shortcut creation on `FreeBsdProvider`.
     #[test]
-    fn test_create_shortcut() -> Result<(), Box<dyn std::error::Error>> {
+    fn test_create_shortcut() -> crate::Result<()> {
         let provider = FreeBsdProvider::new();
         let temp_dir = tempfile::tempdir()?;
         let target = temp_dir.path().join("target");
         let shortcut = temp_dir.path().join("shortcut.desktop");
 
-        assert!(PlatformProvider::create_shortcut(&provider, &target, &shortcut).is_ok());
-        assert!(shortcut.exists());
+        crate::check!(PlatformProvider::create_shortcut(&provider, &target, &shortcut).is_ok());
+        crate::check!(shortcut.exists());
         Ok(())
     }
 
@@ -129,25 +132,26 @@ mod tests {
     fn test_freebsd_provider_defaults() -> Result<(), MsiError> {
         let provider = FreeBsdProvider::default().clone();
 
-        assert_eq!(format!("{provider:?}"), "FreeBsdProvider");
-        assert_eq!(provider.os_name(), "freebsd");
+        crate::check_eq!(format!("{provider:?}"), "FreeBsdProvider");
+        crate::check_eq!(provider.os_name(), "freebsd");
 
         let read_res = provider.read_registry_string(0, "", "")?;
-        assert!(read_res.is_none());
+        crate::check!(read_res.is_none());
 
         provider.write_registry_string(2, "Software/BsdApp", "Root", "/usr/local")?;
-        assert_eq!(
+        crate::check_eq!(
             provider
                 .read_registry_string(2, "Software/BsdApp", "Root")?
                 .as_deref(),
             Some("/usr/local")
         );
 
-        assert!(!provider.service_exists("sshd")?);
+        crate::check!(!provider.service_exists("sshd")?);
         provider.register_service("sshd");
-        assert!(provider.service_exists("sshd")?);
+        crate::check!(provider.service_exists("sshd")?);
 
         provider.create_shortcut(Path::new(""), Path::new(""))?;
+        provider.create_shortcut(Path::new(""), Path::new("bare.desktop"))?;
         Ok(())
     }
 
@@ -156,12 +160,12 @@ mod tests {
     fn test_shell_registration() -> Result<(), MsiError> {
         let provider = FreeBsdProvider::new();
         provider.register_file_association(".txt", "txtfile", "Text File", Path::new(""))?;
-        assert_eq!(
+        crate::check_eq!(
             provider.read_registry_string(0, ".txt", "")?.as_deref(),
             Some("txtfile")
         );
         provider.register_com_class("clsid", "context", Path::new(""))?;
-        assert!(provider
+        crate::check!(provider
             .read_registry_string(0, r"CLSID\clsid\context", "")?
             .is_some());
         Ok(())

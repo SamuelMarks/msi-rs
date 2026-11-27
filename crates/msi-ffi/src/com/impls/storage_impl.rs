@@ -22,17 +22,18 @@ pub struct NativeStorage {
 }
 
 impl NativeStorage {
-    /// Creates a new native `IStorage`.
+    /// Allocates a new heap-backed native `IStorage` with initial reference count `1`.
     ///
     /// # Arguments
     ///
-    /// * `reader` - Underlying byte or bitstream reader.
+    /// * `reader` - Optional CFB container reader backing `OpenStream` queries.
     ///
     /// # Returns
     ///
-    /// Computed `Box<Self>` value.
+    /// Heap-allocated [`NativeStorage`] registered with the module active-object counter.
     #[must_use]
     pub fn new(reader: Option<CfbReader>) -> Box<Self> {
+        crate::com::dll::increment_com_object_count();
         Box::new(Self {
             lp_vtbl: &raw const NATIVE_STORAGE_VTBL,
             ref_count: AtomicU32::new(1),
@@ -53,7 +54,9 @@ impl Default for NativeStorage {
 
 impl crate::com::util::ComObject for NativeStorage {
     fn add_ref(&self) -> ULONG {
-        self.ref_count.fetch_add(1, Ordering::SeqCst) + 1
+        self.ref_count
+            .fetch_add(1, Ordering::SeqCst)
+            .saturating_add(1)
     }
     fn release(&self) -> ULONG {
         let prev = self.ref_count.fetch_sub(1, Ordering::SeqCst);
@@ -61,11 +64,19 @@ impl crate::com::util::ComObject for NativeStorage {
             self.ref_count.store(0, Ordering::SeqCst);
             return 0;
         }
-        prev - 1
+        prev.saturating_sub(1)
     }
 }
 
 /// `IStorage::CreateStream` `VTable` entry point.
+///
+/// # Returns
+///
+/// `E_FAIL` on read-only [`NativeStorage`].
+///
+/// # Safety
+///
+/// COM caller must invoke via a valid [`IStorage`] `VTable`.
 const unsafe extern "system" fn create_stream(
     _this: *mut IStorage,
     _pwcs_name: *const u16,
@@ -78,6 +89,20 @@ const unsafe extern "system" fn create_stream(
 }
 
 /// `IStorage::OpenStream` `VTable` entry point reading a stream from the backing [`CfbReader`].
+///
+/// # Arguments
+///
+/// * `this` - Pointer to the [`NativeStorage`] `IStorage` interface.
+/// * `pwcs_name` - Null-terminated UTF-16 stream name.
+/// * `ppstm` - Output pointer receiving the newly allocated [`IStream`].
+///
+/// # Returns
+///
+/// `S_OK` on success, `E_POINTER` on null pointers, or `STG_E_FILENOTFOUND` when absent.
+///
+/// # Safety
+///
+/// `this` must point to a live [`NativeStorage`], `pwcs_name` must be null or NUL-terminated UTF-16, and `ppstm` must be null or writable.
 unsafe extern "system" fn open_stream(
     this: *mut IStorage,
     pwcs_name: *const u16,
@@ -90,28 +115,42 @@ unsafe extern "system" fn open_stream(
         return crate::com::E_POINTER;
     }
 
-    let obj = &mut *(this.cast::<NativeStorage>());
-    let Some(reader) = obj.reader.as_ref() else {
-        return crate::error::E_FAIL;
-    };
+    // SAFETY: Caller guarantees `this` points to a valid `NativeStorage` and `pwcs_name` is NUL-terminated UTF-16.
+    let (reader, name_str) = unsafe {
+        let obj = &mut *(this.cast::<NativeStorage>());
+        let Some(reader) = obj.reader.as_ref() else {
+            return crate::error::E_FAIL;
+        };
 
-    let mut len = 0;
-    while *pwcs_name.add(len) != 0 {
-        len += 1;
-    }
-    let name_slice = std::slice::from_raw_parts(pwcs_name, len);
-    let name_str = String::from_utf16_lossy(name_slice);
+        let mut len = 0;
+        while *pwcs_name.add(len) != 0 {
+            len = len.saturating_add(1);
+        }
+        let name_slice = std::slice::from_raw_parts(pwcs_name, len);
+        (reader, String::from_utf16_lossy(name_slice))
+    };
 
     reader
         .read_stream(&name_str)
         .map_or(STG_E_FILENOTFOUND, |data| {
             let stream = crate::com::impls::stream_impl::NativeStream::new(data);
-            *ppstm = Box::into_raw(stream).cast::<IStream>();
+            // SAFETY: Validated `ppstm` is non-null writable output pointer.
+            unsafe {
+                *ppstm = Box::into_raw(stream).cast::<IStream>();
+            }
             S_OK
         })
 }
 
 /// `IStorage::CreateStorage` `VTable` entry point.
+///
+/// # Returns
+///
+/// `E_FAIL` on read-only [`NativeStorage`].
+///
+/// # Safety
+///
+/// COM caller must invoke via a valid [`IStorage`] `VTable`.
 const unsafe extern "system" fn create_storage(
     _this: *mut IStorage,
     _pwcs_name: *const u16,
@@ -124,6 +163,14 @@ const unsafe extern "system" fn create_storage(
 }
 
 /// `IStorage::OpenStorage` `VTable` entry point.
+///
+/// # Returns
+///
+/// `STG_E_FILENOTFOUND` when sub-storage is absent.
+///
+/// # Safety
+///
+/// COM caller must invoke via a valid [`IStorage`] `VTable`.
 const unsafe extern "system" fn open_storage(
     _this: *mut IStorage,
     _pwcs_name: *const u16,
@@ -137,6 +184,14 @@ const unsafe extern "system" fn open_storage(
 }
 
 /// `IStorage::CopyTo` `VTable` entry point.
+///
+/// # Returns
+///
+/// `E_FAIL` (copying storages unsupported).
+///
+/// # Safety
+///
+/// COM caller must invoke via a valid [`IStorage`] `VTable`.
 const unsafe extern "system" fn copy_to(
     _this: *mut IStorage,
     _ciid_exclude: u32,
@@ -148,6 +203,14 @@ const unsafe extern "system" fn copy_to(
 }
 
 /// `IStorage::MoveElementTo` `VTable` entry point.
+///
+/// # Returns
+///
+/// `E_FAIL` on read-only [`NativeStorage`].
+///
+/// # Safety
+///
+/// COM caller must invoke via a valid [`IStorage`] `VTable`.
 const unsafe extern "system" fn move_element_to(
     _this: *mut IStorage,
     _pwcs_name: *const u16,
@@ -159,16 +222,40 @@ const unsafe extern "system" fn move_element_to(
 }
 
 /// `IStorage::Commit` `VTable` entry point.
+///
+/// # Returns
+///
+/// `S_OK` (no-op commit on read-only storage).
+///
+/// # Safety
+///
+/// COM caller must invoke via a valid [`IStorage`] `VTable`.
 const unsafe extern "system" fn commit(_this: *mut IStorage, _grf_commit_flags: u32) -> HRESULT {
     S_OK
 }
 
 /// `IStorage::Revert` `VTable` entry point.
+///
+/// # Returns
+///
+/// `S_OK` (no-op revert on read-only storage).
+///
+/// # Safety
+///
+/// COM caller must invoke via a valid [`IStorage`] `VTable`.
 const unsafe extern "system" fn revert(_this: *mut IStorage) -> HRESULT {
     S_OK
 }
 
 /// `IStorage::EnumElements` `VTable` entry point.
+///
+/// # Returns
+///
+/// `E_FAIL` (element enumeration unsupported).
+///
+/// # Safety
+///
+/// COM caller must invoke via a valid [`IStorage`] `VTable`.
 const unsafe extern "system" fn enum_elements(
     _this: *mut IStorage,
     _reserved1: u32,
@@ -180,6 +267,14 @@ const unsafe extern "system" fn enum_elements(
 }
 
 /// `IStorage::DestroyElement` `VTable` entry point.
+///
+/// # Returns
+///
+/// `E_FAIL` on read-only [`NativeStorage`].
+///
+/// # Safety
+///
+/// COM caller must invoke via a valid [`IStorage`] `VTable`.
 const unsafe extern "system" fn destroy_element(
     _this: *mut IStorage,
     _pwcs_name: *const u16,
@@ -188,6 +283,14 @@ const unsafe extern "system" fn destroy_element(
 }
 
 /// `IStorage::RenameElement` `VTable` entry point.
+///
+/// # Returns
+///
+/// `E_FAIL` on read-only [`NativeStorage`].
+///
+/// # Safety
+///
+/// COM caller must invoke via a valid [`IStorage`] `VTable`.
 const unsafe extern "system" fn rename_element(
     _this: *mut IStorage,
     _pwcs_old_name: *const u16,
@@ -197,6 +300,14 @@ const unsafe extern "system" fn rename_element(
 }
 
 /// `IStorage::SetElementTimes` `VTable` entry point.
+///
+/// # Returns
+///
+/// `E_FAIL` on read-only [`NativeStorage`].
+///
+/// # Safety
+///
+/// COM caller must invoke via a valid [`IStorage`] `VTable`.
 const unsafe extern "system" fn set_element_times(
     _this: *mut IStorage,
     _pwcs_name: *const u16,
@@ -208,11 +319,27 @@ const unsafe extern "system" fn set_element_times(
 }
 
 /// `IStorage::SetClass` `VTable` entry point.
+///
+/// # Returns
+///
+/// `S_OK`.
+///
+/// # Safety
+///
+/// COM caller must invoke via a valid [`IStorage`] `VTable`.
 const unsafe extern "system" fn set_class(_this: *mut IStorage, _clsid: *const GUID) -> HRESULT {
     S_OK
 }
 
 /// `IStorage::SetStateBits` `VTable` entry point.
+///
+/// # Returns
+///
+/// `S_OK`.
+///
+/// # Safety
+///
+/// COM caller must invoke via a valid [`IStorage`] `VTable`.
 const unsafe extern "system" fn set_state_bits(
     _this: *mut IStorage,
     _grf_state_bits: u32,
@@ -222,6 +349,14 @@ const unsafe extern "system" fn set_state_bits(
 }
 
 /// `IStorage::Stat` `VTable` entry point.
+///
+/// # Returns
+///
+/// `E_FAIL` (metadata stat unsupported).
+///
+/// # Safety
+///
+/// COM caller must invoke via a valid [`IStorage`] `VTable`.
 const unsafe extern "system" fn stat(
     _this: *mut IStorage,
     _pstatstg: *mut STATSTG,
@@ -231,6 +366,14 @@ const unsafe extern "system" fn stat(
 }
 
 /// `IUnknown::QueryInterface` `VTable` entry point for [`NativeStorage`].
+///
+/// # Returns
+///
+/// `E_NOINTERFACE` for unimplemented auxiliary interfaces.
+///
+/// # Safety
+///
+/// COM caller must invoke via a valid [`IUnknown`] `VTable`.
 const unsafe extern "system" fn query_interface(
     _this: *mut IUnknown,
     _riid: *const GUID,
@@ -264,25 +407,18 @@ static NATIVE_STORAGE_VTBL: IStorageVtbl = IStorageVtbl {
 };
 
 #[cfg(test)]
-#[allow(clippy::too_many_lines)]
-#[allow(clippy::cognitive_complexity)]
 mod tests {
     use super::*;
     use crate::com::util::ComObject;
 
-    #[test]
-    fn test_native_storage_com() {
-        let mut storage = NativeStorage::default();
-        let ptr = std::ptr::from_mut(&mut storage).cast::<IStorage>();
+    /// Exercises reference counting, `QueryInterface`, and stream/sub-storage stubs on an empty [`NativeStorage`].
+    fn assert_empty_storage_stream_and_storage_stubs(storage: &mut NativeStorage) {
+        let ptr = std::ptr::from_mut(storage).cast::<IStorage>();
         let unk = ptr.cast::<IUnknown>();
 
-        assert_eq!(storage.add_ref(), 2);
-        assert_eq!(storage.release(), 1);
-        assert_eq!(storage.release(), 0);
-        assert_eq!(storage.release(), 0);
-
+        // SAFETY: `ptr`, `unk`, and `raw_stg_unk` point to live `NativeStorage` instances.
         unsafe {
-            let boxed_stg = Box::new(NativeStorage::default());
+            let boxed_stg = NativeStorage::new(None);
             let raw_stg_unk = Box::into_raw(boxed_stg).cast::<IUnknown>();
             assert_eq!(((*(*raw_stg_unk).lpVtbl).AddRef)(raw_stg_unk), 2);
             assert_eq!(((*(*raw_stg_unk).lpVtbl).Release)(raw_stg_unk), 1);
@@ -337,6 +473,14 @@ mod tests {
                 ),
                 STG_E_FILENOTFOUND
             );
+        }
+    }
+
+    /// Exercises element mutation, state, and enumeration stubs on an empty [`NativeStorage`].
+    fn assert_empty_storage_mutation_stubs(storage: &mut NativeStorage) {
+        let ptr = std::ptr::from_mut(storage).cast::<IStorage>();
+        // SAFETY: `ptr` points to a live `NativeStorage` and stub entry points handle null arguments.
+        unsafe {
             assert_eq!(
                 copy_to(
                     ptr,
@@ -381,18 +525,25 @@ mod tests {
             assert_eq!(set_class(ptr, std::ptr::null()), S_OK);
             assert_eq!(set_state_bits(ptr, 0, 0), S_OK);
             assert_eq!(stat(ptr, std::ptr::null_mut(), 0), crate::error::E_FAIL);
+        }
+    }
 
-            let cfb_data_vec = {
-                let mut writer = msi::cfb::writer::CfbWriter::new(msi::cfb::header::CfbVersion::V3);
-                assert!(writer
-                    .add_stream("\u{0005}SummaryInformation", b"content")
-                    .is_ok());
-                writer.build()
-            };
-            let cfb_data = &cfb_data_vec;
-            let mut valid_storage = NativeStorage::new(CfbReader::new(cfb_data).ok());
-            let valid_ptr = std::ptr::from_mut(&mut *valid_storage).cast::<IStorage>();
+    /// Exercises `IStorage::OpenStream` against a `CFB`-backed [`NativeStorage`] and null-pointer error paths.
+    fn assert_cfb_backed_storage_open_stream(empty_storage: &mut NativeStorage) {
+        let ptr = std::ptr::from_mut(empty_storage).cast::<IStorage>();
+        let cfb_data_vec = {
+            let mut writer = msi::cfb::writer::CfbWriter::new(msi::cfb::header::CfbVersion::V3);
+            assert!(writer
+                .add_stream("\u{0005}SummaryInformation", b"content")
+                .is_ok());
+            writer.build()
+        };
+        let cfb_data = &cfb_data_vec;
+        let valid_storage = NativeStorage::new(CfbReader::new(cfb_data).ok());
+        let valid_ptr = Box::into_raw(valid_storage).cast::<IStorage>();
 
+        // SAFETY: `valid_ptr` and `ptr` point to valid `NativeStorage` objects and stream names are NUL-terminated.
+        unsafe {
             let name: Vec<u16> = "\u{0005}SummaryInformation\0".encode_utf16().collect();
             let mut pstm = std::ptr::null_mut();
             assert_eq!(
@@ -407,9 +558,9 @@ mod tests {
                 S_OK
             );
             assert!(!pstm.is_null());
-            let _ = Box::from_raw(pstm.cast::<crate::com::impls::stream_impl::NativeStream>());
+            let pstm_unk = pstm.cast::<IUnknown>();
+            assert_eq!(((*(*pstm_unk).lpVtbl).Release)(pstm_unk), 0);
 
-            // test null pointers
             assert_eq!(
                 open_stream(
                     ptr,
@@ -445,6 +596,28 @@ mod tests {
                 ),
                 STG_E_FILENOTFOUND
             );
+            let valid_unk = valid_ptr.cast::<IUnknown>();
+            assert_eq!(((*(*valid_unk).lpVtbl).Release)(valid_unk), 0);
         }
+    }
+
+    /// Verifies [`NativeStorage`] `COM` `VTable` dispatch, `CFB` stream opening, and `DllCanUnloadNow`.
+    #[test]
+    fn test_native_storage_com() {
+        let _com_guard = crate::com::dll::COM_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut storage = NativeStorage::default();
+
+        assert_eq!(storage.add_ref(), 2);
+        assert_eq!(storage.release(), 1);
+        assert_eq!(storage.release(), 0);
+        assert_eq!(storage.release(), 0);
+
+        assert_empty_storage_stream_and_storage_stubs(&mut storage);
+        assert_empty_storage_mutation_stubs(&mut storage);
+        assert_cfb_backed_storage_open_stream(&mut storage);
+
+        assert_eq!(crate::com::dll::DllCanUnloadNow(), S_OK);
     }
 }

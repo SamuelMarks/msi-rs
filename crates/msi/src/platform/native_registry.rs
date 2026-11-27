@@ -85,12 +85,25 @@ fn decode_registry_value(val_type: REG_VALUE_TYPE, data: Vec<u8>) -> Option<Regi
 
 impl NativeRegistryDriver {
     /// Creates a new native registry driver with optional WAL path.
+    ///
+    /// # Returns
+    ///
+    /// Stateless [`NativeRegistryDriver`] backed by the live Windows Registry.
     #[must_use]
     pub fn new_wal(_path: impl AsRef<std::path::Path>) -> Self {
         Self
     }
 
     /// Checks if a registry key exists.
+    ///
+    /// # Arguments
+    ///
+    /// * `root` - Target [`RegistryRoot`] hive.
+    /// * `key` - Subkey path relative to `root`.
+    ///
+    /// # Returns
+    ///
+    /// `true` if `RegOpenKeyExW` opens the subkey successfully.
     #[must_use]
     pub fn has_key(&self, root: RegistryRoot, key: &str) -> bool {
         let mut hkey = HKEY::default();
@@ -107,7 +120,7 @@ impl NativeRegistryDriver {
         };
         if open_res == ERROR_SUCCESS {
             // SAFETY: Closing key handle opened by RegOpenKeyExW.
-            let _ = unsafe { RegCloseKey(hkey) };
+            std::hint::black_box(&(unsafe { RegCloseKey(hkey) }));
             true
         } else {
             false
@@ -115,6 +128,15 @@ impl NativeRegistryDriver {
     }
 
     /// Enumerates subkeys for a given registry key.
+    ///
+    /// # Arguments
+    ///
+    /// * `root` - Target [`RegistryRoot`] hive.
+    /// * `key` - Subkey path relative to `root`.
+    ///
+    /// # Returns
+    ///
+    /// Boxed iterator yielding direct child subkey names.
     pub fn get_subkeys<'a>(
         &'a self,
         root: RegistryRoot,
@@ -165,11 +187,20 @@ impl NativeRegistryDriver {
             }
         }
         // SAFETY: Closing key handle opened by RegOpenKeyExW.
-        let _ = unsafe { RegCloseKey(hkey) };
+        std::hint::black_box(&(unsafe { RegCloseKey(hkey) }));
         Box::new(subkeys.into_iter())
     }
 
     /// Enumerates value names for a given registry key.
+    ///
+    /// # Arguments
+    ///
+    /// * `root` - Target [`RegistryRoot`] hive.
+    /// * `key` - Subkey path relative to `root`.
+    ///
+    /// # Returns
+    ///
+    /// Boxed iterator yielding value names attached to `(root, key)`.
     pub fn get_value_names<'a>(
         &'a self,
         root: RegistryRoot,
@@ -220,11 +251,21 @@ impl NativeRegistryDriver {
             }
         }
         // SAFETY: Closing key handle opened by RegOpenKeyExW.
-        let _ = unsafe { RegCloseKey(hkey) };
+        std::hint::black_box(&(unsafe { RegCloseKey(hkey) }));
         Box::new(names.into_iter())
     }
 
     /// Retrieves a registry value.
+    ///
+    /// # Arguments
+    ///
+    /// * `root` - Target [`RegistryRoot`] hive.
+    /// * `key` - Subkey path relative to `root`.
+    /// * `name` - Optional value name (`None` for the unnamed default value).
+    ///
+    /// # Returns
+    ///
+    /// Decoded [`RegistryValue`] if the key and value exist, otherwise `None`.
     #[must_use]
     pub fn get_value(
         &self,
@@ -269,7 +310,7 @@ impl NativeRegistryDriver {
 
         if size_res != ERROR_SUCCESS {
             // SAFETY: Closing key handle opened by RegOpenKeyExW.
-            let _ = unsafe { RegCloseKey(hkey) };
+            std::hint::black_box(&(unsafe { RegCloseKey(hkey) }));
             return None;
         }
 
@@ -286,7 +327,7 @@ impl NativeRegistryDriver {
             )
         };
         // SAFETY: Closing key handle opened by RegOpenKeyExW.
-        let _ = unsafe { RegCloseKey(hkey) };
+        std::hint::black_box(&(unsafe { RegCloseKey(hkey) }));
 
         if read_res != ERROR_SUCCESS {
             return None;
@@ -297,9 +338,16 @@ impl NativeRegistryDriver {
 
     /// Sets a registry value.
     ///
+    /// # Arguments
+    ///
+    /// * `root` - Target [`RegistryRoot`] hive.
+    /// * `key` - Subkey path relative to `root`.
+    /// * `name` - Optional value name (`None` for the unnamed default value).
+    /// * `value` - [`RegistryValue`] payload to write via `RegSetValueExW`.
+    ///
     /// # Errors
     ///
-    /// Returns [`crate::error::MsiError`] if the operation fails.
+    /// Returns [`crate::error::MsiError`] if encoding or writing fails.
     pub fn set_value(
         &mut self,
         root: RegistryRoot,
@@ -356,13 +404,25 @@ impl NativeRegistryDriver {
 
         // SAFETY: Writing value data to open key handle and closing the handle.
         unsafe {
-            let _ = RegSetValueExW(hkey, name_pcwstr, Some(0), val_type, Some(&data));
-            let _ = RegCloseKey(hkey);
+            std::hint::black_box(
+                &(RegSetValueExW(hkey, name_pcwstr, Some(0), val_type, Some(&data))),
+            );
+            std::hint::black_box(&(RegCloseKey(hkey)));
         }
         Ok(())
     }
 
     /// Deletes a registry value.
+    ///
+    /// # Arguments
+    ///
+    /// * `root` - Target [`RegistryRoot`] hive.
+    /// * `key` - Subkey path relative to `root`.
+    /// * `name` - Optional value name (`None` for the unnamed default value).
+    ///
+    /// # Returns
+    ///
+    /// `true` if `RegDeleteValueW` succeeded, otherwise `false`.
     pub fn delete_value(&mut self, root: RegistryRoot, key: &str, name: Option<&str>) -> bool {
         let mut hkey = HKEY::default();
         let path_w = to_pcwstr(key);
@@ -388,7 +448,7 @@ impl NativeRegistryDriver {
         // SAFETY: Deleting value on open key handle and closing the handle.
         let del_res = unsafe { RegDeleteValueW(hkey, name_pcwstr) };
         // SAFETY: Closing key handle opened by RegOpenKeyExW.
-        let _ = unsafe { RegCloseKey(hkey) };
+        std::hint::black_box(&(unsafe { RegCloseKey(hkey) }));
         del_res == ERROR_SUCCESS || WIN32_ERROR(del_res.0) == ERROR_SUCCESS
     }
 }

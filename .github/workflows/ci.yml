@@ -47,7 +47,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Run Clippy Linter
-        run: cargo clippy --workspace --all-targets --all-features -- -D warnings -D clippy::unwrap_used -D clippy::expect_used -D clippy::panic
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings -D clippy::pedantic -D clippy::nursery -D clippy::unwrap_used -D clippy::expect_used -D clippy::panic -D clippy::panic_in_result_fn -D clippy::todo -D clippy::unimplemented -D clippy::unreachable -D clippy::indexing_slicing -D clippy::arithmetic_side_effects
 
   docs:
     name: Documentation Coverage & Validity
@@ -90,8 +90,13 @@ jobs:
       - name: Cache Cargo Dependencies
         uses: Swatinem/rust-cache@v2
 
+      - name: Set up Python 3.11 for PyO3 Tests
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+
       - name: Run Unit and Integration Tests
-        run: cargo test --workspace --all-features --exclude msi-python
+        run: cargo test --workspace --all-targets
 
   test-c-ffi:
     name: C-FFI Compatibility & Integration
@@ -116,7 +121,7 @@ jobs:
       - name: Compile and Run C API Integration Test (POSIX)
         run: |
           mkdir -p target/c_test
-          gcc -O2 -Wall -Wextra \
+          cc -O2 -Wall -Wextra -Werror -pedantic -fsanitize=address,undefined \
             -Icrates/msi-ffi/include \
             crates/msi-ffi/tests/test_c_api.c \
             target/release/libmsi_ffi.a \
@@ -150,15 +155,18 @@ jobs:
       - name: Install Python Build Tools & Dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install maturin pytest pytest-cov pillow
+          pip install maturin pytest pytest-cov mypy pillow
 
       - name: Build & Install Python Package via Maturin
         run: |
           maturin build --manifest-path crates/msi-python/Cargo.toml --out target/wheels
           pip install --no-index --find-links=target/wheels msi
 
-      - name: Run Pytest Test Suite
-        run: pytest tests/python
+      - name: Run Strict Static Type Checking (mypy)
+        run: mypy --strict crates/msi-python/python/msi scripts tests/python
+
+      - name: Run Pytest Test Suite with 100% Line & Branch Coverage
+        run: pytest --cov=msi --cov=scripts --cov=tests/python --cov-branch --cov-report=term-missing --cov-fail-under=100 tests/python
 
   coverage:
     name: Code Coverage (cargo-llvm-cov)
@@ -172,8 +180,8 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Install Stable Rust
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install Nightly Rust for Branch Coverage
+        uses: dtolnay/rust-toolchain@nightly
         with:
           components: llvm-tools-preview
 
@@ -184,12 +192,12 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Generate Code Coverage Report (LCOV)
-        run: cargo llvm-cov --workspace --all-targets --all-features --exclude msi-python --lcov --output-path lcov.info -- --test-threads=1
+        run: cargo +nightly llvm-cov --workspace --all-targets --branch --lcov --output-path lcov.info -- --test-threads=1
 
       - name: Generate Code Coverage Report (JSON)
         run: |
           mkdir -p target/llvm-cov
-          cargo llvm-cov report --json --output-path target/llvm-cov/coverage.json
+          cargo +nightly llvm-cov report --branch --json --output-path target/llvm-cov/coverage.json
 
       - name: Enforce 100% Coverage
         run: |

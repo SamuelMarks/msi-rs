@@ -87,7 +87,7 @@ impl DialogRow {
     ///
     /// # Returns
     ///
-    /// An instance of this struct, or an appropriate return type.
+    /// Parsed [`DialogRow`] extracted from `rec`.
     pub fn from_record(rec: &Record) -> Result<Self> {
         if rec.len() < 10 {
             return Err(MsiError::RecordLengthMismatch {
@@ -186,6 +186,292 @@ pub fn dialog_schema() -> TableSchema {
         ))
         .with_column(ColumnDef::new("Control_Default", DataType::String { max_len: 50 }).nullable())
         .with_column(ColumnDef::new("Control_Cancel", DataType::String { max_len: 50 }).nullable())
+}
+
+/// Strongly-typed row representing an entry in the `Control` table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ControlRow {
+    /// Parent dialog identifier (`Dialog_`, primary key part 1, max 72 characters).
+    pub dialog_: String,
+    /// Control identifier (`Control`, primary key part 2, max 50 characters).
+    pub control: String,
+    /// Control widget type name (`Type`, e.g., `"PushButton"`, `"Text"`, `"PathEdit"`).
+    pub control_type: String,
+    /// Horizontal position in installer dialog units (`X`).
+    pub x: i16,
+    /// Vertical position in installer dialog units (`Y`).
+    pub y: i16,
+    /// Width in installer dialog units (`Width`).
+    pub width: i16,
+    /// Height in installer dialog units (`Height`).
+    pub height: i16,
+    /// Control style and behavior bitmask (`Attributes`, default `3` = visible + enabled).
+    pub attributes: i32,
+    /// Optional bound MSI property identifier (`Property`, max 50 characters).
+    pub property: Option<String>,
+    /// Optional localizable label, title, or icon/bitmap identifier (`Text`).
+    pub text: Option<String>,
+    /// Optional next control in the dialog tab chain (`Control_Next`, max 50 characters).
+    pub control_next: Option<String>,
+    /// Optional tooltip and help string (`Help`, max 50 characters).
+    pub help: Option<String>,
+}
+
+impl ControlRow {
+    /// Creates a new [`ControlRow`] with default visible+enabled attributes (`3`).
+    ///
+    /// # Arguments
+    ///
+    /// * `dialog_` - Parent `Dialog` identifier (`1..=72` characters).
+    /// * `control` - Control identifier (`1..=50` characters).
+    /// * `control_type` - Control widget type (`1..=20` characters).
+    /// * `bounds` - `(x, y, width, height)` in installer dialog units.
+    ///
+    /// # Returns
+    ///
+    /// Validated [`ControlRow`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MsiError::Validation`] if `dialog_`, `control`, or `control_type` violates schema length bounds.
+    pub fn new(
+        dialog_: impl Into<String>,
+        control: impl Into<String>,
+        control_type: impl Into<String>,
+        bounds: (i16, i16, i16, i16),
+    ) -> Result<Self> {
+        Self::new_inner(dialog_.into(), control.into(), control_type.into(), bounds)
+    }
+
+    /// Non-generic constructor validating [`ControlRow`] schema constraints.
+    fn new_inner(
+        dlg: String,
+        ctrl: String,
+        ctype: String,
+        bounds: (i16, i16, i16, i16),
+    ) -> Result<Self> {
+        if dlg.is_empty() || dlg.len() > 72 {
+            return Err(MsiError::Validation {
+                element: "Control.Dialog_".to_string(),
+                reason: "Dialog_ must be 1..=72 characters".to_string(),
+            });
+        }
+        if ctrl.is_empty() || ctrl.len() > 50 {
+            return Err(MsiError::Validation {
+                element: "Control.Control".to_string(),
+                reason: "Control must be 1..=50 characters".to_string(),
+            });
+        }
+        if ctype.is_empty() || ctype.len() > 20 {
+            return Err(MsiError::Validation {
+                element: "Control.Type".to_string(),
+                reason: "Type must be 1..=20 characters".to_string(),
+            });
+        }
+        Ok(Self {
+            dialog_: dlg,
+            control: ctrl,
+            control_type: ctype,
+            x: bounds.0,
+            y: bounds.1,
+            width: bounds.2,
+            height: bounds.3,
+            attributes: 3,
+            property: None,
+            text: None,
+            control_next: None,
+            help: None,
+        })
+    }
+
+    /// Sets the `Attributes` bitmask on this [`ControlRow`].
+    ///
+    /// # Arguments
+    ///
+    /// * `attributes` - 32-bit control attribute flags.
+    ///
+    /// # Returns
+    ///
+    /// Updated [`ControlRow`].
+    #[must_use]
+    pub const fn with_attributes(mut self, attributes: i32) -> Self {
+        self.attributes = attributes;
+        self
+    }
+
+    /// Sets the bound `Property` identifier on this [`ControlRow`].
+    ///
+    /// # Arguments
+    ///
+    /// * `property` - Property name bound to this control.
+    ///
+    /// # Returns
+    ///
+    /// Updated [`ControlRow`].
+    #[must_use]
+    pub fn with_property(mut self, property: impl Into<String>) -> Self {
+        self.property = Some(property.into());
+        self
+    }
+
+    /// Sets the `Text` caption on this [`ControlRow`].
+    ///
+    /// # Arguments
+    ///
+    /// * `text` - Display text or resource name.
+    ///
+    /// # Returns
+    ///
+    /// Updated [`ControlRow`].
+    #[must_use]
+    pub fn with_text(mut self, text: impl Into<String>) -> Self {
+        self.text = Some(text.into());
+        self
+    }
+
+    /// Sets the `Control_Next` tab-order link on this [`ControlRow`].
+    ///
+    /// # Arguments
+    ///
+    /// * `control_next` - Next focusable control identifier.
+    ///
+    /// # Returns
+    ///
+    /// Updated [`ControlRow`].
+    #[must_use]
+    pub fn with_control_next(mut self, control_next: impl Into<String>) -> Self {
+        self.control_next = Some(control_next.into());
+        self
+    }
+
+    /// Sets the `Help` tooltip string on this [`ControlRow`].
+    ///
+    /// # Arguments
+    ///
+    /// * `help` - Help tooltip text.
+    ///
+    /// # Returns
+    ///
+    /// Updated [`ControlRow`].
+    #[must_use]
+    pub fn with_help(mut self, help: impl Into<String>) -> Self {
+        self.help = Some(help.into());
+        self
+    }
+
+    /// Converts this [`ControlRow`] into a generic 12-column [`Record`].
+    ///
+    /// # Returns
+    ///
+    /// [`Record`] conforming to [`control_schema`].
+    #[must_use]
+    pub fn to_record(&self) -> Record {
+        Record::with_fields(vec![
+            FieldValue::String(self.dialog_.clone()),
+            FieldValue::String(self.control.clone()),
+            FieldValue::String(self.control_type.clone()),
+            FieldValue::Short(self.x),
+            FieldValue::Short(self.y),
+            FieldValue::Short(self.width),
+            FieldValue::Short(self.height),
+            FieldValue::Long(self.attributes),
+            self.property
+                .as_ref()
+                .map_or(FieldValue::Null, |p| FieldValue::String(p.clone())),
+            self.text
+                .as_ref()
+                .map_or(FieldValue::Null, |t| FieldValue::String(t.clone())),
+            self.control_next
+                .as_ref()
+                .map_or(FieldValue::Null, |n| FieldValue::String(n.clone())),
+            self.help
+                .as_ref()
+                .map_or(FieldValue::Null, |h| FieldValue::String(h.clone())),
+        ])
+    }
+
+    /// Parses a [`ControlRow`] from a generic [`Record`].
+    ///
+    /// # Arguments
+    ///
+    /// * `rec` - Source [`Record`] from the `Control` table.
+    ///
+    /// # Returns
+    ///
+    /// Parsed [`ControlRow`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MsiError::RecordLengthMismatch`] if `rec.len() < 12` or [`MsiError::Validation`]
+    /// if required string columns (`Dialog_`, `Control`, `Type`) are missing or invalid.
+    pub fn from_record(rec: &Record) -> Result<Self> {
+        if rec.len() < 12 {
+            return Err(MsiError::RecordLengthMismatch {
+                expected: 12,
+                actual: rec.len(),
+            });
+        }
+        let dialog_ = match rec.get(0) {
+            Some(FieldValue::String(s)) => s.clone(),
+            _ => {
+                return Err(MsiError::Validation {
+                    element: "Control.Dialog_".to_string(),
+                    reason: "missing Dialog_ PK".to_string(),
+                });
+            }
+        };
+        let control = match rec.get(1) {
+            Some(FieldValue::String(s)) => s.clone(),
+            _ => {
+                return Err(MsiError::Validation {
+                    element: "Control.Control".to_string(),
+                    reason: "missing Control PK".to_string(),
+                });
+            }
+        };
+        let control_type = match rec.get(2) {
+            Some(FieldValue::String(s)) => s.clone(),
+            _ => {
+                return Err(MsiError::Validation {
+                    element: "Control.Type".to_string(),
+                    reason: "missing Control Type".to_string(),
+                });
+            }
+        };
+        let x = match rec.get(3) {
+            Some(FieldValue::Short(v)) => *v,
+            _ => 0,
+        };
+        let y = match rec.get(4) {
+            Some(FieldValue::Short(v)) => *v,
+            _ => 0,
+        };
+        let width = match rec.get(5) {
+            Some(FieldValue::Short(v)) => *v,
+            _ => 0,
+        };
+        let height = match rec.get(6) {
+            Some(FieldValue::Short(v)) => *v,
+            _ => 0,
+        };
+        let attributes = match rec.get(7) {
+            Some(FieldValue::Long(v)) => *v,
+            Some(FieldValue::Short(v)) => i32::from(*v),
+            _ => 3,
+        };
+        let opt_str = |idx: usize| match rec.get(idx) {
+            Some(FieldValue::String(s)) if !s.is_empty() => Some(s.clone()),
+            _ => None,
+        };
+
+        let mut row = Self::new(dialog_, control, control_type, (x, y, width, height))?;
+        row.attributes = attributes;
+        row.property = opt_str(8);
+        row.text = opt_str(9);
+        row.control_next = opt_str(10);
+        row.help = opt_str(11);
+        Ok(row)
+    }
 }
 
 /// Creates official schema for `Control` table.
@@ -546,5 +832,79 @@ mod tests {
         assert_eq!(bb_control_schema().name, "BBControl");
         assert_eq!(action_text_schema().name, "ActionText");
         assert_eq!(error_schema().name, "Error");
+    }
+
+    /// Verifies `ControlRow` construction, builders, record round-trip, fallbacks, and error paths.
+    #[test]
+    fn test_control_row_roundtrip_and_errors() -> Result<()> {
+        let row = ControlRow::new("WelcomeDlg", "Next", "PushButton", (236, 243, 56, 17))?
+            .with_attributes(7)
+            .with_property("WIXUI_INSTALLDIR")
+            .with_text("&Next >")
+            .with_control_next("Cancel")
+            .with_help("Proceed|Proceed to next page");
+        let rec = row.to_record();
+        crate::check_eq!(ControlRow::from_record(&rec)?, row);
+
+        let fallback_rec = Record::with_fields(vec![
+            FieldValue::String("Dlg".to_string()),
+            FieldValue::String("Btn".to_string()),
+            FieldValue::String("PushButton".to_string()),
+            FieldValue::Null,
+            FieldValue::Null,
+            FieldValue::Null,
+            FieldValue::Null,
+            FieldValue::Short(1),
+            FieldValue::String(String::new()),
+            FieldValue::Null,
+            FieldValue::String(String::new()),
+            FieldValue::Null,
+        ]);
+        let fb = ControlRow::from_record(&fallback_rec)?;
+        crate::check_eq!(
+            (fb.x, fb.y, fb.width, fb.height, fb.attributes),
+            (0, 0, 0, 0, 1)
+        );
+        crate::check_eq!(fb.property, None);
+        crate::check_eq!(fb.control_next, None);
+
+        let null_attr_rec = Record::with_fields(vec![
+            FieldValue::String("Dlg".to_string()),
+            FieldValue::String("Btn".to_string()),
+            FieldValue::String("PushButton".to_string()),
+            FieldValue::Short(1),
+            FieldValue::Short(2),
+            FieldValue::Short(3),
+            FieldValue::Short(4),
+            FieldValue::Null,
+            FieldValue::Null,
+            FieldValue::Null,
+            FieldValue::Null,
+            FieldValue::Null,
+        ]);
+        crate::check_eq!(ControlRow::from_record(&null_attr_rec)?.attributes, 3);
+
+        crate::check!(ControlRow::new("", "Btn", "PushButton", (0, 0, 10, 10)).is_err());
+        crate::check!(
+            ControlRow::new("D".repeat(73), "Btn", "PushButton", (0, 0, 10, 10)).is_err()
+        );
+        crate::check!(ControlRow::new("Dlg", "", "PushButton", (0, 0, 10, 10)).is_err());
+        crate::check!(
+            ControlRow::new("Dlg", "C".repeat(51), "PushButton", (0, 0, 10, 10)).is_err()
+        );
+        crate::check!(ControlRow::new("Dlg", "Btn", "", (0, 0, 10, 10)).is_err());
+        crate::check!(ControlRow::new("Dlg", "Btn", "T".repeat(21), (0, 0, 10, 10)).is_err());
+        crate::check!(ControlRow::from_record(&Record::new()).is_err());
+        for bad_col in 0..3 {
+            let mut fields = vec![
+                FieldValue::String("Dlg".to_string()),
+                FieldValue::String("Btn".to_string()),
+                FieldValue::String("Text".to_string()),
+            ];
+            crate::error::slice_set(fields.as_mut(), bad_col, FieldValue::Null);
+            fields.resize(12, FieldValue::Null);
+            crate::check!(ControlRow::from_record(&Record::with_fields(fields)).is_err());
+        }
+        Ok(())
     }
 }

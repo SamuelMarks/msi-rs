@@ -115,24 +115,24 @@ fn test_wix_multi_source_cross_fragment_component_group() -> Result<()> {
     };
 
     let result_path = build_opts.execute()?;
-    assert!(result_path.exists());
+    msi::check!(result_path.exists());
 
     let pkg = Package::open(&out_msi)?;
-    assert_eq!(pkg.metadata().product_name(), "MultiSourceApp");
+    msi::check_eq!(pkg.metadata().product_name(), "MultiSourceApp");
 
     let db = pkg.database();
     let comp_records = db.get_records("Component");
-    assert!(comp_records
+    msi::check!(comp_records
         .iter()
         .any(|r| r.get(0) == Some(&FieldValue::String("CmpAppBin".to_string()))));
 
     let feat_comp_records = db.get_records("FeatureComponents");
-    assert!(feat_comp_records.iter().any(|r| {
+    msi::check!(feat_comp_records.iter().any(|r| {
         r.get(0) == Some(&FieldValue::String("MainFeature".to_string()))
             && r.get(1) == Some(&FieldValue::String("CmpAppBin".to_string()))
     }));
 
-    let _ = fs::remove_dir_all(&temp_dir);
+    drop(fs::remove_dir_all(&temp_dir));
     Ok(())
 }
 
@@ -224,7 +224,7 @@ fn test_wix_multi_fragment_component_group_merging() -> Result<()> {
     };
 
     let result_path = build_opts.execute()?;
-    assert!(result_path.exists());
+    msi::check!(result_path.exists());
 
     let pkg = Package::open(&out_msi)?;
     let db = pkg.database();
@@ -239,10 +239,10 @@ fn test_wix_multi_fragment_component_group_merging() -> Result<()> {
         r.get(0) == Some(&FieldValue::String("MainFeature".to_string()))
             && r.get(1) == Some(&FieldValue::String("CmpSvc2".to_string()))
     });
-    assert!(has_c1, "Missing CmpSvc1 in FeatureComponents");
-    assert!(has_c2, "Missing CmpSvc2 in FeatureComponents");
+    msi::check!(has_c1, "Missing CmpSvc1 in FeatureComponents");
+    msi::check!(has_c2, "Missing CmpSvc2 in FeatureComponents");
 
-    let _ = fs::remove_dir_all(&temp_dir);
+    drop(fs::remove_dir_all(&temp_dir));
     Ok(())
 }
 
@@ -310,7 +310,7 @@ fn test_wix_directory_reference_rebinding() -> Result<()> {
     };
 
     let result_path = build_opts.execute()?;
-    assert!(result_path.exists());
+    msi::check!(result_path.exists());
 
     let pkg = Package::open(&out_msi)?;
     let db = pkg.database();
@@ -320,12 +320,12 @@ fn test_wix_directory_reference_rebinding() -> Result<()> {
     let bin_dir = dirs
         .iter()
         .find(|r| r.get(0) == Some(&FieldValue::String("BINDIR".to_string())));
-    assert!(bin_dir.is_some());
+    msi::check!(bin_dir.is_some());
     if let Some(r) = bin_dir {
-        assert_eq!(r.get(1), Some(&FieldValue::String("APPDIR".to_string())));
+        msi::check_eq!(r.get(1), Some(&FieldValue::String("APPDIR".to_string())));
     }
 
-    let _ = fs::remove_dir_all(&temp_dir);
+    drop(fs::remove_dir_all(&temp_dir));
     Ok(())
 }
 
@@ -343,8 +343,8 @@ fn test_wix_long_identifier_auto_hashing_parity() -> Result<()> {
     let long_file_id =
         "FIL_very_long_file_identifier_that_exceeds_the_standard_column_length_in_database";
 
-    assert!(long_comp_id.len() > 72);
-    assert!(long_file_id.len() > 72);
+    msi::check!(long_comp_id.len() > 72);
+    msi::check!(long_file_id.len() > 72);
 
     let product_wxs = write_test_file(
         &temp_dir,
@@ -385,18 +385,18 @@ fn test_wix_long_identifier_auto_hashing_parity() -> Result<()> {
     };
 
     let result_path = build_opts.execute()?;
-    assert!(result_path.exists());
+    msi::check!(result_path.exists());
 
     let pkg = Package::open(&out_msi)?;
     let db = pkg.database();
 
     // Verify sanitized Component ID length <= 72
     let comps = db.get_records("Component");
-    assert_eq!(comps.len(), 1);
+    msi::check_eq!(comps.len(), 1);
     if let Some(r) = comps.first() {
         if let Some(FieldValue::String(id)) = r.get(0) {
-            assert!(id.len() <= 72);
-            assert!(id.starts_with(&long_comp_id[..50]));
+            msi::check!(id.len() <= 72);
+            msi::check!(id.starts_with(&long_comp_id[..50]));
         } else {
             return Err(MsiError::Validation {
                 element: "Component.Component".to_string(),
@@ -407,11 +407,11 @@ fn test_wix_long_identifier_auto_hashing_parity() -> Result<()> {
 
     // Verify sanitized File ID length <= 72
     let files = db.get_records("File");
-    assert_eq!(files.len(), 1);
+    msi::check_eq!(files.len(), 1);
     if let Some(r) = files.first() {
         if let Some(FieldValue::String(id)) = r.get(0) {
-            assert!(id.len() <= 72);
-            assert!(id.starts_with(&long_file_id[..50]));
+            msi::check!(id.len() <= 72);
+            msi::check!(id.starts_with(&long_file_id[..50]));
         } else {
             return Err(MsiError::Validation {
                 element: "File.File".to_string(),
@@ -422,12 +422,12 @@ fn test_wix_long_identifier_auto_hashing_parity() -> Result<()> {
 
     // Verify FeatureComponents contains the matching sanitized Component ID
     let fc = db.get_records("FeatureComponents");
-    assert_eq!(fc.len(), 1);
+    msi::check_eq!(fc.len(), 1);
     if let (Some(r_c), Some(r_fc)) = (comps.first(), fc.first()) {
-        assert_eq!(r_c.get(0), r_fc.get(1));
+        msi::check_eq!(r_c.get(0), r_fc.get(1));
     }
 
-    let _ = fs::remove_dir_all(&temp_dir);
+    drop(fs::remove_dir_all(&temp_dir));
     Ok(())
 }
 
@@ -472,10 +472,10 @@ fn test_wix_missing_symbol_diagnostics() -> Result<()> {
     };
 
     let result = build_opts.execute();
-    assert!(result.is_err());
+    msi::check!(result.is_err());
     if let Err(MsiError::WixLinker { message }) = result {
-        assert!(message.contains("unresolved symbol reference"));
-        assert!(message.contains("NonExistentComponentGroup"));
+        msi::check!(message.contains("unresolved symbol reference"));
+        msi::check!(message.contains("NonExistentComponentGroup"));
     } else {
         return Err(MsiError::Validation {
             element: "test_wix_missing_symbol_diagnostics".to_string(),
@@ -483,7 +483,7 @@ fn test_wix_missing_symbol_diagnostics() -> Result<()> {
         });
     }
 
-    let _ = fs::remove_dir_all(&temp_dir);
+    drop(fs::remove_dir_all(&temp_dir));
     Ok(())
 }
 
@@ -527,8 +527,8 @@ fn test_wix_mixed_wxs_and_wixobj_inputs() -> Result<()> {
         ..CandleOptions::new()
     };
     let wixobjs = candle_opts.execute()?;
-    assert_eq!(wixobjs.len(), 1);
-    let compiled_wixobj = &wixobjs[0];
+    msi::check_eq!(wixobjs.len(), 1);
+    let compiled_wixobj = msi::slice_get(&wixobjs, 0)?;
 
     // 2. Product authored in .wxs referencing NativeLibGroup from .wixobj
     let product_wxs = write_test_file(
@@ -564,37 +564,40 @@ fn test_wix_mixed_wxs_and_wixobj_inputs() -> Result<()> {
     };
 
     let result_path = build_opts.execute()?;
-    assert!(result_path.exists());
+    msi::check!(result_path.exists());
 
     let pkg = Package::open(&out_msi)?;
-    assert_eq!(pkg.metadata().product_name(), "MixedInputApp");
+    msi::check_eq!(pkg.metadata().product_name(), "MixedInputApp");
 
     let db = pkg.database();
     let comp_records = db.get_records("Component");
-    assert!(comp_records
+    msi::check!(comp_records
         .iter()
         .any(|r| r.get(0) == Some(&FieldValue::String("CmpLibSo".to_string()))));
 
-    let _ = fs::remove_dir_all(&temp_dir);
+    drop(fs::remove_dir_all(&temp_dir));
     Ok(())
 }
 
-/// Tests multi-hop cross-fragment directory attachment where subdirectories and components
-/// attach across multiple separate fragments.
+/// Writes the four `.wxs` manifests used to test multi-hop `DirectoryRef` attachment.
+///
+/// # Arguments
+///
+/// * `temp_dir` - Temporary working directory.
+///
+/// # Returns
+///
+/// Vector of written `.wxs` file paths.
 ///
 /// # Errors
 ///
-/// Returns [`msi::MsiError`] if file I/O, compilation, or verification fails.
-#[test]
-#[allow(clippy::too_many_lines)]
-fn test_wix_cross_fragment_directory_attachment_chain() -> Result<()> {
-    let temp_dir = create_test_temp_dir("dir_chain")?;
-    let bin_file = write_test_file(&temp_dir, "app.bin", "BIN_PAYLOAD")?;
-    let plug_file = write_test_file(&temp_dir, "plug.so", "PLUGIN_PAYLOAD")?;
+/// Returns [`msi::MsiError`] if writing any payload or `.wxs` file fails.
+fn write_chain_dir_fragments(temp_dir: &Path) -> Result<Vec<PathBuf>> {
+    let bin_file = write_test_file(temp_dir, "app.bin", "BIN_PAYLOAD")?;
+    let plug_file = write_test_file(temp_dir, "plug.so", "PLUGIN_PAYLOAD")?;
 
-    // Fragment A: Defines TARGETDIR -> ProgramFilesFolder -> INSTALLFOLDER
     let frag_a = write_test_file(
-        &temp_dir,
+        temp_dir,
         "FragmentA.wxs",
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
@@ -608,10 +611,8 @@ fn test_wix_cross_fragment_directory_attachment_chain() -> Result<()> {
 </Wix>
 "#,
     )?;
-
-    // Fragment B: DirectoryRef to INSTALLFOLDER, declares BINDIR with a Component
     let frag_b = write_test_file(
-        &temp_dir,
+        temp_dir,
         "FragmentB.wxs",
         &format!(
             r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -630,10 +631,8 @@ fn test_wix_cross_fragment_directory_attachment_chain() -> Result<()> {
             bin_file.display()
         ),
     )?;
-
-    // Fragment C: DirectoryRef to BINDIR (from Fragment B), declares PLUGINDIR with a Component
     let frag_c = write_test_file(
-        &temp_dir,
+        temp_dir,
         "FragmentC.wxs",
         &format!(
             r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -652,17 +651,14 @@ fn test_wix_cross_fragment_directory_attachment_chain() -> Result<()> {
             plug_file.display()
         ),
     )?;
-
-    // Product referencing components from fragments
     let product_wxs = write_test_file(
-        &temp_dir,
+        temp_dir,
         "Product.wxs",
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
   <Product Id="{11223344-5566-7788-99AA-BBCCDDEEFF00}" Name="ChainDirApp" Language="1033" Version="1.0.0" Manufacturer="Vendor" UpgradeCode="{AABBCCDD-EEFF-1122-3344-556677889900}">
     <Package Description="Chain Directory Test" />
     <Media Id="1" Cabinet="engine.cab" EmbedCab="yes" />
-
     <Feature Id="MainFeature" Title="Core" Level="1">
       <ComponentRef Id="CmpBin" />
       <ComponentRef Id="CmpPlug" />
@@ -671,42 +667,55 @@ fn test_wix_cross_fragment_directory_attachment_chain() -> Result<()> {
 </Wix>
 "#,
     )?;
+    Ok(vec![product_wxs, frag_a, frag_b, frag_c])
+}
+
+/// Tests multi-hop cross-fragment directory attachment where subdirectories and components
+/// attach across multiple separate fragments.
+///
+/// # Errors
+///
+/// Returns [`msi::MsiError`] if file I/O, compilation, or verification fails.
+#[test]
+fn test_wix_cross_fragment_directory_attachment_chain() -> Result<()> {
+    let temp_dir = create_test_temp_dir("dir_chain")?;
+    let sources = write_chain_dir_fragments(&temp_dir)?;
 
     let out_msi = temp_dir.join("ChainDirApp.msi");
     let build_opts = WixBuildOptions {
-        sources: vec![product_wxs, frag_a, frag_b, frag_c],
+        sources,
         output: Some(out_msi.clone()),
         suppress_ice: true,
         ..WixBuildOptions::new()
     };
 
     let res = build_opts.execute()?;
-    assert!(res.exists());
+    msi::check!(res.exists());
 
     let pkg = Package::open(&out_msi)?;
     let db = pkg.database();
 
     // Verify Directory table records
     let dirs = db.get_records("Directory");
-    assert!(dirs.iter().any(|r| {
+    msi::check!(dirs.iter().any(|r| {
         r.get(0) == Some(&FieldValue::String("BINDIR".to_string()))
             && r.get(1) == Some(&FieldValue::String("INSTALLFOLDER".to_string()))
     }));
-    assert!(dirs.iter().any(|r| {
+    msi::check!(dirs.iter().any(|r| {
         r.get(0) == Some(&FieldValue::String("PLUGINDIR".to_string()))
             && r.get(1) == Some(&FieldValue::String("BINDIR".to_string()))
     }));
     // Verify Component table records
     let comps = db.get_records("Component");
-    assert!(comps.iter().any(|r| {
+    msi::check!(comps.iter().any(|r| {
         r.get(0) == Some(&FieldValue::String("CmpBin".to_string()))
             && r.get(2) == Some(&FieldValue::String("BINDIR".to_string()))
     }));
-    assert!(comps.iter().any(|r| {
+    msi::check!(comps.iter().any(|r| {
         r.get(0) == Some(&FieldValue::String("CmpPlug".to_string()))
             && r.get(2) == Some(&FieldValue::String("PLUGINDIR".to_string()))
     }));
-    let _ = fs::remove_dir_all(&temp_dir);
+    drop(fs::remove_dir_all(&temp_dir));
     Ok(())
 }
 
@@ -801,21 +810,21 @@ fn test_wix_cross_fragment_feature_ref_bindings() -> Result<()> {
     };
 
     let res = build_opts.execute()?;
-    assert!(res.exists());
+    msi::check!(res.exists());
 
     let pkg = Package::open(&out_msi)?;
     let db = pkg.database();
 
     // Verify FeatureComponents contains both CmpDirect and CmpGrouped linked to MainFeature
     let fc_records = db.get_records("FeatureComponents");
-    assert!(fc_records.iter().any(|r| r.get(0)
+    msi::check!(fc_records.iter().any(|r| r.get(0)
         == Some(&FieldValue::String("MainFeature".to_string()))
         && r.get(1) == Some(&FieldValue::String("CmpDirect".to_string()))));
-    assert!(fc_records.iter().any(|r| r.get(0)
+    msi::check!(fc_records.iter().any(|r| r.get(0)
         == Some(&FieldValue::String("MainFeature".to_string()))
         && r.get(1) == Some(&FieldValue::String("CmpGrouped".to_string()))));
 
-    let _ = fs::remove_dir_all(&temp_dir);
+    drop(fs::remove_dir_all(&temp_dir));
     Ok(())
 }
 
@@ -851,7 +860,7 @@ fn test_wix_negative_undefined_symbol_references() -> Result<()> {
         ..WixBuildOptions::new()
     };
     let res1 = opts1.execute();
-    assert!(
+    msi::check!(
         matches!(res1, Err(MsiError::WixLinker { ref message }) if message.contains("unresolved symbol reference 'Directory:NonExistentParentDir'") && message.contains("line 6")),
         "Expected MsiError::WixLinker with line 6, got {res1:?}"
     );
@@ -881,7 +890,7 @@ fn test_wix_negative_undefined_symbol_references() -> Result<()> {
         ..WixBuildOptions::new()
     };
     let res2 = opts2.execute();
-    assert!(
+    msi::check!(
         matches!(res2, Err(MsiError::WixLinker { ref message }) if message.contains("unresolved symbol reference 'Component:NonExistentComponentRef'") && message.contains("line 8")),
         "Expected MsiError::WixLinker with line 8, got {res2:?}"
     );
@@ -909,12 +918,12 @@ fn test_wix_negative_undefined_symbol_references() -> Result<()> {
         ..WixBuildOptions::new()
     };
     let res3 = opts3.execute();
-    assert!(
+    msi::check!(
         matches!(res3, Err(MsiError::WixLinker { ref message }) if message.contains("unresolved symbol reference 'Feature:NonExistentFeatureRef'") && message.contains("line 7")),
         "Expected MsiError::WixLinker with line 7, got {res3:?}"
     );
 
-    let _ = fs::remove_dir_all(&temp_dir);
+    drop(fs::remove_dir_all(&temp_dir));
     Ok(())
 }
 
@@ -979,7 +988,7 @@ fn test_scrollable_text_source_file_via_light_bind_path() -> Result<()> {
         ..CandleOptions::new()
     };
     let objs = candle_opts.execute()?;
-    assert_eq!(objs.len(), 1);
+    msi::check_eq!(objs.len(), 1);
 
     // 2. Link with light WITHOUT bind_dir -> should fail with hard linker error
     let out_fail = temp_dir.join("Fail.msi");
@@ -989,7 +998,7 @@ fn test_scrollable_text_source_file_via_light_bind_path() -> Result<()> {
         suppress_ice: true,
         ..msi::wix::toolchain::LightOptions::new()
     };
-    assert!(fail_opts.execute().is_err());
+    msi::check!(fail_opts.execute().is_err());
 
     // 3. Link with light WITH -b bind_dir -> succeeds and embeds RTF
     let out_msi = temp_dir.join("ScrollBindApp.msi");
@@ -1001,23 +1010,23 @@ fn test_scrollable_text_source_file_via_light_bind_path() -> Result<()> {
         ..msi::wix::toolchain::LightOptions::new()
     };
     let linked = light_opts.execute()?;
-    assert!(linked.exists());
+    msi::check!(linked.exists());
 
     let pkg = Package::open(&out_msi)?;
     let ctrls = pkg.database().get_records("Control");
     let lic_ctrl = ctrls
         .iter()
         .find(|r| r.get(1) == Some(&FieldValue::String("LicenseText".to_string())));
-    assert!(lic_ctrl.is_some());
+    msi::check!(lic_ctrl.is_some());
     let rtf = lic_ctrl
         .and_then(|r| r.get(9))
         .map(ToString::to_string)
         .unwrap_or_default();
-    assert!(rtf.starts_with(r"{\rtf1\ansi\ansicpg1252"));
-    assert!(rtf.contains("Deferred EULA Line 1"));
-    assert!(rtf.contains(r"\u169?"));
+    msi::check!(rtf.starts_with(r"{\rtf1\ansi\ansicpg1252"));
+    msi::check!(rtf.contains("Deferred EULA Line 1"));
+    msi::check!(rtf.contains(r"\u169?"));
 
-    let _ = fs::remove_dir_all(&temp_dir);
+    drop(fs::remove_dir_all(&temp_dir));
     Ok(())
 }
 
@@ -1072,22 +1081,22 @@ fn test_scrollable_text_wix_ui_license_rtf_override() -> Result<()> {
         ..WixBuildOptions::new()
     };
     let res = build_opts.execute()?;
-    assert!(res.exists());
+    msi::check!(res.exists());
 
     let pkg = Package::open(&out_msi)?;
     let ctrls = pkg.database().get_records("Control");
     let lic_ctrl = ctrls
         .iter()
         .find(|r| r.get(1) == Some(&FieldValue::String("LicenseText".to_string())));
-    assert!(lic_ctrl.is_some());
+    msi::check!(lic_ctrl.is_some());
     let rtf = lic_ctrl
         .and_then(|r| r.get(9))
         .map(ToString::to_string)
         .unwrap_or_default();
-    assert!(rtf.starts_with(r"{\rtf1\ansi\ansicpg1252"));
-    assert!(rtf.contains("Custom EULA Override Text"));
+    msi::check!(rtf.starts_with(r"{\rtf1\ansi\ansicpg1252"));
+    msi::check!(rtf.contains("Custom EULA Override Text"));
 
-    let _ = fs::remove_dir_all(&temp_dir);
+    drop(fs::remove_dir_all(&temp_dir));
     Ok(())
 }
 
@@ -1153,50 +1162,50 @@ fn test_desktop_shortcut_creation_and_icon_stream() -> Result<()> {
         ..WixBuildOptions::new()
     };
     let res = build_opts.execute()?;
-    assert!(res.exists());
+    msi::check!(res.exists());
 
     let pkg = Package::open(&out_msi)?;
     // Verify PID_CODEPAGE == 1252 by default
-    assert_eq!(pkg.summary_info().codepage, Some(1252));
+    msi::check_eq!(pkg.summary_info().codepage, Some(1252));
 
     let db = pkg.database();
     // Verify ALLUSERS = 1 from InstallScope="perMachine"
     let props = db.get_records("Property");
-    assert!(props.iter().any(|r| {
+    msi::check!(props.iter().any(|r| {
         r.get(0) == Some(&FieldValue::String("ALLUSERS".to_string()))
             && r.get(1) == Some(&FieldValue::String("1".to_string()))
     }));
 
     // Verify Shortcut rows have 8.3|LongName syntax and collision disambiguation
     let shortcuts = db.get_records("Shortcut");
-    assert_eq!(shortcuts.len(), 2);
-    assert_eq!(
-        shortcuts[0].get(2),
+    msi::check_eq!(shortcuts.len(), 2);
+    msi::check_eq!(
+        msi::slice_get(shortcuts, 0)?.get(2),
         Some(&FieldValue::String("OPENED~1|Open edX LMS".to_string()))
     );
-    assert_eq!(
-        shortcuts[1].get(2),
+    msi::check_eq!(
+        msi::slice_get(shortcuts, 1)?.get(2),
         Some(&FieldValue::String("OPENED~2|Open edX Studio".to_string()))
     );
 
     // Verify ExecuteAction (1300) and CostFinalize (1000) in InstallUISequence
     let ui_seq = db.get_records("InstallUISequence");
-    assert!(ui_seq.iter().any(|r| {
+    msi::check!(ui_seq.iter().any(|r| {
         r.get(0) == Some(&FieldValue::String("CostFinalize".to_string()))
             && r.get(2) == Some(&FieldValue::Short(1000))
     }));
-    assert!(ui_seq.iter().any(|r| {
+    msi::check!(ui_seq.iter().any(|r| {
         r.get(0) == Some(&FieldValue::String("ExecuteAction".to_string()))
             && r.get(2) == Some(&FieldValue::Short(1300))
     }));
 
     // Verify CreateShortcuts (4500) and RemoveShortcuts (3200) in InstallExecuteSequence
     let exec_seq = db.get_records("InstallExecuteSequence");
-    assert!(exec_seq.iter().any(|r| {
+    msi::check!(exec_seq.iter().any(|r| {
         r.get(0) == Some(&FieldValue::String("CreateShortcuts".to_string()))
             && r.get(2) == Some(&FieldValue::Short(4500))
     }));
-    assert!(exec_seq.iter().any(|r| {
+    msi::check!(exec_seq.iter().any(|r| {
         r.get(0) == Some(&FieldValue::String("RemoveShortcuts".to_string()))
             && r.get(2) == Some(&FieldValue::Short(3200))
     }));
@@ -1207,8 +1216,8 @@ fn test_desktop_shortcut_creation_and_icon_stream() -> Result<()> {
     let icon_stream_name =
         msi::cfb::stream_name::encode_msi_stream_name("Icon.AppIcon.ico", false)?;
     let icon_data = cfb.read_stream(&icon_stream_name)?;
-    assert_eq!(icon_data, b"ICO_BINARY_DATA");
+    msi::check_eq!(icon_data, b"ICO_BINARY_DATA");
 
-    let _ = fs::remove_dir_all(&temp_dir);
+    drop(fs::remove_dir_all(&temp_dir));
     Ok(())
 }

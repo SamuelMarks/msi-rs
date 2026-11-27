@@ -166,33 +166,46 @@ impl StorageClsid {
             });
         }
 
-        if parts[0].len() != 8
-            || parts[1].len() != 4
-            || parts[2].len() != 4
-            || parts[3].len() != 4
-            || parts[4].len() != 12
+        if crate::error::slice_get(&parts, 0)?.len() != 8
+            || crate::error::slice_get(&parts, 1)?.len() != 4
+            || crate::error::slice_get(&parts, 2)?.len() != 4
+            || crate::error::slice_get(&parts, 3)?.len() != 4
+            || crate::error::slice_get(&parts, 4)?.len() != 12
         {
             return Err(MsiError::InvalidStorageClsid {
                 clsid: s.to_string(),
             });
         }
 
-        let d1 = u32::from_str_radix(parts[0], 16).map_err(|_| MsiError::InvalidStorageClsid {
-            clsid: s.to_string(),
-        })?;
-        let d2 = u16::from_str_radix(parts[1], 16).map_err(|_| MsiError::InvalidStorageClsid {
-            clsid: s.to_string(),
-        })?;
-        let d3 = u16::from_str_radix(parts[2], 16).map_err(|_| MsiError::InvalidStorageClsid {
-            clsid: s.to_string(),
-        })?;
+        let d1 =
+            u32::from_str_radix(parts.first().copied().unwrap_or_default(), 16).map_err(|_| {
+                MsiError::InvalidStorageClsid {
+                    clsid: s.to_string(),
+                }
+            })?;
+        let d2 =
+            u16::from_str_radix(parts.get(1).copied().unwrap_or_default(), 16).map_err(|_| {
+                MsiError::InvalidStorageClsid {
+                    clsid: s.to_string(),
+                }
+            })?;
+        let d3 =
+            u16::from_str_radix(parts.get(2).copied().unwrap_or_default(), 16).map_err(|_| {
+                MsiError::InvalidStorageClsid {
+                    clsid: s.to_string(),
+                }
+            })?;
         let d4_p1 =
-            u16::from_str_radix(parts[3], 16).map_err(|_| MsiError::InvalidStorageClsid {
-                clsid: s.to_string(),
+            u16::from_str_radix(parts.get(3).copied().unwrap_or_default(), 16).map_err(|_| {
+                MsiError::InvalidStorageClsid {
+                    clsid: s.to_string(),
+                }
             })?;
         let d4_p2 =
-            u64::from_str_radix(parts[4], 16).map_err(|_| MsiError::InvalidStorageClsid {
-                clsid: s.to_string(),
+            u64::from_str_radix(parts.get(4).copied().unwrap_or_default(), 16).map_err(|_| {
+                MsiError::InvalidStorageClsid {
+                    clsid: s.to_string(),
+                }
             })?;
 
         let mut bytes = [0u8; 16];
@@ -208,6 +221,19 @@ impl StorageClsid {
 }
 
 impl fmt::Display for StorageClsid {
+    /// Formats the `CLSID` in canonical uppercase `{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}` form.
+    ///
+    /// # Arguments
+    ///
+    /// * `f` - Destination [`fmt::Formatter`].
+    ///
+    /// # Returns
+    ///
+    /// [`fmt::Result`] indicating formatting completion.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`fmt::Error`] if writing to `f` fails.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let b = self.as_bytes();
         let d1 = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
@@ -220,12 +246,30 @@ impl fmt::Display for StorageClsid {
 }
 
 impl From<[u8; 16]> for StorageClsid {
+    /// Classifies a raw 16-byte mixed-endian `CLSID` array into a [`StorageClsid`].
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - Raw 16-byte `CLSID` value from a `CFB` directory entry.
+    ///
+    /// # Returns
+    ///
+    /// Matching [`StorageClsid`] variant.
     fn from(bytes: [u8; 16]) -> Self {
         Self::from_bytes(bytes)
     }
 }
 
 impl From<StorageClsid> for [u8; 16] {
+    /// Extracts the raw 16-byte mixed-endian `CLSID` array from `clsid`.
+    ///
+    /// # Arguments
+    ///
+    /// * `clsid` - Source [`StorageClsid`].
+    ///
+    /// # Returns
+    ///
+    /// 16-byte little/big-endian `CLSID` representation.
     fn from(clsid: StorageClsid) -> Self {
         clsid.as_bytes()
     }
@@ -709,7 +753,7 @@ impl DirectoryEntry {
     pub fn parse(bytes: &[u8], index: u32) -> Result<Self> {
         if bytes.len() < DIRECTORY_ENTRY_SIZE {
             return Err(MsiError::CfbCorrupted {
-                offset: u64::from(index) * DIRECTORY_ENTRY_SIZE as u64,
+                offset: u64::from(index).saturating_mul(DIRECTORY_ENTRY_SIZE as u64),
                 reason: format!(
                     "Directory entry byte slice too short: expected {DIRECTORY_ENTRY_SIZE}, got {}",
                     bytes.len()
@@ -718,7 +762,7 @@ impl DirectoryEntry {
         }
 
         // Name length in bytes (including null terminator) at 0x40..0x42
-        let name_byte_len = u16::from_le_bytes([bytes[64], bytes[65]]) as usize;
+        let name_byte_len = crate::error::read_u16_le(bytes, 64) as usize;
         let name = if name_byte_len == 0 {
             String::new()
         } else {
@@ -733,8 +777,14 @@ impl DirectoryEntry {
             let char_count = (name_byte_len / 2).saturating_sub(1);
             let mut u16_chars = Vec::with_capacity(char_count);
             for i in 0..char_count {
-                let offset = i * 2;
-                let ch = u16::from_le_bytes([bytes[offset], bytes[offset + 1]]);
+                let offset = i.saturating_mul(2);
+                let ch = u16::from_le_bytes([
+                    bytes.get(offset).copied().unwrap_or_default(),
+                    bytes
+                        .get(offset.saturating_add(1))
+                        .copied()
+                        .unwrap_or_default(),
+                ]);
                 u16_chars.push(ch);
             }
 
@@ -745,47 +795,39 @@ impl DirectoryEntry {
         };
 
         // Object type at 0x42
-        let object_type = ObjectType::from_u8(bytes[66])?;
+        let object_type = ObjectType::from_u8(bytes.get(66).copied().unwrap_or_default())?;
 
         // Color at 0x43
-        let color = ColorFlag::from_u8(bytes[67])?;
+        let color = ColorFlag::from_u8(bytes.get(67).copied().unwrap_or_default())?;
 
         // Sibling IDs at 0x44, 0x48, 0x4C
-        let left_sibling = StreamId::new(u32::from_le_bytes([
-            bytes[68], bytes[69], bytes[70], bytes[71],
-        ]));
-        let right_sibling = StreamId::new(u32::from_le_bytes([
-            bytes[72], bytes[73], bytes[74], bytes[75],
-        ]));
-        let child = StreamId::new(u32::from_le_bytes([
-            bytes[76], bytes[77], bytes[78], bytes[79],
-        ]));
+        let left_sibling = StreamId::new(crate::error::read_u32_le(bytes, 68));
+        let right_sibling = StreamId::new(crate::error::read_u32_le(bytes, 72));
+        let child = StreamId::new(crate::error::read_u32_le(bytes, 76));
 
         // CLSID at 0x50..0x60
         let mut clsid = [0u8; 16];
-        clsid.copy_from_slice(&bytes[80..96]);
+        clsid.copy_from_slice(bytes.get(80..96).unwrap_or_default());
 
         // State bits at 0x60..0x64
-        let state_bits = u32::from_le_bytes([bytes[96], bytes[97], bytes[98], bytes[99]]);
+        let state_bits = crate::error::read_u32_le(bytes, 96);
 
         // Creation time at 0x64..0x6C
         let mut creation_time_bytes = [0u8; 8];
-        creation_time_bytes.copy_from_slice(&bytes[100..108]);
+        creation_time_bytes.copy_from_slice(bytes.get(100..108).unwrap_or_default());
         let creation_time = u64::from_le_bytes(creation_time_bytes);
 
         // Modified time at 0x6C..0x74
         let mut modified_time_bytes = [0u8; 8];
-        modified_time_bytes.copy_from_slice(&bytes[108..116]);
+        modified_time_bytes.copy_from_slice(bytes.get(108..116).unwrap_or_default());
         let modified_time = u64::from_le_bytes(modified_time_bytes);
 
         // Starting sector at 0x74..0x78
-        let start_sector = SectorId::new(u32::from_le_bytes([
-            bytes[116], bytes[117], bytes[118], bytes[119],
-        ]));
+        let start_sector = SectorId::new(crate::error::read_u32_le(bytes, 116));
 
         // Stream size at 0x78..0x80
         let mut stream_size_bytes = [0u8; 8];
-        stream_size_bytes.copy_from_slice(&bytes[120..128]);
+        stream_size_bytes.copy_from_slice(bytes.get(120..128).unwrap_or_default());
         let stream_size = u64::from_le_bytes(stream_size_bytes);
 
         Ok(Self {
@@ -810,26 +852,33 @@ impl DirectoryEntry {
     ///
     /// A 128-byte array containing the binary directory entry.
     #[must_use]
-    #[allow(clippy::cast_possible_truncation)]
     pub fn to_bytes(&self) -> [u8; DIRECTORY_ENTRY_SIZE] {
         let mut buf = [0u8; DIRECTORY_ENTRY_SIZE];
 
         // 1. Name & Name Length
-        let utf16_units: Vec<u16> = self.name.encode_utf16().collect();
+        let utf16_units: Vec<u16> = self
+            .name
+            .encode_utf16()
+            .take(MAX_DIRECTORY_NAME_LEN)
+            .collect();
         let name_byte_len = if utf16_units.is_empty() {
-            0
+            0u16
         } else {
             // Include null terminator (+1 code unit = +2 bytes)
-            (utf16_units.len() + 1) * 2
+            u16::try_from(utf16_units.len().saturating_add(1).saturating_mul(2)).unwrap_or(64)
         };
 
-        for (i, &ch) in utf16_units.iter().enumerate().take(31) {
-            let offset = i * 2;
-            buf[offset..offset + 2].copy_from_slice(&ch.to_le_bytes());
+        for (i, &ch) in utf16_units.iter().enumerate() {
+            let offset = i.saturating_mul(2);
+            crate::error::slice_copy(
+                buf.as_mut(),
+                offset..offset.saturating_add(2),
+                &ch.to_le_bytes(),
+            );
         }
         // Null terminator is already zeroed in buf
 
-        buf[64..66].copy_from_slice(&(name_byte_len as u16).to_le_bytes());
+        buf[64..66].copy_from_slice(&name_byte_len.to_le_bytes());
 
         // 2. Object Type & Color
         buf[66] = self.object_type.as_u8();
@@ -1042,10 +1091,9 @@ mod tests {
         assert_eq!(compare_cfb_names("abc", "abd"), Ordering::Less);
         assert_eq!(compare_cfb_names("abd", "abc"), Ordering::Greater);
     }
-    #[allow(clippy::cognitive_complexity)]
-    /// Tests [`StorageClsid`] operations, parsing, formatting, and [`DirectoryEntry`] integration.
+    /// Tests [`StorageClsid`] predicates, display formatting, and [`DirectoryEntry`] integration.
     #[test]
-    fn test_storage_clsid() {
+    fn test_storage_clsid_variants() {
         assert_eq!(StorageClsid::default(), StorageClsid::Empty);
         assert!(StorageClsid::Empty.is_empty());
         assert!(!StorageClsid::Empty.is_msi_package());
@@ -1095,7 +1143,21 @@ mod tests {
             StorageClsid::MsiPatch
         );
 
-        // Parse tests
+        let from_bytes: StorageClsid = MSI_PACKAGE_STORAGE_CLSID.into();
+        assert_eq!(from_bytes, StorageClsid::MsiPackage);
+        let to_bytes: [u8; 16] = StorageClsid::MsiPackage.into();
+        assert_eq!(to_bytes, MSI_PACKAGE_STORAGE_CLSID);
+
+        let mut entry = DirectoryEntry::new("Root Entry", ObjectType::Root);
+        assert_eq!(entry.storage_clsid(), StorageClsid::Empty);
+        entry.set_storage_clsid(StorageClsid::MsiPackage);
+        assert_eq!(entry.storage_clsid(), StorageClsid::MsiPackage);
+        assert_eq!(entry.clsid(), &MSI_PACKAGE_STORAGE_CLSID);
+    }
+
+    /// Tests [`StorageClsid::parse`] valid GUID strings and malformed rejection branches.
+    #[test]
+    fn test_storage_clsid_parsing() {
         assert_eq!(
             StorageClsid::parse("{000C1084-0000-0000-C000-000000000046}"),
             Ok(StorageClsid::MsiPackage)
@@ -1109,31 +1171,21 @@ mod tests {
             Ok(StorageClsid::Empty)
         );
 
-        // Parse errors
-        assert!(StorageClsid::parse("not-a-guid").is_err());
-        assert!(StorageClsid::parse("1-2-3-4").is_err());
-        assert!(StorageClsid::parse("00000000-0000-0000-0000-00000000000Z").is_err());
-        assert!(StorageClsid::parse("0000000Z-0000-0000-0000-000000000000").is_err());
-        assert!(StorageClsid::parse("00000000-000Z-0000-0000-000000000000").is_err());
-        assert!(StorageClsid::parse("00000000-0000-000Z-0000-000000000000").is_err());
-        assert!(StorageClsid::parse("00000000-0000-0000-000Z-000000000000").is_err());
-        assert!(StorageClsid::parse("0000000-0000-0000-0000-000000000000").is_err());
-        assert!(StorageClsid::parse("00000000-000-0000-0000-000000000000").is_err());
-        assert!(StorageClsid::parse("00000000-0000-000-0000-000000000000").is_err());
-        assert!(StorageClsid::parse("00000000-0000-0000-000-000000000000").is_err());
-        assert!(StorageClsid::parse("00000000-0000-0000-0000-00000000000").is_err());
-
-        // From conversions
-        let from_bytes: StorageClsid = MSI_PACKAGE_STORAGE_CLSID.into();
-        assert_eq!(from_bytes, StorageClsid::MsiPackage);
-        let to_bytes: [u8; 16] = StorageClsid::MsiPackage.into();
-        assert_eq!(to_bytes, MSI_PACKAGE_STORAGE_CLSID);
-
-        // DirectoryEntry integration
-        let mut entry = DirectoryEntry::new("Root Entry", ObjectType::Root);
-        assert_eq!(entry.storage_clsid(), StorageClsid::Empty);
-        entry.set_storage_clsid(StorageClsid::MsiPackage);
-        assert_eq!(entry.storage_clsid(), StorageClsid::MsiPackage);
-        assert_eq!(entry.clsid(), &MSI_PACKAGE_STORAGE_CLSID);
+        for invalid in [
+            "not-a-guid",
+            "1-2-3-4",
+            "00000000-0000-0000-0000-00000000000Z",
+            "0000000Z-0000-0000-0000-000000000000",
+            "00000000-000Z-0000-0000-000000000000",
+            "00000000-0000-000Z-0000-000000000000",
+            "00000000-0000-0000-000Z-000000000000",
+            "0000000-0000-0000-0000-000000000000",
+            "00000000-000-0000-0000-000000000000",
+            "00000000-0000-000-0000-000000000000",
+            "00000000-0000-0000-000-000000000000",
+            "00000000-0000-0000-0000-00000000000",
+        ] {
+            assert!(StorageClsid::parse(invalid).is_err());
+        }
     }
 }

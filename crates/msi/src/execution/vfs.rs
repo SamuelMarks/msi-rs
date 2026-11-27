@@ -55,14 +55,7 @@ impl VolumeCostOperations for StandardCostEngine {
         #[cfg(unix)]
         {
             use rustix::fs::statvfs;
-            let stat = match statvfs(path) {
-                Ok(s) => s,
-                Err(e) => {
-                    return Err(MsiError::Io(crate::error::IoContext::from_string(format!(
-                        "statvfs failed: {e}"
-                    ))))
-                }
-            };
+            let stat = statvfs(path).map_err(|e| MsiError::from(std::io::Error::from(e)))?;
             let block_size = stat.f_frsize;
             Ok(DiskCostMetrics {
                 total_bytes: stat.f_blocks.saturating_mul(block_size),
@@ -72,7 +65,7 @@ impl VolumeCostOperations for StandardCostEngine {
 
         #[cfg(windows)]
         {
-            let _ = path;
+            std::hint::black_box(&(path));
             // Simplified fallback for testing on non-Windows host since libc/rustix doesn't map directly
             // In a real Windows build, this would call GetDiskFreeSpaceExW via windows-sys.
             Ok(DiskCostMetrics {
@@ -83,9 +76,11 @@ impl VolumeCostOperations for StandardCostEngine {
 
         #[cfg(not(any(unix, windows)))]
         {
-            Err(MsiError::Io(
-                "Disk space polling not implemented for this OS".to_string(),
-            ))
+            std::hint::black_box(&(path));
+            Err(MsiError::UnsupportedPlatform {
+                platform: std::env::consts::OS.to_string(),
+                reason: "Disk space polling not implemented for this OS".to_string(),
+            })
         }
     }
 }

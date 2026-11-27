@@ -77,8 +77,8 @@ impl PlatformProvider for LinuxProvider {
 
         if let Some(parent) = shortcut_path.parent() {
             if !parent.as_os_str().is_empty() {
-                let _ = std::fs::create_dir_all(parent);
-                let _ = std::fs::write(shortcut_path, entry.generate_desktop_file());
+                std::fs::create_dir_all(parent)?;
+                std::fs::write(shortcut_path, entry.generate_desktop_file())?;
             }
         }
 
@@ -107,20 +107,23 @@ impl PlatformProvider for LinuxProvider {
 }
 
 #[cfg(test)]
-#[allow(clippy::redundant_clone)]
+#[allow(
+    clippy::redundant_clone,
+    reason = "Separate owned value retained across multiple independent test or state mutations"
+)]
 mod tests {
     use super::*;
 
     /// Verifies XDG `.desktop` shortcut creation on `LinuxProvider`.
     #[test]
-    fn test_create_shortcut() -> Result<(), Box<dyn std::error::Error>> {
+    fn test_create_shortcut() -> crate::Result<()> {
         let provider = LinuxProvider::new();
         let temp_dir = tempfile::tempdir()?;
         let target = temp_dir.path().join("target");
         let shortcut = temp_dir.path().join("shortcut.desktop");
 
-        assert!(PlatformProvider::create_shortcut(&provider, &target, &shortcut).is_ok());
-        assert!(shortcut.exists());
+        crate::check!(PlatformProvider::create_shortcut(&provider, &target, &shortcut).is_ok());
+        crate::check!(shortcut.exists());
         Ok(())
     }
 
@@ -129,25 +132,26 @@ mod tests {
     fn test_linux_provider_defaults() -> Result<(), MsiError> {
         let provider = LinuxProvider::default().clone();
 
-        assert_eq!(format!("{provider:?}"), "LinuxProvider");
-        assert_eq!(provider.os_name(), "linux");
+        crate::check_eq!(format!("{provider:?}"), "LinuxProvider");
+        crate::check_eq!(provider.os_name(), "linux");
 
         let read_res = provider.read_registry_string(0, "", "")?;
-        assert!(read_res.is_none());
+        crate::check!(read_res.is_none());
 
         provider.write_registry_string(2, "Software/LinuxApp", "InstallDir", "/opt/app")?;
-        assert_eq!(
+        crate::check_eq!(
             provider
                 .read_registry_string(2, "Software/LinuxApp", "InstallDir")?
                 .as_deref(),
             Some("/opt/app")
         );
 
-        assert!(!provider.service_exists("nginx")?);
+        crate::check!(!provider.service_exists("nginx")?);
         provider.register_service("nginx");
-        assert!(provider.service_exists("nginx")?);
+        crate::check!(provider.service_exists("nginx")?);
 
         provider.create_shortcut(Path::new(""), Path::new(""))?;
+        provider.create_shortcut(Path::new(""), Path::new("bare.desktop"))?;
         Ok(())
     }
 
@@ -157,13 +161,13 @@ mod tests {
         let provider = LinuxProvider::new();
         let nvim = Path::new("/usr/bin/nvim");
         provider.register_file_association(".txt", "txtfile", "Text File", nvim)?;
-        assert_eq!(
+        crate::check_eq!(
             provider.read_registry_string(0, ".txt", "")?.as_deref(),
             Some("txtfile")
         );
 
         provider.register_com_class("{1234}", "InprocServer32", Path::new("/usr/lib/libcom.so"))?;
-        assert_eq!(
+        crate::check_eq!(
             provider
                 .read_registry_string(0, r"CLSID\{1234}\InprocServer32", "")?
                 .as_deref(),

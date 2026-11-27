@@ -82,7 +82,7 @@ impl XmlNode {
     /// # Arguments
     ///
     /// * `out` - Destination output buffer or writer.
-    /// * `indent` - The indent value.
+    /// * `indent` - Number of leading spaces to prepend before this element.
     fn render_xml(&self, out: &mut String, indent: usize) {
         let pad = " ".repeat(indent);
         out.push_str(&pad);
@@ -129,7 +129,7 @@ impl XmlNode {
         if !self.children.is_empty() {
             out.push('\n');
             for child in &self.children {
-                child.render_xml(out, indent + 2);
+                child.render_xml(out, indent.saturating_add(2));
             }
             out.push_str(&pad);
         }
@@ -160,7 +160,7 @@ impl XmlParser {
     pub const fn new() -> Self {
         Self
     }
-    #[allow(clippy::cognitive_complexity)]
+
     /// Parses an XML string into a root [`XmlNode`].
     ///
     /// # Arguments
@@ -174,227 +174,49 @@ impl XmlParser {
     /// # Errors
     ///
     /// Returns [`MsiError::XmlParse`] if the document is malformed or has unclosed tags.
-    #[allow(clippy::too_many_lines)]
     pub fn parse(&self, input: &str) -> Result<XmlNode> {
         let mut chars = input.char_indices().peekable();
-        let mut line = 1;
-        let mut col = 1;
+        let mut line = 1_usize;
+        let mut col = 1_usize;
         let mut stack: Vec<XmlNode> = Vec::new();
         let mut root: Option<XmlNode> = None;
 
         while let Some(&(i, ch)) = chars.peek() {
             if ch == '\n' {
-                line += 1;
+                line = line.saturating_add(1);
                 col = 1;
-                let _ = chars.next();
+                chars.next();
                 continue;
             }
 
             if ch == '<' {
                 let start_col = col;
                 let start_line = line;
-                let _ = chars.next();
-                col += 1;
+                chars.next();
+                col = col.saturating_add(1);
 
-                // Check for comment <!--
-                if input[i..].starts_with("<!--") {
-                    // Skip characters until -->
-                    while let Some((_, c)) = chars.next() {
-                        if c == '\n' {
-                            line += 1;
-                            col = 1;
-                        } else {
-                            col += 1;
-                        }
-                        if let Some(&(next_i, _)) = chars.peek() {
-                            if input[next_i..].starts_with("-->") {
-                                let _ = chars.next(); // -
-                                let _ = chars.next(); // -
-                                let _ = chars.next(); // >
-                                col += 3;
-                                break;
-                            }
-                        }
-                    }
+                if Self::consume_special_markup(
+                    input, i, &mut chars, &mut line, &mut col, &mut stack,
+                ) {
                     continue;
                 }
 
-                // Check for CDATA <![CDATA[
-                if input[i..].starts_with("<![CDATA[") {
-                    // Skip "<![CDATA[" (note '<' was already consumed at line 191)
-                    for _ in 0..8 {
-                        let _ = chars.next();
-                    }
-                    col += 8;
-                    let mut cdata_text = String::new();
-                    while let Some(&(next_i, c)) = chars.peek() {
-                        if input[next_i..].starts_with("]]>") {
-                            let _ = chars.next(); // ]
-                            let _ = chars.next(); // ]
-                            let _ = chars.next(); // >
-                            col += 3;
-                            break;
-                        }
-                        cdata_text.push(c);
-                        let _ = chars.next();
-                        if c == '\n' {
-                            line += 1;
-                            col = 1;
-                        } else {
-                            col += 1;
-                        }
-                    }
-                    if let Some(top) = stack.last_mut() {
-                        top.text.push_str(&cdata_text);
-                    }
-                    continue;
-                }
-
-                // Check for XML declaration <?xml or processing instruction <?
-                if input[i..].starts_with("<?") {
-                    while let Some((_, c)) = chars.next() {
-                        if c == '\n' {
-                            line += 1;
-                            col = 1;
-                        } else {
-                            col += 1;
-                        }
-                        if let Some(&(next_i, _)) = chars.peek() {
-                            if input[next_i..].starts_with("?>") {
-                                let _ = chars.next();
-                                let _ = chars.next();
-                                col += 2;
-                                break;
-                            }
-                        }
-                    }
-                    continue;
-                }
-
-                // Check for closing tag </tag>
                 if let Some(&(_, '/')) = chars.peek() {
-                    let _ = chars.next(); // consume '/'
-                    col += 1;
-                    let mut close_tag = String::new();
-                    let mut closed = false;
-                    while let Some(&(_, c)) = chars.peek() {
-                        let _ = chars.next();
-                        col += 1;
-                        if c == '>' {
-                            closed = true;
-                            break;
-                        }
-                        if !c.is_whitespace() {
-                            close_tag.push(c);
-                        }
-                    }
-
-                    if !closed {
-                        return Err(MsiError::XmlParse {
-                            line: start_line,
-                            column: start_col,
-                            message: format!("unclosed closing tag '</{close_tag}'"),
-                        });
-                    }
-
-                    if let Some(top) = stack.pop() {
-                        if top.tag != close_tag {
-                            return Err(MsiError::XmlParse {
-                                line: start_line,
-                                column: start_col,
-                                message: format!(
-                                    "mismatched closing tag '</{close_tag}>', expected '</{}>'",
-                                    top.tag
-                                ),
-                            });
-                        }
-                        if let Some(parent) = stack.last_mut() {
-                            parent.children.push(top);
-                        } else {
-                            root = Some(top);
-                        }
-                    } else {
-                        return Err(MsiError::XmlParse {
-                            line: start_line,
-                            column: start_col,
-                            message: format!("unexpected closing tag '</{close_tag}>'"),
-                        });
-                    }
+                    Self::consume_closing_tag(
+                        &mut chars, start_line, start_col, &mut col, &mut stack, &mut root,
+                    )?;
                     continue;
                 }
 
-                // Opening tag <tag attr="val"... > or <tag ... />
-                let mut tag_content = String::new();
-                let mut self_closing = false;
-
-                while let Some(&(_, c)) = chars.peek() {
-                    let _ = chars.next();
-                    col += 1;
-                    if c == '\n' {
-                        line += 1;
-                        col = 1;
-                    }
-
-                    if c == '>' {
-                        if tag_content.ends_with('/') {
-                            self_closing = true;
-                            let _ = tag_content.pop();
-                        }
-                        break;
-                    }
-                    tag_content.push(c);
-                }
-
-                let (tag_name, attributes) = self.parse_tag_content(&tag_content)?;
-                let node = XmlNode {
-                    tag: tag_name,
-                    attributes,
-                    children: Vec::new(),
-                    text: String::new(),
-                    line: start_line,
-                    column: start_col,
-                };
-
-                if self_closing {
-                    if let Some(parent) = stack.last_mut() {
-                        parent.children.push(node);
-                    } else if root.is_none() {
-                        root = Some(node);
-                    }
-                } else {
-                    stack.push(node);
-                }
+                self.consume_opening_tag(
+                    &mut chars, start_line, start_col, &mut line, &mut col, &mut stack, &mut root,
+                )?;
             } else {
-                // Text content
-                let mut text_content = String::new();
-                while let Some(&(_, c)) = chars.peek() {
-                    if c == '<' {
-                        break;
-                    }
-                    let _ = chars.next();
-                    if c == '\n' {
-                        line += 1;
-                        col = 1;
-                    } else {
-                        col += 1;
-                    }
-                    text_content.push(c);
-                }
-                let clean_text = text_content.trim();
-                if !clean_text.is_empty() {
-                    let unescaped = self.unescape_xml(clean_text);
-                    if let Some(top) = stack.last_mut() {
-                        if !top.text.is_empty() {
-                            top.text.push(' ');
-                        }
-                        top.text.push_str(&unescaped);
-                    }
-                }
+                self.consume_text_node(&mut chars, &mut line, &mut col, &mut stack);
             }
         }
 
-        if !stack.is_empty() {
-            let unclosed = &stack[stack.len() - 1];
+        if let Some(unclosed) = stack.last() {
             return Err(MsiError::XmlParse {
                 line: unclosed.line,
                 column: unclosed.column,
@@ -409,6 +231,284 @@ impl XmlParser {
         })
     }
 
+    /// Consumes XML comments (`<!--...-->`), `<![CDATA[...]]>`, or processing instructions (`<?...?>`).
+    ///
+    /// # Arguments
+    ///
+    /// * `input` - Full source XML slice.
+    /// * `i` - Byte index of the opening `<`.
+    /// * `chars` - Peekable `(byte_index, char)` iterator positioned after `<`.
+    /// * `line` - Mutable 1-based line counter.
+    /// * `col` - Mutable 1-based column counter.
+    /// * `stack` - Active open element stack receiving CDATA text.
+    ///
+    /// # Returns
+    ///
+    /// `true` if special markup was recognized and consumed, `false` otherwise.
+    fn consume_special_markup(
+        input: &str,
+        i: usize,
+        chars: &mut std::iter::Peekable<std::str::CharIndices<'_>>,
+        line: &mut usize,
+        col: &mut usize,
+        stack: &mut [XmlNode],
+    ) -> bool {
+        if input[i..].starts_with("<!--") {
+            while let Some((_, c)) = chars.next() {
+                if c == '\n' {
+                    *line = (*line).saturating_add(1);
+                    *col = 1;
+                } else {
+                    *col = (*col).saturating_add(1);
+                }
+                if let Some(&(next_i, _)) = chars.peek() {
+                    if input[next_i..].starts_with("-->") {
+                        chars.next();
+                        chars.next();
+                        chars.next();
+                        *col = (*col).saturating_add(3);
+                        break;
+                    }
+                }
+            }
+            return true;
+        }
+
+        if input[i..].starts_with("<![CDATA[") {
+            for _ in 0..8 {
+                chars.next();
+            }
+            *col = (*col).saturating_add(8);
+            let mut cdata_text = String::new();
+            while let Some(&(next_i, c)) = chars.peek() {
+                if input[next_i..].starts_with("]]>") {
+                    chars.next();
+                    chars.next();
+                    chars.next();
+                    *col = (*col).saturating_add(3);
+                    break;
+                }
+                cdata_text.push(c);
+                chars.next();
+                if c == '\n' {
+                    *line = (*line).saturating_add(1);
+                    *col = 1;
+                } else {
+                    *col = (*col).saturating_add(1);
+                }
+            }
+            if let Some(top) = stack.last_mut() {
+                top.text.push_str(&cdata_text);
+            }
+            return true;
+        }
+
+        if input[i..].starts_with("<?") {
+            while let Some((_, c)) = chars.next() {
+                if c == '\n' {
+                    *line = (*line).saturating_add(1);
+                    *col = 1;
+                } else {
+                    *col = (*col).saturating_add(1);
+                }
+                if let Some(&(next_i, _)) = chars.peek() {
+                    if input[next_i..].starts_with("?>") {
+                        chars.next();
+                        chars.next();
+                        *col = (*col).saturating_add(2);
+                        break;
+                    }
+                }
+            }
+            return true;
+        }
+
+        false
+    }
+
+    /// Consumes a closing `</tag>` element and pops the matching node onto its parent or `root`.
+    ///
+    /// # Arguments
+    ///
+    /// * `chars` - Peekable character iterator positioned at `/`.
+    /// * `start_line` - 1-based line of `<`.
+    /// * `start_col` - 1-based column of `<`.
+    /// * `col` - Mutable 1-based column counter.
+    /// * `stack` - Active open element stack.
+    /// * `root` - Output root element slot.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MsiError::XmlParse`] on unclosed, mismatched, or unexpected closing tags.
+    fn consume_closing_tag(
+        chars: &mut std::iter::Peekable<std::str::CharIndices<'_>>,
+        start_line: usize,
+        start_col: usize,
+        col: &mut usize,
+        stack: &mut Vec<XmlNode>,
+        root: &mut Option<XmlNode>,
+    ) -> Result<()> {
+        chars.next();
+        *col = (*col).saturating_add(1);
+        let mut close_tag = String::new();
+        let mut closed = false;
+        while let Some(&(_, c)) = chars.peek() {
+            chars.next();
+            *col = (*col).saturating_add(1);
+            if c == '>' {
+                closed = true;
+                break;
+            }
+            if !c.is_whitespace() {
+                close_tag.push(c);
+            }
+        }
+
+        if !closed {
+            return Err(MsiError::XmlParse {
+                line: start_line,
+                column: start_col,
+                message: format!("unclosed closing tag '</{close_tag}'"),
+            });
+        }
+
+        let Some(top) = stack.pop() else {
+            return Err(MsiError::XmlParse {
+                line: start_line,
+                column: start_col,
+                message: format!("unexpected closing tag '</{close_tag}>'"),
+            });
+        };
+        if top.tag != close_tag {
+            return Err(MsiError::XmlParse {
+                line: start_line,
+                column: start_col,
+                message: format!(
+                    "mismatched closing tag '</{close_tag}>', expected '</{}>'",
+                    top.tag
+                ),
+            });
+        }
+        if let Some(parent) = stack.last_mut() {
+            parent.children.push(top);
+        } else {
+            *root = Some(top);
+        }
+        Ok(())
+    }
+
+    /// Consumes an opening `<tag ...>` or self-closing `<tag ... />` element.
+    ///
+    /// # Arguments
+    ///
+    /// * `chars` - Peekable character iterator positioned at the tag name.
+    /// * `start_line` - 1-based line of `<`.
+    /// * `start_col` - 1-based column of `<`.
+    /// * `line` - Mutable 1-based line counter.
+    /// * `col` - Mutable 1-based column counter.
+    /// * `stack` - Active open element stack.
+    /// * `root` - Output root element slot.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MsiError::XmlParse`] if parsing tag name or attributes fails.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Function signature mirrors multi-column MSI table schema or Win32/C-ABI export contract"
+    )]
+    fn consume_opening_tag(
+        &self,
+        chars: &mut std::iter::Peekable<std::str::CharIndices<'_>>,
+        start_line: usize,
+        start_col: usize,
+        line: &mut usize,
+        col: &mut usize,
+        stack: &mut Vec<XmlNode>,
+        root: &mut Option<XmlNode>,
+    ) -> Result<()> {
+        let mut tag_content = String::new();
+        let mut self_closing = false;
+
+        while let Some(&(_, c)) = chars.peek() {
+            chars.next();
+            *col = (*col).saturating_add(1);
+            if c == '\n' {
+                *line = (*line).saturating_add(1);
+                *col = 1;
+            }
+            if c == '>' {
+                if tag_content.ends_with('/') {
+                    self_closing = true;
+                    tag_content.pop();
+                }
+                break;
+            }
+            tag_content.push(c);
+        }
+
+        let (tag_name, attributes) = self.parse_tag_content(&tag_content)?;
+        let node = XmlNode {
+            tag: tag_name,
+            attributes,
+            children: Vec::new(),
+            text: String::new(),
+            line: start_line,
+            column: start_col,
+        };
+
+        if self_closing {
+            if let Some(parent) = stack.last_mut() {
+                parent.children.push(node);
+            } else if root.is_none() {
+                *root = Some(node);
+            }
+        } else {
+            stack.push(node);
+        }
+        Ok(())
+    }
+
+    /// Consumes character data up to the next `<` and appends unescaped text onto the current element.
+    ///
+    /// # Arguments
+    ///
+    /// * `chars` - Peekable character iterator positioned at text content.
+    /// * `line` - Mutable 1-based line counter.
+    /// * `col` - Mutable 1-based column counter.
+    /// * `stack` - Active open element stack.
+    fn consume_text_node(
+        &self,
+        chars: &mut std::iter::Peekable<std::str::CharIndices<'_>>,
+        line: &mut usize,
+        col: &mut usize,
+        stack: &mut [XmlNode],
+    ) {
+        let mut text_content = String::new();
+        while let Some(&(_, c)) = chars.peek() {
+            if c == '<' {
+                break;
+            }
+            chars.next();
+            if c == '\n' {
+                *line = (*line).saturating_add(1);
+                *col = 1;
+            } else {
+                *col = (*col).saturating_add(1);
+            }
+            text_content.push(c);
+        }
+        let clean_text = text_content.trim();
+        if !clean_text.is_empty() {
+            let unescaped = self.unescape_xml(clean_text);
+            if let Some(top) = stack.last_mut() {
+                if !top.text.is_empty() {
+                    top.text.push(' ');
+                }
+                top.text.push_str(&unescaped);
+            }
+        }
+    }
+
     /// Parses element tag name and key-value attributes from raw tag header text.
     ///
     /// # Arguments
@@ -417,7 +517,7 @@ impl XmlParser {
     ///
     /// # Returns
     ///
-    /// `Ok((String)` on success, or an error if the operation fails.
+    /// Parsed `(tag_name, attributes)` pair, or [`MsiError::XmlParse`] if the element header is empty.
     fn parse_tag_content(&self, content: &str) -> Result<(String, HashMap<String, String>)> {
         let trimmed = content.trim_start();
         let mut parts = trimmed.split_whitespace();
@@ -438,8 +538,10 @@ impl XmlParser {
 
         while cursor < bytes.len() {
             // Skip whitespace
-            while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
-                cursor += 1;
+            while cursor < bytes.len()
+                && crate::error::slice_get(bytes, cursor)?.is_ascii_whitespace()
+            {
+                cursor = cursor.saturating_add(1);
             }
             if cursor >= bytes.len() {
                 break;
@@ -448,12 +550,12 @@ impl XmlParser {
             // Find attribute key up to '='
             let key_start = cursor;
             while cursor < bytes.len()
-                && bytes[cursor] != b'='
-                && !bytes[cursor].is_ascii_whitespace()
+                && bytes.get(cursor).copied().unwrap_or_default() != b'='
+                && !crate::error::slice_get(bytes, cursor)?.is_ascii_whitespace()
             {
-                cursor += 1;
+                cursor = cursor.saturating_add(1);
             }
-            let key = std::str::from_utf8(&bytes[key_start..cursor])
+            let key = std::str::from_utf8(bytes.get(key_start..cursor).unwrap_or_default())
                 .unwrap_or("")
                 .trim();
             if key.is_empty() {
@@ -461,29 +563,39 @@ impl XmlParser {
             }
 
             // Skip whitespace up to '='
-            while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
-                cursor += 1;
+            while cursor < bytes.len()
+                && crate::error::slice_get(bytes, cursor)?.is_ascii_whitespace()
+            {
+                cursor = cursor.saturating_add(1);
             }
-            if cursor < bytes.len() && bytes[cursor] == b'=' {
-                cursor += 1;
+            if cursor < bytes.len() && bytes.get(cursor).copied().unwrap_or_default() == b'=' {
+                cursor = cursor.saturating_add(1);
             }
 
             // Skip whitespace up to quote
-            while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
-                cursor += 1;
+            while cursor < bytes.len()
+                && crate::error::slice_get(bytes, cursor)?.is_ascii_whitespace()
+            {
+                cursor = cursor.saturating_add(1);
             }
 
-            if cursor < bytes.len() && (bytes[cursor] == b'"' || bytes[cursor] == b'\'') {
-                let quote = bytes[cursor];
-                cursor += 1;
+            if cursor < bytes.len()
+                && (bytes.get(cursor).copied().unwrap_or_default() == b'"'
+                    || bytes.get(cursor).copied().unwrap_or_default() == b'\'')
+            {
+                let quote = bytes.get(cursor).copied().unwrap_or_default();
+                cursor = cursor.saturating_add(1);
                 let val_start = cursor;
-                while cursor < bytes.len() && bytes[cursor] != quote {
-                    cursor += 1;
+                while cursor < bytes.len()
+                    && bytes.get(cursor).copied().unwrap_or_default() != quote
+                {
+                    cursor = cursor.saturating_add(1);
                 }
-                let val = std::str::from_utf8(&bytes[val_start..cursor]).unwrap_or("");
+                let val = std::str::from_utf8(bytes.get(val_start..cursor).unwrap_or_default())
+                    .unwrap_or("");
                 attributes.insert(key.to_string(), self.unescape_xml(val));
                 if cursor < bytes.len() {
-                    cursor += 1;
+                    cursor = cursor.saturating_add(1);
                 }
             }
         }
@@ -499,8 +611,11 @@ impl XmlParser {
     ///
     /// # Returns
     ///
-    /// The resolved or formatted string value.
-    #[allow(clippy::unused_self)]
+    /// String with standard XML character and named entities decoded into literal characters.
+    #[allow(
+        clippy::unused_self,
+        reason = "Method receiver retained for API consistency and cross-platform dispatch"
+    )]
     fn unescape_xml(&self, val: &str) -> String {
         val.replace("&#13;", "\r")
             .replace("&#10;", "\n")
@@ -700,7 +815,7 @@ Outside text after root
 
         // Unclosed CDATA reaches end of chars iterator
         let xml_unclosed_cdata = "<Doc><![CDATA[unclosed text";
-        let _ = parser.parse(xml_unclosed_cdata);
+        drop(parser.parse(xml_unclosed_cdata));
     }
 
     /// Tests node query methods on non-existent elements and trait implementations.
@@ -721,7 +836,6 @@ Outside text after root
         assert_eq!(node.children_with_tag("missing").count(), 0);
 
         // Traits: Clone, PartialEq, Debug
-        #[allow(clippy::redundant_clone)]
         let cloned_node = node.clone();
         assert_eq!(node, cloned_node);
         assert!(format!("{node:?}").contains("XmlNode"), "format check");

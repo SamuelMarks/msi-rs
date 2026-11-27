@@ -143,7 +143,7 @@ impl CustomActionCompiler {
             "CustomAction",
             Record::with_fields(vec![
                 FieldValue::String(action_id.to_string()),
-                #[allow(clippy::cast_possible_wrap)]
+                #[allow(clippy::cast_possible_wrap, reason = "Unsigned protocol or binary format width intentionally reinterpreted as signed integer")]
                 FieldValue::Long(action_type as i32),
                 FieldValue::String(binary_id),
                 FieldValue::String(entry_point.to_string()),
@@ -166,12 +166,11 @@ mod tests {
 
         let temp_dir =
             std::env::temp_dir().join(format!("msi_cli_test_ca_compiler_{}", std::process::id()));
-        let _ = fs::create_dir_all(&temp_dir);
+        drop(fs::create_dir_all(&temp_dir));
 
         let compiler = CustomActionCompiler::new(&temp_dir);
-        #[allow(clippy::redundant_clone)]
         let compiler_clone = compiler.clone();
-        let _ = format!("{compiler:?}");
+        drop(format!("{compiler:?}"));
         assert_eq!(compiler.source_dir, temp_dir);
         assert_eq!(compiler_clone.source_dir, temp_dir);
 
@@ -186,13 +185,16 @@ mod tests {
 
         // Test with mock cargo script in PATH to verify success paths and target dir discovery
         let bin_dir = temp_dir.join("bin");
-        let _ = fs::create_dir_all(&bin_dir);
+        drop(fs::create_dir_all(&bin_dir));
         let mock_cargo = bin_dir.join("cargo");
 
         // Script 1: successful cargo build emitting a .dll
         let script = "#!/bin/sh\nmkdir -p target/debug target/release\ntouch target/debug/libaction.dll target/release/libaction.dll\nexit 0\n";
-        let _ = fs::write(&mock_cargo, script);
-        let _ = fs::set_permissions(&mock_cargo, fs::Permissions::from_mode(0o755));
+        drop(fs::write(&mock_cargo, script));
+        drop(fs::set_permissions(
+            &mock_cargo,
+            fs::Permissions::from_mode(0o755),
+        ));
 
         let orig_path = std::env::var("PATH").unwrap_or_default();
         std::env::set_var("PATH", format!("{}:{}", bin_dir.display(), orig_path));
@@ -204,13 +206,13 @@ mod tests {
 
         // Script 2: cargo build success but target dir does not exist (failed to read target dir)
         let script_no_dir = "#!/bin/sh\nrm -rf target/debug\nexit 0\n";
-        let _ = fs::write(&mock_cargo, script_no_dir);
+        drop(fs::write(&mock_cargo, script_no_dir));
         let res_no_dir = compiler.compile(false);
         assert!(res_no_dir.is_err());
 
         // Script 3: cargo build success but no .dll in output dir
         let script_no_dll = "#!/bin/sh\nmkdir -p target/debug\nrm -f target/debug/*.dll\ntouch target/debug/libaction.txt\nexit 0\n";
-        let _ = fs::write(&mock_cargo, script_no_dll);
+        drop(fs::write(&mock_cargo, script_no_dll));
         let res_no_dll = compiler.compile(false);
         assert!(res_no_dll.is_err());
 
@@ -226,7 +228,7 @@ mod tests {
         let mut db = LinkedDatabase::default();
 
         let dummy_dll = temp_dir.join("dummy.dll");
-        let _ = fs::write(&dummy_dll, b"dummy data");
+        drop(fs::write(&dummy_dll, b"dummy data"));
 
         let res_inject = compiler.inject(&mut db, "MyAction", &dummy_dll, "MyEntryPoint", 1);
         assert!(res_inject.is_ok());
@@ -234,7 +236,7 @@ mod tests {
         let custom_actions = db.get_records("CustomAction");
         assert_eq!(custom_actions.len(), 1);
         assert_eq!(
-            custom_actions[0].get(0),
+            custom_actions.first().cloned().unwrap_or_default().get(0),
             Some(&FieldValue::String("MyAction".to_string()))
         );
 
@@ -243,6 +245,6 @@ mod tests {
         let res_missing = compiler.inject(&mut db, "MyAction", &missing_dll, "MyEntryPoint", 1);
         assert!(res_missing.is_err());
 
-        let _ = fs::remove_dir_all(&temp_dir);
+        drop(fs::remove_dir_all(&temp_dir));
     }
 }

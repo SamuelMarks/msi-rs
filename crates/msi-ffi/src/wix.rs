@@ -2,7 +2,7 @@
 //!
 //! Compiles `WiX` XML source (`.wxs`) into installable Windows Installer (`.msi`) packages.
 
-use crate::error::{c_str_to_opt_str, c_str_to_str, ffi_boundary, map_msi_error, MSI_SUCCESS};
+use crate::error::{c_str_to_opt_str, c_str_to_str, ffi_boundary, MSI_SUCCESS};
 use msi::database::tables::core::PropertyRow;
 use msi::database::tables::record::FieldValue;
 use msi::database::tables::types::PropertyName;
@@ -12,6 +12,60 @@ use msi::wix::preprocessor::PreprocessorContext;
 use msi::Architecture;
 use std::ffi::c_char;
 use std::fs;
+
+/// Compiles `WiX` XML source text into an `.msi` file targeting an optional processor architecture.
+///
+/// # Arguments
+///
+/// * `source` - Raw `WiX` XML source string (`.wxs`).
+/// * `out_path` - Target output `.msi` file path on disk.
+/// * `arch_opt` - Optional target architecture token (`"x86"`, `"x64"`, `"arm"`, `"arm64"`, `"ia64"`, `"neutral"`).
+///
+/// # Returns
+///
+/// `Ok(())` when compilation, linking, and saving succeed.
+///
+/// # Errors
+///
+/// Returns [`msi::MsiError`] on invalid architecture, XML compilation failure, linker failure, or disk I/O failure.
+fn compile_wix_source_impl(
+    source: &str,
+    out_path: &str,
+    arch_opt: Option<&str>,
+) -> msi::Result<()> {
+    let mut ctx = PreprocessorContext::new();
+    let parsed_arch = match arch_opt {
+        Some(a) if !a.trim().is_empty() => Some(Architecture::parse(a)?),
+        _ => None,
+    };
+    if let Some(target_arch) = parsed_arch {
+        ctx.set_build_arch(target_arch);
+        ctx.define_var("sys.BUILDARCH", target_arch.as_wix_str());
+        ctx.define_var("arch", target_arch.as_wix_str());
+    }
+
+    let obj = msi::wix::compile_wix(source, &mut ctx)?;
+
+    let mut linker = Linker::new();
+    linker.add_object(obj);
+    let mut db = linker.link()?;
+
+    if let Some(target_arch) = parsed_arch {
+        let canonical = target_arch.as_wix_str().to_string();
+        let props = db.tables.entry("Property".to_string()).or_default();
+        props.retain(|r| r.get(0) != Some(&FieldValue::String("ProductPlatform".to_string())));
+        let row = PropertyRow {
+            property: PropertyName::from_static("ProductPlatform"),
+            value: canonical,
+        };
+        db.add_record("Property", row.to_record());
+    }
+
+    let cabs = linker.take_embedded_cabinets();
+    let package = Package::from_database(db, cabs);
+    package.save(out_path)?;
+    Ok(())
+}
 
 /// Compiles a `WiX` XML source string directly to an `.msi` file.
 ///
@@ -34,6 +88,7 @@ pub unsafe extern "C" fn msi_compile_wix_source(
     wxs_content: *const c_char,
     output_msi_path: *const c_char,
 ) -> i32 {
+    // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
     unsafe { msi_compile_wix_source_with_arch(wxs_content, output_msi_path, std::ptr::null()) }
 }
 
@@ -61,54 +116,13 @@ pub unsafe extern "C" fn msi_compile_wix_source_with_arch(
     output_msi_path: *const c_char,
     arch: *const c_char,
 ) -> i32 {
+    // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
     unsafe {
         ffi_boundary(|| {
             let source = c_str_to_str(wxs_content, "wxs_content")?;
             let out_path = c_str_to_str(output_msi_path, "output_msi_path")?;
             let arch_opt = c_str_to_opt_str(arch, "arch")?;
-
-            let mut ctx = PreprocessorContext::new();
-            let parsed_arch = match arch_opt {
-                Some(a) if !a.trim().is_empty() => {
-                    Some(Architecture::parse(a).map_err(|e| (map_msi_error(&e), e.to_string()))?)
-                }
-                _ => None,
-            };
-            if let Some(target_arch) = parsed_arch {
-                ctx.set_build_arch(target_arch);
-                ctx.define_var("sys.BUILDARCH", target_arch.as_wix_str());
-                ctx.define_var("arch", target_arch.as_wix_str());
-            }
-
-            let obj = msi::wix::compile_wix(source, &mut ctx)
-                .map_err(|e| (map_msi_error(&e), e.to_string()))?;
-
-            let mut linker = Linker::new();
-            linker.add_object(obj);
-            let mut db = linker
-                .link()
-                .map_err(|e| (map_msi_error(&e), e.to_string()))?;
-
-            if let Some(target_arch) = parsed_arch {
-                let canonical = target_arch.as_wix_str().to_string();
-                let props = db.tables.entry("Property".to_string()).or_default();
-                props.retain(|r| {
-                    r.get(0) != Some(&FieldValue::String("ProductPlatform".to_string()))
-                });
-                let row = PropertyRow {
-                    property: PropertyName::from_static("ProductPlatform"),
-                    value: canonical,
-                };
-                db.add_record("Property", row.to_record());
-            }
-
-            let cabs = linker.take_embedded_cabinets();
-            let package = Package::from_database(db, cabs);
-
-            package
-                .save(out_path)
-                .map_err(|e| (map_msi_error(&e), e.to_string()))?;
-
+            compile_wix_source_impl(source, out_path, arch_opt)?;
             Ok(MSI_SUCCESS)
         })
     }
@@ -135,6 +149,7 @@ pub unsafe extern "C" fn msi_compile_wix_file(
     wxs_path: *const c_char,
     output_msi_path: *const c_char,
 ) -> i32 {
+    // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
     unsafe { msi_compile_wix_file_with_arch(wxs_path, output_msi_path, std::ptr::null()) }
 }
 
@@ -162,31 +177,21 @@ pub unsafe extern "C" fn msi_compile_wix_file_with_arch(
     output_msi_path: *const c_char,
     arch: *const c_char,
 ) -> i32 {
+    // SAFETY: Pointer validity, alignment, and buffer bounds are verified by the caller/checks above.
     unsafe {
         ffi_boundary(|| {
             let in_path = c_str_to_str(wxs_path, "wxs_path")?;
-            let source = fs::read_to_string(in_path).map_err(|e| {
-                (
-                    map_msi_error(&msi::MsiError::Io(msi::error::IoContext::from_string(
-                        e.to_string(),
-                    ))),
-                    format!("Failed reading WiX source file '{in_path}'"),
-                )
-            })?;
-
-            let source_c = std::ffi::CString::new(source).map_err(|e| {
-                (
-                    crate::error::MSI_ERROR_INVALID_ARGUMENT,
-                    format!("WiX source contains interior null: {e}"),
-                )
-            })?;
-
-            let res = msi_compile_wix_source_with_arch(source_c.as_ptr(), output_msi_path, arch);
-            if res == MSI_SUCCESS {
-                Ok(MSI_SUCCESS)
-            } else {
-                Err((res, "WiX source compilation failed".to_string()))
+            let out_path = c_str_to_str(output_msi_path, "output_msi_path")?;
+            let arch_opt = c_str_to_opt_str(arch, "arch")?;
+            let source = fs::read_to_string(in_path)?;
+            if source.contains('\0') {
+                return Err(msi::MsiError::InvalidArgument {
+                    argument: "wxs_path".to_string(),
+                    reason: "WiX source contains interior NUL byte".to_string(),
+                });
             }
+            compile_wix_source_impl(&source, out_path, arch_opt)?;
+            Ok(MSI_SUCCESS)
         })
     }
 }
@@ -202,9 +207,9 @@ mod tests {
     fn test_wix_null_checks() {
         let valid_wxs = CString::new("<Wix />").unwrap_or_default();
         let temp_dir = std::env::temp_dir().join("msi_ffi_wix_null_test");
-        let _ = fs::create_dir_all(&temp_dir);
+        drop(fs::create_dir_all(&temp_dir));
         let temp_wxs = temp_dir.join("null_test.wxs");
-        let _ = fs::write(&temp_wxs, "<Wix />");
+        drop(fs::write(&temp_wxs, "<Wix />"));
         let temp_wxs_c = CString::new(temp_wxs.to_str().unwrap_or("")).unwrap_or_default();
 
         // SAFETY: Passing null pointers to C-ABI functions to verify null safety error handling.
@@ -233,9 +238,25 @@ mod tests {
                 ),
                 MSI_ERROR_INVALID_ARGUMENT
             );
+            assert_eq!(
+                msi_compile_wix_file_with_arch(
+                    temp_wxs_c.as_ptr(),
+                    temp_wxs_c.as_ptr(),
+                    c"\xFF".as_ptr(),
+                ),
+                MSI_ERROR_INVALID_ARGUMENT
+            );
+            assert_ne!(
+                msi_compile_wix_source_with_arch(
+                    valid_wxs.as_ptr(),
+                    temp_wxs_c.as_ptr(),
+                    c"   ".as_ptr(),
+                ),
+                MSI_SUCCESS
+            );
         }
 
-        let _ = fs::remove_dir_all(temp_dir);
+        drop(fs::remove_dir_all(temp_dir));
     }
 
     #[test]
@@ -256,11 +277,11 @@ mod tests {
 </Wix>
 "#;
         let temp_dir = std::env::temp_dir().join("msi_ffi_wix_test_end_to_end");
-        let _ = fs::create_dir_all(&temp_dir);
+        drop(fs::create_dir_all(&temp_dir));
         let out_msi1 = temp_dir.join("wix1.msi");
         let out_msi2 = temp_dir.join("wix2.msi");
         let in_wxs = temp_dir.join("input.wxs");
-        let _ = fs::write(&in_wxs, wxs);
+        drop(fs::write(&in_wxs, wxs));
 
         let wxs_c = CString::new(wxs).unwrap_or_default();
         let out1_c = CString::new(out_msi1.to_str().unwrap_or("")).unwrap_or_default();
@@ -322,13 +343,13 @@ mod tests {
             );
         }
 
-        let _ = fs::remove_dir_all(temp_dir);
+        drop(fs::remove_dir_all(temp_dir));
     }
 
     #[test]
     fn test_compile_wix_invalid_source_and_save_failure() {
         let temp_dir = std::env::temp_dir().join("msi_ffi_wix_test_failures");
-        let _ = fs::create_dir_all(&temp_dir);
+        drop(fs::create_dir_all(&temp_dir));
         let out_msi = temp_dir.join("wix_fail.msi");
         let out_c = CString::new(out_msi.to_str().unwrap_or("")).unwrap_or_default();
 
@@ -393,13 +414,13 @@ mod tests {
             assert!(module_out_msi.exists());
         }
 
-        let _ = fs::remove_dir_all(temp_dir);
+        drop(fs::remove_dir_all(temp_dir));
     }
 
     #[test]
     fn test_compile_wix_file_errors() {
         let temp_dir = std::env::temp_dir().join("msi_ffi_wix_file_errors");
-        let _ = fs::create_dir_all(&temp_dir);
+        drop(fs::create_dir_all(&temp_dir));
         let out_msi = temp_dir.join("wix_file_fail.msi");
         let out_c = CString::new(out_msi.to_str().unwrap_or("")).unwrap_or_default();
 
@@ -414,7 +435,7 @@ mod tests {
 
         // 2. Input file with interior null bytes
         let null_file = temp_dir.join("null_content.wxs");
-        let _ = fs::write(&null_file, b"<Wix>\0</Wix>");
+        drop(fs::write(&null_file, b"<Wix>\0</Wix>"));
         let null_file_c = CString::new(null_file.to_str().unwrap_or("")).unwrap_or_default();
         // SAFETY: Valid C string pointing to a file that contains null bytes.
         unsafe {
@@ -424,7 +445,7 @@ mod tests {
 
         // 3. Input file with invalid WiX content (compilation failure propagation)
         let invalid_content_file = temp_dir.join("invalid_syntax.wxs");
-        let _ = fs::write(&invalid_content_file, b"<Wix>broken XML");
+        drop(fs::write(&invalid_content_file, b"<Wix>broken XML"));
         let invalid_file_c =
             CString::new(invalid_content_file.to_str().unwrap_or("")).unwrap_or_default();
         // SAFETY: Valid C string pointing to a file with invalid XML syntax.
@@ -433,6 +454,6 @@ mod tests {
             assert_ne!(res, MSI_SUCCESS);
         }
 
-        let _ = fs::remove_dir_all(temp_dir);
+        drop(fs::remove_dir_all(temp_dir));
     }
 }

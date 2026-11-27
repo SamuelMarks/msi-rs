@@ -43,7 +43,7 @@ pub fn format_record(template: &str, record: &Record, context: &FormatContext) -
 ///
 /// # Arguments
 ///
-/// * `template` - The template value.
+/// * `template` - MSI formatted template string containing `[Property]`, `[#FileKey]`, or `[$Comp]` tokens.
 /// * `context` - Active property and condition evaluation context.
 ///
 /// # Returns
@@ -99,7 +99,7 @@ fn parse_until(
 
             // Check if it closes
             let mut ahead2 = chars.clone();
-            let mut depth = 1;
+            let mut depth = 1_usize;
             let mut closes = false;
             while let Some(ac) = ahead2.next() {
                 if ac == '[' {
@@ -111,9 +111,9 @@ fn parse_until(
                         ahead2.next();
                         continue;
                     }
-                    depth += 1;
+                    depth = depth.saturating_add(1);
                 } else if ac == ']' {
-                    depth -= 1;
+                    depth = depth.saturating_sub(1);
                     if depth == 0 {
                         closes = true;
                         break;
@@ -139,9 +139,9 @@ fn parse_until(
             let mut closes = false;
             for ac in ahead {
                 if ac == '{' {
-                    depth += 1;
+                    depth = depth.saturating_add(1);
                 } else if ac == '}' {
-                    depth -= 1;
+                    depth = depth.saturating_sub(1);
                     if depth == 0 {
                         closes = true;
                         break;
@@ -155,7 +155,7 @@ fn parse_until(
             }
             // Advance chars past the closing '}'
             for _ in 0..=body.chars().count() {
-                let _ = chars.next();
+                chars.next();
             }
             if body.contains('[') {
                 let stripped = strip_bracket_tokens(&body);
@@ -184,9 +184,9 @@ fn strip_bracket_tokens(s: &str) -> String {
     let mut depth = 0usize;
     for ch in s.chars() {
         if ch == '[' {
-            depth += 1;
+            depth = depth.saturating_add(1);
         } else if ch == ']' && depth > 0 {
-            depth -= 1;
+            depth = depth.saturating_sub(1);
         } else if depth == 0 {
             out.push(ch);
         }
@@ -488,6 +488,10 @@ mod tests {
         assert_eq!(
             format_record("Nested {{inner} [MyProp]}", &rec, &ctx),
             Ok("Nested {inner} PropValue".to_string())
+        );
+        assert_eq!(
+            format_record("Unmatched close {] [MyProp]}", &rec, &ctx),
+            Ok("Unmatched close ] PropValue".to_string())
         );
     }
 }

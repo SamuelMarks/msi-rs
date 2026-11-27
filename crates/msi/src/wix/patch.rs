@@ -165,10 +165,10 @@ impl CPackWiXPatch {
     ///
     /// Number of successfully injected fragments.
     pub fn apply_to_ast(&self, root: &mut XmlNode) -> usize {
-        let mut count = 0;
+        let mut count = 0_usize;
         for frag in &self.fragments {
             if Self::inject_fragment(root, frag) {
-                count += 1;
+                count = count.saturating_add(1);
             }
         }
         count
@@ -179,11 +179,11 @@ impl CPackWiXPatch {
     /// # Arguments
     ///
     /// * `node` - Parsed XML element node being compiled.
-    /// * `frag` - The frag value.
+    /// * `frag` - `CPackWiXFragment` patch specification to apply when `node` matches.
     ///
     /// # Returns
     ///
-    /// `true` if the check succeeds or state matches, `false` otherwise.
+    /// `true` when `frag` matched `node` or one of its descendants and was injected.
     fn inject_fragment(node: &mut XmlNode, frag: &CPackWiXFragment) -> bool {
         let is_match = match frag.id.as_str() {
             "#PRODUCT" => node.tag == "Product" || node.tag == "Package",
@@ -400,7 +400,6 @@ impl PatchCreation {
     /// # Errors
     ///
     /// Returns [`MsiError::WixCompiler`] if required elements or attributes are missing.
-    #[allow(clippy::too_many_lines)]
     pub fn from_xml_node(root: &XmlNode) -> Result<Self> {
         if root.tag != "PatchCreation" && root.tag != "Patch" {
             return Err(MsiError::WixCompiler {
@@ -409,156 +408,135 @@ impl PatchCreation {
             });
         }
 
-        let id = root.attribute("Id").map_or("Patch", |s| s).to_string();
-
+        let id = root.attribute("Id").unwrap_or("Patch").to_string();
         let clean_working_folder = root
             .attribute("CleanWorkingFolder")
             .is_none_or(|v| v.eq_ignore_ascii_case("yes") || v.eq_ignore_ascii_case("true"));
-
         let output_path = root.attribute("OutputPath").map(ToString::to_string);
-
         let whole_files_only = root
             .attribute("WholeFilesOnly")
             .is_some_and(|v| v.eq_ignore_ascii_case("yes") || v.eq_ignore_ascii_case("true"));
 
-        let mut patch_information = None;
-        let mut patch_metadata = None;
-        let mut families = Vec::new();
-        let mut target_product_codes = Vec::new();
-        let mut target_images = Vec::new();
-        let mut upgrade_images = Vec::new();
-
-        for child in &root.children {
-            match child.tag.as_str() {
-                "PatchInformation" => {
-                    patch_information = Some(PatchInformation {
-                        title: child.attribute("Title").map(ToString::to_string),
-                        subject: child.attribute("Subject").map(ToString::to_string),
-                        author: child.attribute("Author").map(ToString::to_string),
-                        keywords: child.attribute("Keywords").map(ToString::to_string),
-                        comments: child.attribute("Comments").map(ToString::to_string),
-                        summary_codepage: child
-                            .attribute("SummaryCodepage")
-                            .and_then(|v| v.parse().ok()),
-                    });
-                }
-                "PatchMetadata" => {
-                    patch_metadata = Some(PatchMetadata {
-                        allow_removal: child.attribute("AllowRemoval").is_none_or(|v| {
-                            v.eq_ignore_ascii_case("yes") || v.eq_ignore_ascii_case("true")
-                        }),
-                        classification: child.attribute("Classification").map(ToString::to_string),
-                        description: child.attribute("Description").map(ToString::to_string),
-                        display_name: child.attribute("DisplayName").map(ToString::to_string),
-                        more_info_url: child.attribute("MoreInfoURL").map(ToString::to_string),
-                        target_product_name: child
-                            .attribute("TargetProductName")
-                            .map(ToString::to_string),
-                    });
-                }
-                "Family" => {
-                    let name = child
-                        .attribute("Name")
-                        .map_or("DefaultFamily", |s| s)
-                        .to_string();
-                    let disk_id = child
-                        .attribute("DiskId")
-                        .and_then(|v| v.parse().ok())
-                        .unwrap_or(2);
-                    let media_src_prop = child.attribute("MediaSrcProp").map(ToString::to_string);
-                    let sequence_start = child
-                        .attribute("SequenceStart")
-                        .and_then(|v| v.parse().ok())
-                        .unwrap_or(1000);
-
-                    families.push(PatchFamily {
-                        name,
-                        disk_id,
-                        media_src_prop,
-                        sequence_start,
-                    });
-                }
-                "TargetProductCode" | "TargetProductCodes" => {
-                    if let Some(code) = child.attribute("Id") {
-                        target_product_codes.push(code.to_string());
-                    } else if !child.text.is_empty() {
-                        for code in child.text.split(';') {
-                            let trimmed = code.trim();
-                            if !trimmed.is_empty() {
-                                target_product_codes.push(trimmed.to_string());
-                            }
-                        }
-                    }
-                }
-                "TargetImage" => {
-                    let img_id = child
-                        .attribute("Id")
-                        .map_or("TargetImage", |s| s)
-                        .to_string();
-                    let source_file = child.attribute("SourceFile").map_or("", |s| s).to_string();
-                    let order = child
-                        .attribute("Order")
-                        .and_then(|v| v.parse().ok())
-                        .unwrap_or(1);
-                    let validation = child.attribute("Validation").map(ToString::to_string);
-
-                    let mut symbol_paths = Vec::new();
-                    for sub in &child.children {
-                        if sub.tag == "SymbolPath" {
-                            if let Some(p) = sub.attribute("Path") {
-                                symbol_paths.push(p.to_string());
-                            }
-                        }
-                    }
-
-                    target_images.push(TargetImage {
-                        id: img_id,
-                        source_file,
-                        order,
-                        validation,
-                        symbol_paths,
-                    });
-                }
-                "UpgradeImage" => {
-                    let up_id = child
-                        .attribute("Id")
-                        .map_or("UpgradeImage", |s| s)
-                        .to_string();
-                    let source_file = child.attribute("SourceFile").map_or("", |s| s).to_string();
-                    let family = child.attribute("Family").map_or("", |s| s).to_string();
-
-                    let mut target_refs = Vec::new();
-                    for sub in &child.children {
-                        if sub.tag == "TargetImageRef" || sub.tag == "TargetImage" {
-                            if let Some(t_id) = sub.attribute("Id") {
-                                target_refs.push(t_id.to_string());
-                            }
-                        }
-                    }
-
-                    upgrade_images.push(UpgradeImage {
-                        id: up_id,
-                        source_file,
-                        family,
-                        target_images: target_refs,
-                    });
-                }
-                _ => {}
-            }
-        }
-
-        Ok(Self {
+        let mut patch = Self {
             id,
             clean_working_folder,
             output_path,
             whole_files_only,
-            patch_information,
-            patch_metadata,
-            families,
-            target_product_codes,
-            target_images,
-            upgrade_images,
-        })
+            patch_information: None,
+            patch_metadata: None,
+            families: Vec::new(),
+            target_product_codes: Vec::new(),
+            target_images: Vec::new(),
+            upgrade_images: Vec::new(),
+        };
+
+        for child in &root.children {
+            patch.apply_child_node(child);
+        }
+
+        Ok(patch)
+    }
+
+    /// Parses one `<PatchCreation>` child element into `self`.
+    ///
+    /// # Arguments
+    ///
+    /// * `child` - Child XML element under `<PatchCreation>` or `<Patch>`.
+    fn apply_child_node(&mut self, child: &XmlNode) {
+        match child.tag.as_str() {
+            "PatchInformation" => {
+                self.patch_information = Some(PatchInformation {
+                    title: child.attribute("Title").map(ToString::to_string),
+                    subject: child.attribute("Subject").map(ToString::to_string),
+                    author: child.attribute("Author").map(ToString::to_string),
+                    keywords: child.attribute("Keywords").map(ToString::to_string),
+                    comments: child.attribute("Comments").map(ToString::to_string),
+                    summary_codepage: child
+                        .attribute("SummaryCodepage")
+                        .and_then(|v| v.parse().ok()),
+                });
+            }
+            "PatchMetadata" => {
+                self.patch_metadata = Some(PatchMetadata {
+                    allow_removal: child.attribute("AllowRemoval").is_none_or(|v| {
+                        v.eq_ignore_ascii_case("yes") || v.eq_ignore_ascii_case("true")
+                    }),
+                    classification: child.attribute("Classification").map(ToString::to_string),
+                    description: child.attribute("Description").map(ToString::to_string),
+                    display_name: child.attribute("DisplayName").map(ToString::to_string),
+                    more_info_url: child.attribute("MoreInfoURL").map(ToString::to_string),
+                    target_product_name: child
+                        .attribute("TargetProductName")
+                        .map(ToString::to_string),
+                });
+            }
+            "Family" => {
+                self.families.push(PatchFamily {
+                    name: child
+                        .attribute("Name")
+                        .unwrap_or("DefaultFamily")
+                        .to_string(),
+                    disk_id: child
+                        .attribute("DiskId")
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(2),
+                    media_src_prop: child.attribute("MediaSrcProp").map(ToString::to_string),
+                    sequence_start: child
+                        .attribute("SequenceStart")
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(1000),
+                });
+            }
+            "TargetProductCode" | "TargetProductCodes" => {
+                if let Some(code) = child.attribute("Id") {
+                    self.target_product_codes.push(code.to_string());
+                } else if !child.text.is_empty() {
+                    for code in child.text.split(';') {
+                        let trimmed = code.trim();
+                        if !trimmed.is_empty() {
+                            self.target_product_codes.push(trimmed.to_string());
+                        }
+                    }
+                }
+            }
+            "TargetImage" => {
+                let mut symbol_paths = Vec::new();
+                for sub in &child.children {
+                    if sub.tag == "SymbolPath" {
+                        if let Some(p) = sub.attribute("Path") {
+                            symbol_paths.push(p.to_string());
+                        }
+                    }
+                }
+                self.target_images.push(TargetImage {
+                    id: child.attribute("Id").unwrap_or("TargetImage").to_string(),
+                    source_file: child.attribute("SourceFile").unwrap_or("").to_string(),
+                    order: child
+                        .attribute("Order")
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(1),
+                    validation: child.attribute("Validation").map(ToString::to_string),
+                    symbol_paths,
+                });
+            }
+            "UpgradeImage" => {
+                let mut target_refs = Vec::new();
+                for sub in &child.children {
+                    if sub.tag == "TargetImageRef" || sub.tag == "TargetImage" {
+                        if let Some(t_id) = sub.attribute("Id") {
+                            target_refs.push(t_id.to_string());
+                        }
+                    }
+                }
+                self.upgrade_images.push(UpgradeImage {
+                    id: child.attribute("Id").unwrap_or("UpgradeImage").to_string(),
+                    source_file: child.attribute("SourceFile").unwrap_or("").to_string(),
+                    family: child.attribute("Family").unwrap_or("").to_string(),
+                    target_images: target_refs,
+                });
+            }
+            _ => {}
+        }
     }
 }
 
@@ -631,9 +609,13 @@ impl BinaryDelta {
 
         let mut baseline_index: HashMap<u64, Vec<usize>> = HashMap::new();
         if baseline.len() >= MIN_MATCH {
-            for i in 0..=baseline.len() - MIN_MATCH {
+            for i in 0..=baseline.len().saturating_sub(MIN_MATCH) {
                 let mut chunk = [0u8; 8];
-                chunk.copy_from_slice(&baseline[i..i + MIN_MATCH]);
+                chunk.copy_from_slice(
+                    baseline
+                        .get(i..i.saturating_add(MIN_MATCH))
+                        .unwrap_or_default(),
+                );
                 let key = u64::from_le_bytes(chunk);
                 baseline_index.entry(key).or_default().push(i);
             }
@@ -645,19 +627,30 @@ impl BinaryDelta {
         while pos < updated.len() {
             let mut best_match: Option<(usize, usize)> = None;
 
-            if pos + MIN_MATCH <= updated.len() {
+            if pos.saturating_add(MIN_MATCH) <= updated.len() {
                 let mut chunk = [0u8; 8];
-                chunk.copy_from_slice(&updated[pos..pos + MIN_MATCH]);
+                chunk.copy_from_slice(
+                    updated
+                        .get(pos..pos.saturating_add(MIN_MATCH))
+                        .unwrap_or_default(),
+                );
                 let key = u64::from_le_bytes(chunk);
 
                 if let Some(candidates) = baseline_index.get(&key) {
                     for &cand_offset in candidates {
                         let mut match_len = MIN_MATCH;
-                        while pos + match_len < updated.len()
-                            && cand_offset + match_len < baseline.len()
-                            && updated[pos + match_len] == baseline[cand_offset + match_len]
+                        while pos.saturating_add(match_len) < updated.len()
+                            && cand_offset.saturating_add(match_len) < baseline.len()
+                            && updated
+                                .get(pos.saturating_add(match_len))
+                                .copied()
+                                .unwrap_or_default()
+                                == baseline
+                                    .get(cand_offset.saturating_add(match_len))
+                                    .copied()
+                                    .unwrap_or_default()
                         {
-                            match_len += 1;
+                            match_len = match_len.saturating_add(1);
                         }
                         if best_match.as_ref().is_none_or(|(_, bl)| match_len > *bl) {
                             best_match = Some((cand_offset, match_len));
@@ -673,10 +666,10 @@ impl BinaryDelta {
                     });
                 }
                 instructions.push(BinaryDeltaInstruction::Copy { offset, length });
-                pos += length;
+                pos = pos.saturating_add(length);
             } else {
-                pending_insert.push(updated[pos]);
-                pos += 1;
+                pending_insert.push(updated.get(pos).copied().unwrap_or_default());
+                pos = pos.saturating_add(1);
             }
         }
 
@@ -727,7 +720,7 @@ impl BinaryDelta {
                             ),
                         });
                     }
-                    output.extend_from_slice(&baseline[*offset..end]);
+                    output.extend_from_slice(baseline.get(*offset..end).unwrap_or_default());
                 }
                 BinaryDeltaInstruction::Insert { data } => {
                     output.extend_from_slice(data);
@@ -743,7 +736,10 @@ impl BinaryDelta {
     ///
     /// Byte vector of serialized delta instructions.
     #[must_use]
-    #[allow(clippy::cast_possible_truncation)]
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "Bounded binary format or domain value fits within target integer width"
+    )]
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut buf = Vec::new();
         buf.extend_from_slice(Self::MAGIC);
@@ -781,9 +777,12 @@ impl BinaryDelta {
     /// # Errors
     ///
     /// Returns [`MsiError::InvalidArgument`] if payload is corrupt or magic header is invalid.
-    #[allow(clippy::cast_possible_truncation)]
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "Bounded binary format or domain value fits within target integer width"
+    )]
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
-        if bytes.len() < 9 + 8 + 8 + 4 || &bytes[0..9] != Self::MAGIC {
+        if bytes.len() < 9 + 8 + 8 + 4 || bytes.get(0..9).unwrap_or_default() != Self::MAGIC {
             return Err(MsiError::InvalidArgument {
                 argument: "bytes".to_string(),
                 reason: "invalid or truncated MSPDELTA binary stream".to_string(),
@@ -791,37 +790,37 @@ impl BinaryDelta {
         }
 
         let mut arr64 = [0u8; 8];
-        arr64.copy_from_slice(&bytes[9..17]);
+        arr64.copy_from_slice(bytes.get(9..17).unwrap_or_default());
         let baseline_size = u64::from_le_bytes(arr64) as usize;
-        arr64.copy_from_slice(&bytes[17..25]);
+        arr64.copy_from_slice(bytes.get(17..25).unwrap_or_default());
         let updated_size = u64::from_le_bytes(arr64) as usize;
         let mut arr32 = [0u8; 4];
-        arr32.copy_from_slice(&bytes[25..29]);
+        arr32.copy_from_slice(bytes.get(25..29).unwrap_or_default());
         let instr_count = u32::from_le_bytes(arr32) as usize;
         let mut cursor = 29;
 
         let read_u64 = |c: &mut usize| -> Result<u64> {
-            if *c + 8 > bytes.len() {
+            if (*c).saturating_add(8) > bytes.len() {
                 return Err(MsiError::InvalidArgument {
                     argument: "bytes".to_string(),
                     reason: "unexpected EOF reading u64".to_string(),
                 });
             }
             let mut arr = [0u8; 8];
-            arr.copy_from_slice(&bytes[*c..*c + 8]);
-            *c += 8;
+            arr.copy_from_slice(bytes.get(*c..(*c).saturating_add(8)).unwrap_or_default());
+            *c = (*c).saturating_add(8);
             Ok(u64::from_le_bytes(arr))
         };
         let read_u32 = |c: &mut usize| -> Result<u32> {
-            if *c + 4 > bytes.len() {
+            if (*c).saturating_add(4) > bytes.len() {
                 return Err(MsiError::InvalidArgument {
                     argument: "bytes".to_string(),
                     reason: "unexpected EOF reading u32".to_string(),
                 });
             }
             let mut arr = [0u8; 4];
-            arr.copy_from_slice(&bytes[*c..*c + 4]);
-            *c += 4;
+            arr.copy_from_slice(bytes.get(*c..(*c).saturating_add(4)).unwrap_or_default());
+            *c = (*c).saturating_add(4);
             Ok(u32::from_le_bytes(arr))
         };
 
@@ -833,8 +832,8 @@ impl BinaryDelta {
                     reason: "unexpected EOF reading instruction opcode".to_string(),
                 });
             }
-            let opcode = bytes[cursor];
-            cursor += 1;
+            let opcode = bytes.get(cursor).copied().unwrap_or_default();
+            cursor = cursor.saturating_add(1);
             match opcode {
                 1 => {
                     let offset = read_u64(&mut cursor)? as usize;
@@ -843,14 +842,17 @@ impl BinaryDelta {
                 }
                 2 => {
                     let len = read_u32(&mut cursor)? as usize;
-                    if cursor + len > bytes.len() {
+                    if cursor.saturating_add(len) > bytes.len() {
                         return Err(MsiError::InvalidArgument {
                             argument: "bytes".to_string(),
                             reason: "unexpected EOF reading insert payload".to_string(),
                         });
                     }
-                    let data = bytes[cursor..cursor + len].to_vec();
-                    cursor += len;
+                    let data = bytes
+                        .get(cursor..cursor.saturating_add(len))
+                        .unwrap_or_default()
+                        .to_vec();
+                    cursor = cursor.saturating_add(len);
                     instructions.push(BinaryDeltaInstruction::Insert { data });
                 }
                 other => {
@@ -1086,7 +1088,7 @@ impl PatchPackageBuilder {
         };
 
         let summary_bytes = summary_info.to_bytes();
-        let _ = cfb_writer.add_stream("\u{0005}SummaryInformation", &summary_bytes);
+        cfb_writer.add_stream("\u{0005}SummaryInformation", &summary_bytes)?;
 
         // 2. Embed Transforms
         for (prod, name, data) in &self.transforms {
@@ -1163,9 +1165,15 @@ mod tests {
     ///
     /// # Returns
     ///
-    /// Computed `CPackWiXPatch` value.
-    #[allow(clippy::manual_unwrap_or_default)]
-    #[allow(clippy::option_if_let_else)]
+    /// Unwrapped [`CPackWiXPatch`] on `Ok`, or [`CPackWiXPatch::default()`] on `Err`.
+    #[allow(
+        clippy::manual_unwrap_or_default,
+        reason = "Explicit match arm documents fallback value semantics clearly"
+    )]
+    #[allow(
+        clippy::option_if_let_else,
+        reason = "Explicit match/if-let control flow is clearer than nested map_or_else closures"
+    )]
     fn extract_patch_or_default(res: Result<CPackWiXPatch>) -> CPackWiXPatch {
         match res {
             Ok(p) => p,
@@ -1181,9 +1189,15 @@ mod tests {
     ///
     /// # Returns
     ///
-    /// Computed `XmlNode` value.
-    #[allow(clippy::manual_unwrap_or_default)]
-    #[allow(clippy::option_if_let_else)]
+    /// Unwrapped [`XmlNode`] on `Ok`, or [`XmlNode::default()`] on `Err`.
+    #[allow(
+        clippy::manual_unwrap_or_default,
+        reason = "Explicit match arm documents fallback value semantics clearly"
+    )]
+    #[allow(
+        clippy::option_if_let_else,
+        reason = "Explicit match/if-let control flow is clearer than nested map_or_else closures"
+    )]
     fn extract_node_or_default(res: Result<XmlNode>) -> XmlNode {
         match res {
             Ok(n) => n,
@@ -1224,12 +1238,11 @@ mod tests {
 "##;
         let patch = extract_patch_or_default(CPackWiXPatch::parse(patch_xml));
         assert_eq!(patch.fragments.len(), 3);
-        assert_eq!(patch.fragments[0].id, "#PRODUCT");
-        assert_eq!(patch.fragments[1].id, "#PRODUCTFEATURE");
-        assert_eq!(patch.fragments[2].id, "MyComp");
+        let ids: Vec<&str> = patch.fragments.iter().map(|v| v.id.as_str()).collect();
+        assert_eq!(ids, vec!["#PRODUCT", "#PRODUCTFEATURE", "MyComp"]);
         assert_eq!(
-            patch.fragments[2].attributes,
-            vec![("Transitive".to_string(), "yes".to_string())]
+            patch.fragments.get(2).map(|v| &v.attributes),
+            Some(&vec![("Transitive".to_string(), "yes".to_string())])
         );
 
         let wxs = r#"
@@ -1254,26 +1267,39 @@ mod tests {
         assert_eq!(applied, 3);
 
         // Verify #PRODUCT injected property
-        let prod = &ast.children[0];
+        let prod = ast.children.first().cloned().unwrap_or_default();
         assert_eq!(prod.tag, "Product");
-        let injected_prop = &prod.children[3];
+        let injected_prop = prod.children.get(3).cloned().unwrap_or_default();
         assert_eq!(injected_prop.tag, "Property");
         assert_eq!(injected_prop.attribute("Id"), Some("PATCHED_PROP"));
         assert_eq!(injected_prop.attribute("Value"), Some("123"));
 
         // Verify MyComp received Transitive attribute and CreateFolder child
-        let target_dir = &prod.children[1];
+        let target_dir = prod.children.get(1).cloned().unwrap_or_default();
         assert_eq!(target_dir.tag, "Directory");
-        let comp = &target_dir.children[0];
+        let comp = target_dir.children.first().cloned().unwrap_or_default();
         assert_eq!(comp.tag, "Component");
         assert_eq!(comp.attribute("Transitive"), Some("yes"));
-        assert_eq!(comp.children[1].tag, "CreateFolder");
+        assert_eq!(
+            comp.children.get(1).map(|v| v.tag.as_str()),
+            Some("CreateFolder")
+        );
 
         // Verify #PRODUCTFEATURE injected ComponentRef
-        let feat = &prod.children[2];
+        let feat = prod.children.get(2).cloned().unwrap_or_default();
         assert_eq!(feat.tag, "Feature");
-        assert_eq!(feat.children[1].tag, "ComponentRef");
-        assert_eq!(feat.children[1].attribute("Id"), Some("ExtraComponent"));
+        assert_eq!(
+            feat.children.get(1).map(|v| v.tag.as_str()),
+            Some("ComponentRef")
+        );
+        assert_eq!(
+            feat.children
+                .get(1)
+                .cloned()
+                .unwrap_or_default()
+                .attribute("Id"),
+            Some("ExtraComponent")
+        );
 
         // Also verify #PRODUCT fragment injects into <Package> root (WiX v4 style)
         let mut pkg_ast = XmlNode {
@@ -1356,8 +1382,20 @@ mod tests {
         assert_eq!(
             patch_res.as_ref().map(|patch| {
                 let applied = patch.apply_to_ast(&mut root);
-                let name = root.children[0].attribute("Name").map(ToString::to_string);
-                let child_count = root.children[0].children.len();
+                let name = root
+                    .children
+                    .first()
+                    .cloned()
+                    .unwrap_or_default()
+                    .attribute("Name")
+                    .map(ToString::to_string);
+                let child_count = root
+                    .children
+                    .first()
+                    .cloned()
+                    .unwrap_or_default()
+                    .children
+                    .len();
                 (applied, name, child_count)
             }),
             Ok((1, Some("UpdatedName".to_string()), 1))
@@ -1445,21 +1483,124 @@ mod tests {
 
         // EntireCompToDelete and EntireCompToRemove should have been removed from root
         assert_eq!(root.children.len(), 1);
-        let comp = &root.children[0];
+        let comp = root.children.first().cloned().unwrap_or_default();
         assert_eq!(comp.attribute("Id"), Some("TargetComp"));
 
         // In TargetComp, FileToDelete, RegistryKey, and Shortcut should have been removed,
         // FileToKeep should remain, and NewFile should have been added
         assert_eq!(comp.children.len(), 2);
-        assert_eq!(comp.children[0].attribute("Id"), Some("FileToKeep"));
-        assert_eq!(comp.children[1].attribute("Id"), Some("NewFile"));
+        assert_eq!(
+            comp.children
+                .first()
+                .cloned()
+                .unwrap_or_default()
+                .attribute("Id"),
+            Some("FileToKeep")
+        );
+        assert_eq!(
+            comp.children
+                .get(1)
+                .cloned()
+                .unwrap_or_default()
+                .attribute("Id"),
+            Some("NewFile")
+        );
+    }
+
+    /// Exercises `BinaryDelta` roundtrips and `PatchPackageBuilder` `.msp` assembly for `baseline`/`updated`.
+    fn assert_binary_delta_and_msp_builder(baseline: &[u8], updated: &[u8]) {
+        let delta = BinaryDelta::compress(baseline, updated);
+        assert_eq!(delta.baseline_size, baseline.len());
+        assert_eq!(delta.updated_size, updated.len());
+        assert_ne!(delta.instructions.len(), 0);
+        assert_eq!(delta.apply(baseline).as_deref(), Ok(updated));
+
+        let deserialized = BinaryDelta::from_bytes(&delta.to_bytes());
+        assert_eq!(deserialized.as_ref(), Ok(&delta));
+        assert_eq!(
+            deserialized.as_ref().map(|d| d.apply(baseline)),
+            Ok(Ok(updated.to_vec()))
+        );
+
+        assert_eq!(
+            BinaryDelta::compress(baseline, &[])
+                .apply(baseline)
+                .as_deref(),
+            Ok([].as_slice())
+        );
+        assert_eq!(
+            BinaryDelta::compress(&[], updated).apply(&[]).as_deref(),
+            Ok(updated)
+        );
+        assert_eq!(
+            BinaryDelta::compress(baseline, baseline)
+                .apply(baseline)
+                .as_deref(),
+            Ok(baseline)
+        );
+
+        assert!(BinaryDelta::from_bytes(&[]).is_err());
+        assert!(BinaryDelta::from_bytes(b"BADMAGIC\0").is_err());
+        let out_of_bounds = BinaryDelta {
+            baseline_size: 10,
+            updated_size: 10,
+            instructions: vec![BinaryDeltaInstruction::Copy {
+                offset: 5,
+                length: 10,
+            }],
+        };
+        assert!(out_of_bounds.apply(&[0u8; 10]).is_err());
+
+        let mut builder = PatchPackageBuilder::new("{99999999-9999-9999-9999-999999999999}")
+            .set_information(PatchInformation {
+                title: Some("Patch Title".to_string()),
+                author: Some("Author Name".to_string()),
+                keywords: Some("Patch,Update".to_string()),
+                comments: Some("Patch Comments".to_string()),
+                ..PatchInformation::default()
+            })
+            .set_metadata(PatchMetadata {
+                display_name: Some("Display Patch".to_string()),
+                description: Some("Meta Desc".to_string()),
+                ..PatchMetadata::default()
+            })
+            .add_target_product_code("{11111111-1111-1111-1111-111111111111}")
+            .add_transform(
+                "{11111111-1111-1111-1111-111111111111}",
+                "Transform1",
+                b"MockTransformData".to_vec(),
+            )
+            .add_certificate("VendorA", b"CertDataBytes".to_vec());
+
+        builder.add_file_delta("File1", baseline, updated);
+        builder.add_file_raw("File2", b"RawFileDataContent".to_vec());
+
+        let msp_bytes = builder.clone().build().unwrap_or_default();
+        assert_ne!(msp_bytes, Vec::<u8>::new());
+        let reader = crate::cfb::reader::CfbReader::new(&msp_bytes).unwrap_or_default();
+        let entry_names: Vec<String> = reader
+            .entries()
+            .iter()
+            .map(|e| e.name().to_string())
+            .collect();
+        for expected in [
+            "\u{0005}SummaryInformation",
+            "Transform1",
+            "#patch.cab",
+            "MsiPatchCert_VendorA",
+        ] {
+            assert!(entry_names.iter().any(|n| n == expected));
+        }
+
+        let temp_msp = std::env::temp_dir().join(format!("test_patch_{}.msp", std::process::id()));
+        assert_eq!(builder.build_to_file(&temp_msp).as_ref(), Ok(&()));
+        assert!(temp_msp.exists());
+        assert!(std::fs::remove_file(&temp_msp).is_ok());
     }
 
     /// Tests parsing `PatchCreation` XML documents and building `.msp` containers using `PatchPackageBuilder`.
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn test_patch_creation_schema_and_msp_builder() {
-        // 1. Test PatchCreation parsing
         let patch_creation_xml = r#"
 <PatchCreation Id="SamplePatch" CleanWorkingFolder="yes" OutputPath="bin/sample.msp" WholeFilesOnly="yes">
     <PatchInformation Title="Sample Hotfix" Subject="Product Update" Author="Acme Corp" Keywords="Patch,Update" Comments="Fixes CVE-1234" SummaryCodepage="1252" />
@@ -1523,118 +1664,16 @@ mod tests {
                 target_images: vec!["TargetImg1".to_string()],
             }],
         };
-        let pc_res = PatchCreation::parse(patch_creation_xml);
-        assert_eq!(pc_res.as_ref(), Ok(&expected_pc));
-
-        // Test PatchCreation defaults and error cases
-        let def_pc = PatchCreation::new("TestP");
-        assert_eq!(def_pc.id, "TestP");
+        assert_eq!(
+            PatchCreation::parse(patch_creation_xml).as_ref(),
+            Ok(&expected_pc)
+        );
+        assert_eq!(PatchCreation::new("TestP").id, "TestP");
         assert!(PatchCreation::parse("<InvalidPatchTag />").is_err());
 
-        // 2. Test BinaryDelta compression, application and serialization
         let baseline = b"The quick brown fox jumps over the lazy dog. 1234567890.";
         let updated = b"The quick red fox jumps over the lazy sleeping dog! 1234567890.";
-
-        let delta = BinaryDelta::compress(baseline, updated);
-        assert_eq!(delta.baseline_size, baseline.len());
-        assert_eq!(delta.updated_size, updated.len());
-        assert_ne!(delta.instructions.len(), 0);
-
-        assert_eq!(delta.apply(baseline).as_deref(), Ok(updated.as_slice()));
-
-        // Serialization roundtrip
-        let delta_bytes = delta.to_bytes();
-        let deserialized = BinaryDelta::from_bytes(&delta_bytes);
-        assert_eq!(deserialized.as_ref(), Ok(&delta));
-        assert_eq!(
-            deserialized.as_ref().map(|d| d.apply(baseline)),
-            Ok(Ok(updated.to_vec()))
-        );
-
-        // Edge cases for BinaryDelta
-        let empty_updated = BinaryDelta::compress(baseline, &[]);
-        assert_eq!(empty_updated.apply(baseline).as_deref(), Ok([].as_slice()));
-
-        let empty_baseline = BinaryDelta::compress(&[], updated);
-        assert_eq!(empty_baseline.apply(&[]).as_deref(), Ok(updated.as_slice()));
-
-        let identical = BinaryDelta::compress(baseline, baseline);
-        assert_eq!(
-            identical.apply(baseline).as_deref(),
-            Ok(baseline.as_slice())
-        );
-
-        // Error cases for BinaryDelta
-        assert!(BinaryDelta::from_bytes(&[]).is_err());
-        assert!(BinaryDelta::from_bytes(b"BADMAGIC\0").is_err());
-
-        let out_of_bounds = BinaryDelta {
-            baseline_size: 10,
-            updated_size: 10,
-            instructions: vec![BinaryDeltaInstruction::Copy {
-                offset: 5,
-                length: 10,
-            }],
-        };
-        assert!(out_of_bounds.apply(&[0u8; 10]).is_err());
-
-        // 3. Test PatchPackageBuilder assembling .msp CFB package
-        let mut builder = PatchPackageBuilder::new("{99999999-9999-9999-9999-999999999999}")
-            .set_information(PatchInformation {
-                title: Some("Patch Title".to_string()),
-                author: Some("Author Name".to_string()),
-                keywords: Some("Patch,Update".to_string()),
-                comments: Some("Patch Comments".to_string()),
-                ..PatchInformation::default()
-            })
-            .set_metadata(PatchMetadata {
-                display_name: Some("Display Patch".to_string()),
-                description: Some("Meta Desc".to_string()),
-                ..PatchMetadata::default()
-            })
-            .add_target_product_code("{11111111-1111-1111-1111-111111111111}")
-            .add_transform(
-                "{11111111-1111-1111-1111-111111111111}",
-                "Transform1",
-                b"MockTransformData".to_vec(),
-            )
-            .add_certificate("VendorA", b"CertDataBytes".to_vec());
-
-        builder.add_file_delta("File1", baseline, updated);
-        builder.add_file_raw("File2", b"RawFileDataContent".to_vec());
-
-        let msp_bytes_res = builder.clone().build();
-        assert_eq!(msp_bytes_res.as_ref().map(|b| !b.is_empty()), Ok(true));
-
-        // Verify that the produced .msp is a valid CFB container
-        let reader_res = msp_bytes_res
-            .as_ref()
-            .map(|b| crate::cfb::reader::CfbReader::new(b));
-        assert_eq!(
-            reader_res.as_ref().map(|r| {
-                r.as_ref().map(|reader| {
-                    let entry_names: Vec<String> = reader
-                        .entries()
-                        .iter()
-                        .map(|e| e.name().to_string())
-                        .collect();
-                    (
-                        entry_names.contains(&"\u{0005}SummaryInformation".to_string()),
-                        entry_names.contains(&"Transform1".to_string()),
-                        entry_names.contains(&"#patch.cab".to_string()),
-                        entry_names.contains(&"MsiPatchCert_VendorA".to_string()),
-                    )
-                })
-            }),
-            Ok(Ok((true, true, true, true)))
-        );
-
-        // Test build_to_file
-        let temp_dir = std::env::temp_dir();
-        let temp_msp = temp_dir.join(format!("test_patch_{}.msp", std::process::id()));
-        assert_eq!(builder.build_to_file(&temp_msp).as_ref(), Ok(&()));
-        assert!(temp_msp.exists());
-        let _ = std::fs::remove_file(&temp_msp);
+        assert_binary_delta_and_msp_builder(baseline, updated);
     }
 
     /// Tests all binary delta instruction branches, compression heuristics, and decoding errors.
@@ -1658,7 +1697,6 @@ mod tests {
             updated_size: 15,
             instructions: vec![instr_copy, instr_insert],
         };
-        #[allow(clippy::redundant_clone)]
         let delta_cloned = delta_obj.clone();
         assert_eq!(delta_cloned, delta_obj);
         let delta_dbg = format!("{delta_obj:?}");
@@ -1756,63 +1794,38 @@ mod tests {
         buf_unknown.push(99); // Unknown opcode 99
         assert!(BinaryDelta::from_bytes(&buf_unknown).is_err());
     }
-    #[allow(clippy::cognitive_complexity)]
+
     /// Tests extended branches of `PatchCreation` XML parsing and `PatchPackageBuilder` packaging.
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn test_patch_creation_and_builder_extended_branches() {
-        // Test struct defaults and derives
         let def_frag = CPackWiXFragment::new("FragId".to_string());
-        #[allow(clippy::redundant_clone)]
-        let frag_cloned = def_frag.clone();
-        assert_eq!(frag_cloned, def_frag);
-        let frag_dbg = format!("{def_frag:?}");
-        assert!(frag_dbg.contains("CPackWiXFragment"));
+        assert_eq!([def_frag.clone()][0], def_frag);
+        assert!(format!("{def_frag:?}").contains("CPackWiXFragment"));
 
         let def_info = PatchInformation::default();
-        #[allow(clippy::redundant_clone)]
-        let info_cloned = def_info.clone();
-        assert_eq!(info_cloned, def_info);
-        let info_dbg = format!("{def_info:?}");
-        assert!(info_dbg.contains("PatchInformation"));
+        assert_eq!([def_info.clone()][0], def_info);
+        assert!(format!("{def_info:?}").contains("PatchInformation"));
 
         let def_meta = PatchMetadata::default();
-        #[allow(clippy::redundant_clone)]
-        let meta_cloned = def_meta.clone();
-        assert_eq!(meta_cloned, def_meta);
-        let meta_dbg = format!("{def_meta:?}");
-        assert!(meta_dbg.contains("PatchMetadata"));
+        assert_eq!([def_meta.clone()][0], def_meta);
+        assert!(format!("{def_meta:?}").contains("PatchMetadata"));
 
         let def_fam = PatchFamily::default();
-        #[allow(clippy::redundant_clone)]
-        let fam_cloned = def_fam.clone();
-        assert_eq!(fam_cloned, def_fam);
-        let fam_dbg = format!("{def_fam:?}");
-        assert!(fam_dbg.contains("PatchFamily"));
+        assert_eq!([def_fam.clone()][0], def_fam);
+        assert!(format!("{def_fam:?}").contains("PatchFamily"));
 
         let def_target_image = TargetImage::default();
-        #[allow(clippy::redundant_clone)]
-        let target_image_cloned = def_target_image.clone();
-        assert_eq!(target_image_cloned, def_target_image);
-        let ti_dbg = format!("{def_target_image:?}");
-        assert!(ti_dbg.contains("TargetImage"));
+        assert_eq!([def_target_image.clone()][0], def_target_image);
+        assert!(format!("{def_target_image:?}").contains("TargetImage"));
 
         let def_upgrade_image = UpgradeImage::default();
-        #[allow(clippy::redundant_clone)]
-        let upgrade_image_cloned = def_upgrade_image.clone();
-        assert_eq!(upgrade_image_cloned, def_upgrade_image);
-        let ui_dbg = format!("{def_upgrade_image:?}");
-        assert!(ui_dbg.contains("UpgradeImage"));
+        assert_eq!([def_upgrade_image.clone()][0], def_upgrade_image);
+        assert!(format!("{def_upgrade_image:?}").contains("UpgradeImage"));
 
         let def_pc = PatchCreation::default();
-        #[allow(clippy::redundant_clone)]
-        let pc_cloned = def_pc.clone();
-        assert_eq!(pc_cloned, def_pc);
-        let pc_dbg = format!("{def_pc:?}");
-        assert!(pc_dbg.contains("PatchCreation"));
+        assert_eq!([def_pc.clone()][0], def_pc);
+        assert!(format!("{def_pc:?}").contains("PatchCreation"));
 
-        // XML root with <Patch> instead of <PatchCreation>, boolean variations,
-        // and nested child tag branches
         let alt_patch_xml = r#"
 <Patch Id="AltPatch" CleanWorkingFolder="true" WholeFilesOnly="false">
     <TargetProductCodes>
@@ -1839,21 +1852,16 @@ mod tests {
         );
         assert_eq!(alt_pc_res.as_ref().map(|p| p.whole_files_only), Ok(false));
         assert_eq!(alt_pc_res.as_ref().map(|p| p.target_images.len()), Ok(1));
-        assert_eq!(alt_pc_res.as_ref().map(|p| p.upgrade_images.len()), Ok(1));
         assert_eq!(
             alt_pc_res
                 .as_ref()
-                .map(|p| p.upgrade_images[0].target_images.as_slice()),
-            Ok(["TImg2".to_string()].as_slice())
+                .map(|p| p.upgrade_images.first().map(|u| u.target_images.as_slice())),
+            Ok(Some(["TImg2".to_string()].as_slice()))
         );
 
-        // Variations with CleanWorkingFolder="no", AllowRemoval="no" and "true"
-        let no_clean_xml = r#"
-<PatchCreation Id="PNoClean" CleanWorkingFolder="no">
-    <PatchMetadata AllowRemoval="no" />
-</PatchCreation>
-"#;
-        let pc_no_clean_res = PatchCreation::parse(no_clean_xml);
+        let pc_no_clean_res = PatchCreation::parse(
+            r#"<PatchCreation Id="PNoClean" CleanWorkingFolder="no"><PatchMetadata AllowRemoval="no" /></PatchCreation>"#,
+        );
         assert_eq!(
             pc_no_clean_res.as_ref().map(|p| p.clean_working_folder),
             Ok(false)
@@ -1865,54 +1873,40 @@ mod tests {
             Ok(Some(false))
         );
 
-        let rem_true_xml = r#"
-<PatchCreation Id="PRem">
-    <PatchMetadata AllowRemoval="true" />
-</PatchCreation>
-"#;
-        let pc_rem_res = PatchCreation::parse(rem_true_xml);
+        let pc_rem_res = PatchCreation::parse(
+            r#"<PatchCreation Id="PRem"><PatchMetadata AllowRemoval="true" /></PatchCreation>"#,
+        );
         assert_eq!(
             pc_rem_res
                 .as_ref()
                 .map(|p| p.patch_metadata.as_ref().map(|m| m.allow_removal)),
             Ok(Some(true))
         );
+        assert!(PatchCreation::new("NoMeta").patch_metadata.is_none());
 
-        let pc_no_meta = PatchCreation::new("NoMeta");
-        assert!(pc_no_meta.patch_metadata.is_none());
+        let minimal_bytes = PatchPackageBuilder::new("MIN_PATCH")
+            .add_transform("PROD_1", "", vec![1, 2, 3])
+            .build()
+            .unwrap_or_default();
+        assert_ne!(minimal_bytes, Vec::<u8>::new());
+        let min_reader = crate::cfb::reader::CfbReader::new(&minimal_bytes).unwrap_or_default();
+        let entry_names: Vec<String> = min_reader
+            .entries()
+            .iter()
+            .map(|e| e.name().to_string())
+            .collect();
+        assert!(entry_names
+            .iter()
+            .any(|n| n == "\u{0005}SummaryInformation"));
+        assert!(entry_names.iter().any(|n| n == "PROD_1#Transform"));
+        assert!(!entry_names.iter().any(|n| n == "#patch.cab"));
 
-        // PatchPackageBuilder minimal container build without target codes or delta files
-        let builder_minimal =
-            PatchPackageBuilder::new("MIN_PATCH").add_transform("PROD_1", "", vec![1, 2, 3]);
-
-        let minimal_bytes_res = builder_minimal.build();
-        assert_eq!(minimal_bytes_res.as_ref().map(|b| !b.is_empty()), Ok(true));
-
-        let min_reader_res = minimal_bytes_res
-            .as_ref()
-            .map(|b| crate::cfb::reader::CfbReader::new(b));
-        assert_eq!(
-            min_reader_res.as_ref().map(|r| {
-                r.as_ref().map(|reader| {
-                    let entry_names: Vec<String> = reader
-                        .entries()
-                        .iter()
-                        .map(|e| e.name().to_string())
-                        .collect();
-                    (
-                        entry_names.contains(&"\u{0005}SummaryInformation".to_string()),
-                        entry_names.contains(&"PROD_1#Transform".to_string()),
-                        entry_names.contains(&"#patch.cab".to_string()),
-                    )
-                })
-            }),
-            Ok(Ok((true, true, false)))
+        assert_ne!(
+            PatchPackageBuilder::new("NO_TRANS_PATCH")
+                .build()
+                .unwrap_or_default(),
+            Vec::<u8>::new()
         );
-
-        // PatchPackageBuilder without any transforms
-        let builder_no_trans = PatchPackageBuilder::new("NO_TRANS_PATCH");
-        let no_trans_bytes_res = builder_no_trans.build();
-        assert_eq!(no_trans_bytes_res.as_ref().map(|b| !b.is_empty()), Ok(true));
     }
 
     /// Tests error paths across `CPackWiXPatch`, `PatchCreation`, `PatchPackageBuilder`, and `BinaryDelta`.
@@ -1969,8 +1963,14 @@ mod tests {
 
         let combined = CPackWiXPatch::parse_multiple(&[p1, p2]).unwrap_or_default();
         assert_eq!(combined.fragments.len(), 2);
-        assert_eq!(combined.fragments[0].id, "#PRODUCT");
-        assert_eq!(combined.fragments[1].id, "#PRODUCTFEATURE");
+        assert_eq!(
+            combined.fragments.first().map(|v| v.id.as_str()),
+            Some("#PRODUCT")
+        );
+        assert_eq!(
+            combined.fragments.get(1).map(|v| v.id.as_str()),
+            Some("#PRODUCTFEATURE")
+        );
 
         let bad = "<invalid";
         assert!(CPackWiXPatch::parse_multiple(&[p1, bad]).is_err());
@@ -2023,8 +2023,8 @@ mod tests {
         let mut builder = PatchPackageBuilder::new("PATCH_FULL")
             .add_target_product_code("{11111111-2222-3333-4444-555555555555}")
             .add_transform("PROD_1", "", vec![0x10, 0x20]);
-        let _ = builder.add_file_delta("FileKey", b"baseline", b"updated");
+        builder.add_file_delta("FileKey", b"baseline", b"updated");
         let bytes = builder.build().unwrap_or_default();
-        assert!(!bytes.is_empty());
+        assert_ne!(bytes.len(), 0);
     }
 }

@@ -13,7 +13,7 @@ use crate::error::{MsiError, Result};
 ///
 /// # Returns
 ///
-/// An instance of this struct, or an appropriate return type.
+/// Official MSI [`TableSchema`] for `MsiAssembly`.
 #[must_use]
 pub fn msi_assembly_schema() -> TableSchema {
     TableSchema::new("MsiAssembly")
@@ -54,7 +54,7 @@ impl MsiAssemblyRow {
     ///
     /// # Returns
     ///
-    /// An instance of this struct, or an appropriate return type.
+    /// Parsed [`MsiAssemblyRow`] extracted from `record`.
     pub fn from_record(record: &Record) -> Result<Self> {
         if record.len() < 5 {
             return Err(MsiError::Validation {
@@ -132,7 +132,7 @@ impl MsiAssemblyRow {
 ///
 /// # Returns
 ///
-/// An instance of this struct, or an appropriate return type.
+/// Official MSI [`TableSchema`] for `MsiAssemblyName`.
 #[must_use]
 pub fn msi_assembly_name_schema() -> TableSchema {
     TableSchema::new("MsiAssemblyName")
@@ -165,7 +165,7 @@ impl MsiAssemblyNameRow {
     ///
     /// # Returns
     ///
-    /// An instance of this struct, or an appropriate return type.
+    /// Parsed [`MsiAssemblyNameRow`] extracted from `record`.
     pub fn from_record(record: &Record) -> Result<Self> {
         if record.len() < 3 {
             return Err(MsiError::Validation {
@@ -230,7 +230,7 @@ mod tests {
     }
 
     #[test]
-    fn test_msi_assembly_row_parsing() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    fn test_msi_assembly_row_parsing() -> crate::Result<()> {
         let mut record = Record::new();
         record.push(FieldValue::String("Comp1".to_string()));
         record.push(FieldValue::String("Feat1".to_string()));
@@ -315,7 +315,7 @@ mod tests {
     }
 
     #[test]
-    fn test_msi_assembly_name_row_parsing() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    fn test_msi_assembly_name_row_parsing() -> crate::Result<()> {
         let mut record = Record::new();
         record.push(FieldValue::String("Comp1".to_string()));
         record.push(FieldValue::String("version".to_string()));

@@ -4,6 +4,7 @@
  */
 
 #include "msi.h"
+#include "msi_win32.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -41,8 +42,12 @@ int main(void) {
     assert(res == MSI_SUCCESS);
     assert(builder != NULL);
 
-    /* Set Product and Upgrade codes */
+    /* Set Product, Upgrade, Architecture, and InstallerVersion */
     res = msi_package_builder_set_upgrade_code(builder, "{99999999-8888-7777-6666-555555555555}");
+    assert(res == MSI_SUCCESS);
+    res = msi_package_builder_set_architecture(builder, "x64");
+    assert(res == MSI_SUCCESS);
+    res = msi_package_builder_set_installer_version(builder, 500);
     assert(res == MSI_SUCCESS);
 
     /* Add Directory */
@@ -167,10 +172,23 @@ int main(void) {
 
     msi_transaction_destroy(tx);
 
-    /* 5. Verify IStorage creation from C-ABI */
+    /* 5. Verify IStorage creation and Win32/COM msi_win32.h symbols from C-ABI */
     IStorage* stg = NULL;
     res = msi_create_storage_from_memory(NULL, 0, &stg);
     assert(res == E_POINTER);
+
+    int32_t elevated = 0;
+    uint32_t elev_rc = MsiIsProductElevatedA("{AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}", &elevated);
+    assert(elev_rc == 1605U); /* ERROR_UNKNOWN_PRODUCT */
+
+    uint32_t cfg_rc = MsiConfigureFeatureA("{AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}", "MainFeature", 3);
+    assert(cfg_rc == 1605U); /* ERROR_UNKNOWN_PRODUCT */
+
+    MSI_DLLVERSIONINFO dvi;
+    memset(&dvi, 0, sizeof(dvi));
+    dvi.cbSize = (uint32_t)sizeof(dvi);
+    assert(DllGetVersion(&dvi) == 0);
+    assert(dvi.dwMajorVersion >= 5U);
 
     puts("All C-ABI verification tests passed successfully!");
     return 0;

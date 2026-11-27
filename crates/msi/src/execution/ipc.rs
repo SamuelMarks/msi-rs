@@ -23,7 +23,7 @@ impl<T: Read + Write + std::fmt::Debug> IpcConnection<T> {
     ///
     /// # Arguments
     ///
-    /// * `stream` - The stream value.
+    /// * `stream` - Bidirectional byte stream (Unix domain socket or named pipe) backing the connection.
     ///
     /// # Returns
     ///
@@ -82,7 +82,7 @@ impl<T: Read + Write + std::fmt::Debug> IpcConnection<T> {
     ///
     /// # Returns
     ///
-    /// `Ok(RpcMessage)` on success, or an error if the operation fails.
+    /// Decoded [`RpcMessage`] read from the length-prefixed IPC stream.
     pub fn receive_message(&mut self) -> Result<RpcMessage> {
         let mut len_buf = [0u8; 4];
         self.stream
@@ -162,11 +162,11 @@ impl RpcMessage {
     ///
     /// # Arguments
     ///
-    /// * `data` - Raw byte buffer to process.
+    /// * `data` - Null-delimited UTF-8 wire payload bytes.
     ///
     /// # Returns
     ///
-    /// `Ok(Self)` on success, or an error if the operation fails.
+    /// Parsed [`RpcMessage`] variant (`InvokeAction`, `ActionResult`, `Ping`, or `Pong`).
     pub fn from_bytes(data: &[u8]) -> Result<Self> {
         let text = std::str::from_utf8(data).map_err(|_| MsiError::WorkerIpcError {
             reason: "Invalid UTF-8".to_string(),
@@ -175,16 +175,16 @@ impl RpcMessage {
         let cmd = parts.first().copied().unwrap_or("");
         match cmd {
             "INVOKE" if parts.len() >= 3 => Ok(Self::InvokeAction {
-                action_name: parts[1].to_string(),
-                entry_point: parts[2].to_string(),
+                action_name: crate::error::slice_get(&parts, 1)?.to_string(),
+                entry_point: crate::error::slice_get(&parts, 2)?.to_string(),
             }),
             "RESULT" if parts.len() >= 4 => Ok(Self::ActionResult {
-                action_name: parts[1].to_string(),
-                return_code: parts[2].parse().unwrap_or(1603),
-                error_message: if parts[3].is_empty() {
+                action_name: crate::error::slice_get(&parts, 1)?.to_string(),
+                return_code: crate::error::slice_get(&parts, 2)?.parse().unwrap_or(1603),
+                error_message: if crate::error::slice_get(&parts, 3)?.is_empty() {
                     None
                 } else {
-                    Some(parts[3].to_string())
+                    Some(crate::error::slice_get(&parts, 3)?.to_string())
                 },
             }),
             "PING" => Ok(Self::Ping),
@@ -218,7 +218,7 @@ impl IpcRouter {
     ///
     /// # Returns
     ///
-    /// Computed `IpcEndpoint` value.
+    /// Platform-native [`IpcEndpoint`] (Unix domain socket path on POSIX or named pipe on Windows).
     #[must_use]
     pub fn new_endpoint(session_id: &str) -> IpcEndpoint {
         #[cfg(unix)]
@@ -286,7 +286,7 @@ impl IpcRouter {
     ///
     /// # Arguments
     ///
-    /// * `endpoint` - The endpoint value.
+    /// * `endpoint` - Target [`IpcEndpoint`] socket or named pipe address for the daemon listener.
     ///
     /// # Returns
     ///
@@ -295,8 +295,10 @@ impl IpcRouter {
         match endpoint {
             IpcEndpoint::UnixSocket(path) => {
                 if path.exists() {
-                    std::fs::remove_file(path)
-                        .map_err(|e| MsiError::IpcError(format!("Failed to clean socket: {e}")))?;
+                    std::fs::remove_file(path).map_err(|e| MsiError::Ipc {
+                        channel: "unix_socket",
+                        reason: format!("Failed to clean socket: {e}"),
+                    })?;
                 }
                 // Bind domain socket...
             }
@@ -372,7 +374,7 @@ mod tests {
         }
 
         let mut bs = BadStream;
-        let _ = bs.flush(); // cover flush
+        drop(bs.flush()); // cover flush
         let mut conn = IpcConnection::new(bs);
         let err1 = conn
             .send_message(&RpcMessage::Ping)
@@ -422,7 +424,7 @@ mod tests {
         }
 
         let mut pws = PartialWriteStream;
-        let _ = pws.flush(); // cover flush
+        drop(pws.flush()); // cover flush
         let mut conn4 = IpcConnection::new(pws);
         let write_payload_err = conn4
             .send_message(&RpcMessage::Ping)
@@ -436,22 +438,22 @@ mod tests {
     }
 
     #[test]
-    fn test_ipc_spawn_daemon_remove_error() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    fn test_ipc_spawn_daemon_remove_error() -> Result<()> {
         let dir = tempdir()?;
         let path = dir.path().join("dir_as_file");
-        assert!(std::fs::create_dir_all(&path).is_ok()); // create directory
+        crate::check!(std::fs::create_dir_all(&path).is_ok()); // create directory
 
         let router = IpcRouter;
         let err = router
             .spawn_daemon(&IpcEndpoint::UnixSocket(path))
             .err()
             .unwrap_or_default();
-        assert!(err.to_string().contains("Failed to clean socket"));
+        crate::check!(err.to_string().contains("Failed to clean socket"));
         Ok(())
     }
 
     #[test]
-    fn test_ipc_connection_send_recv() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    fn test_ipc_connection_send_recv() -> Result<()> {
         use std::io::Cursor;
         let mut buf = Cursor::new(Vec::new());
 
@@ -462,24 +464,24 @@ mod tests {
 
         {
             let mut conn = IpcConnection::new(&mut buf);
-            assert!(conn.send_message(&invoke).is_ok());
+            crate::check!(conn.send_message(&invoke).is_ok());
         }
 
         buf.set_position(0);
         {
             let mut conn = IpcConnection::new(&mut buf);
             let received = conn.receive_message()?;
-            assert_eq!(received, invoke);
+            crate::check_eq!(received, invoke);
         }
 
         // Test over size limit
         buf.set_position(0);
         let oversized_len = (1024 * 1024 + 1) as u32;
-        assert!(buf.write_all(&oversized_len.to_le_bytes()).is_ok());
+        crate::check!(buf.write_all(&oversized_len.to_le_bytes()).is_ok());
         buf.set_position(0);
         let mut conn = IpcConnection::new(&mut buf);
         let err = conn.receive_message().err().unwrap_or_default();
-        assert!(err.to_string().contains("exceeds maximum allowed"));
+        crate::check!(err.to_string().contains("exceeds maximum allowed"));
         Ok(())
     }
 
@@ -581,8 +583,8 @@ mod tests {
     #[test]
     fn test_impersonation_stub() {
         let router = IpcRouter;
-        let _ = router.apply_impersonation(true); // no_impersonate = true
-        let _ = router.apply_impersonation(false); // no_impersonate = false
+        drop(router.apply_impersonation(true)); // no_impersonate = true
+        drop(router.apply_impersonation(false)); // no_impersonate = false
     }
 
     #[test]
@@ -611,5 +613,110 @@ mod additional_ipc_tests {
         assert!(err.to_string().contains("Failed to clean socket"));
 
         std::fs::remove_dir_all(&dir_path).unwrap_or(());
+    }
+
+    #[test]
+    fn test_ipc_connection_unified_instantiation() {
+        use std::io::Error;
+
+        /// Configurable mock stream exercising every path in a single `IpcConnection<T>` instantiation.
+        #[derive(Debug, Default)]
+        struct ScriptedStream {
+            /// Buffered payload bytes.
+            buf: Vec<u8>,
+            /// Current read cursor offset.
+            pos: usize,
+            /// Optional write call index at which to fail (`1` = length, `2` = payload).
+            fail_write_at: Option<usize>,
+            /// Number of write calls observed.
+            writes: usize,
+            /// Whether `flush` should return an error.
+            fail_flush: bool,
+            /// Optional read call index at which to fail (`1` = length, `2` = payload).
+            fail_read_at: Option<usize>,
+            /// Number of read calls observed.
+            reads: usize,
+        }
+
+        impl Read for ScriptedStream {
+            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                self.reads += 1;
+                if self.fail_read_at == Some(self.reads) {
+                    return Err(Error::other("scripted read error"));
+                }
+                let avail = self.buf.len().saturating_sub(self.pos);
+                let n = out.len().min(avail);
+                crate::error::slice_copy(
+                    &mut *out,
+                    ..n,
+                    self.buf.get(self.pos..self.pos + n).unwrap_or_default(),
+                );
+                self.pos += n;
+                Ok(n)
+            }
+        }
+
+        impl Write for ScriptedStream {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                self.writes += 1;
+                if self.fail_write_at == Some(self.writes) {
+                    return Err(Error::other("scripted write error"));
+                }
+                self.buf.extend_from_slice(data);
+                Ok(data.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                if self.fail_flush {
+                    Err(Error::other("scripted flush error"))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+
+        // 1. Happy path send + receive
+        let mut conn = IpcConnection::new(ScriptedStream::default());
+        assert!(conn.send_message(&RpcMessage::Ping).is_ok());
+        assert_eq!(conn.receive_message(), Ok(RpcMessage::Ping));
+
+        // 2. Write errors on length, payload, and flush
+        let mut fail_len_write = IpcConnection::new(ScriptedStream {
+            fail_write_at: Some(1),
+            ..ScriptedStream::default()
+        });
+        assert!(fail_len_write.send_message(&RpcMessage::Ping).is_err());
+
+        let mut fail_body_write = IpcConnection::new(ScriptedStream {
+            fail_write_at: Some(2),
+            ..ScriptedStream::default()
+        });
+        assert!(fail_body_write.send_message(&RpcMessage::Ping).is_err());
+
+        let mut fail_stream_flush = IpcConnection::new(ScriptedStream {
+            fail_flush: true,
+            ..ScriptedStream::default()
+        });
+        assert!(fail_stream_flush.send_message(&RpcMessage::Ping).is_err());
+
+        // 3. Read errors on length, oversized frame, and payload
+        let mut fail_len_read = IpcConnection::new(ScriptedStream {
+            fail_read_at: Some(1),
+            ..ScriptedStream::default()
+        });
+        assert!(fail_len_read.receive_message().is_err());
+
+        let mut conn_big = IpcConnection::new(ScriptedStream {
+            buf: (1024u32 * 1024 + 1).to_le_bytes().to_vec(),
+            ..ScriptedStream::default()
+        });
+        assert!(conn_big.receive_message().is_err());
+
+        let mut fail_body_read = IpcConnection::new(ScriptedStream {
+            buf: 4u32.to_le_bytes().to_vec(),
+            fail_read_at: Some(2),
+            ..ScriptedStream::default()
+        });
+        assert!(fail_body_read.receive_message().is_err());
     }
 }

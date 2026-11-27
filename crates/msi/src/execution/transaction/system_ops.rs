@@ -480,8 +480,10 @@ fn prepare_system_registration_or_control_action(
                         .get_property(file_id)
                         .unwrap_or(file_id.as_str())
                         .to_string();
-                    let _ = crate::execution::bind_image::BindImageEngine
-                        .bind_image(Path::new(&path_str), None);
+                    drop(
+                        crate::execution::bind_image::BindImageEngine
+                            .bind_image(Path::new(&path_str), None),
+                    );
                     install_script.push(ScriptOp::CustomAction {
                         action: "@@BindImage".to_string(),
                         action_type: 0,
