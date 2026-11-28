@@ -636,7 +636,7 @@ impl LiveSecurityApplier {
 
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
-            std::hint::black_box(&((&c_path, &c_name, value)));
+            std::hint::black_box(&(&c_path, &c_name, value));
             if !path.exists() {
                 return Err(MsiError::FileNotFound {
                     path: path.display().to_string(),
@@ -725,7 +725,10 @@ impl LiveSecurityApplier {
                 return Ok(None);
             }
 
-            #[allow(clippy::cast_sign_loss)]
+            #[allow(
+                clippy::cast_sign_loss,
+                reason = "Bitwise representation or verified non-negative value intentionally reinterpreted as unsigned"
+            )]
             let mut buf = vec![0u8; size as usize];
             // SAFETY: Valid buffer pointer and capacity passed to getxattr.
             let read_size = unsafe {
@@ -736,7 +739,10 @@ impl LiveSecurityApplier {
                     buf.len(),
                 )
             };
-            #[allow(clippy::cast_sign_loss)]
+            #[allow(
+                clippy::cast_sign_loss,
+                reason = "Bitwise representation or verified non-negative value intentionally reinterpreted as unsigned"
+            )]
             let valid_len = if read_size > 0 { read_size as usize } else { 0 };
             buf.truncate(valid_len);
             Ok(Some(buf))
@@ -744,7 +750,7 @@ impl LiveSecurityApplier {
 
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
-            std::hint::black_box(&((&c_path, &c_name, path)));
+            std::hint::black_box(&(&c_path, &c_name, path));
             Ok(None)
         }
     }
@@ -777,7 +783,7 @@ impl LiveSecurityApplier {
             fs::set_permissions(path, perm)?;
         }
         #[cfg(not(unix))]
-        std::hint::black_box(&((path, mode)));
+        std::hint::black_box(&(path, mode));
 
         Ok(())
     }

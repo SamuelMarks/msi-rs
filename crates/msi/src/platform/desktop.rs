@@ -479,7 +479,7 @@ impl MacOsAppBundle {
         }
         #[cfg(not(unix))]
         {
-            std::hint::black_box(&((bundle_path, &link_target)));
+            std::hint::black_box(&(bundle_path, &link_target));
         }
         Ok(link_target)
     }

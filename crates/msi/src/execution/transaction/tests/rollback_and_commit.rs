@@ -1,18 +1,14 @@
 //! Phase 3 (Commit & Rollback) unit tests: quarantine restoration, rollback unwinding, and shared ref-counts.
 
 use super::super::{
-    Executed, Prepared, RollbackOp, ScriptOp, Transaction, WorkerContext, ERROR_INSTALL_FAILURE,
-    ERROR_SUCCESS,
+    RollbackOp, ScriptOp, Transaction, WorkerContext, ERROR_INSTALL_FAILURE, ERROR_SUCCESS,
 };
 use super::create_test_database;
 use crate::error::{MsiError, Result};
 use crate::execution::costing::DiskCostEngine;
 use crate::execution::properties::EvaluationContext;
 use crate::execution::script::{InstallScript, RollbackScript};
-use crate::wix::linker::LinkedDatabase;
-use std::collections::HashMap;
 use std::fs;
-use std::marker::PhantomData;
 
 /// Verifies full two-phase transaction success+commit, automatic rollback on failure, and explicit rollback.
 #[test]
@@ -171,6 +167,11 @@ fn test_live_executor_and_bare_metal_commit_and_rollback() -> Result<()> {
 #[test]
 #[cfg(unix)]
 fn test_bare_metal_rollback_and_quarantine_commit_failures() -> Result<()> {
+    use super::super::{Executed, Prepared};
+    use crate::wix::linker::LinkedDatabase;
+    use std::collections::HashMap;
+    use std::marker::PhantomData;
+
     let temp_ro_disk = std::env::temp_dir().join(format!("ro_disk_{}", std::process::id()));
     if temp_ro_disk.exists() {
         fs::remove_dir_all(&temp_ro_disk)?;

@@ -419,6 +419,19 @@ impl NativeLibraryLoader {
                     });
                 }
             }
+
+            #[cfg(windows)]
+            {
+                if matches!(format, BinaryFormat::ElfUnix | BinaryFormat::MachOApple) {
+                    return Err(MsiError::UnsupportedPlatform {
+                        platform: format!("{format:?}"),
+                        reason: format!(
+                            "cannot execute non-Windows dynamic library '{}' on Windows host",
+                            path.display()
+                        ),
+                    });
+                }
+            }
         }
 
         #[cfg(unix)]

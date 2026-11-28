@@ -252,6 +252,10 @@ impl IpcRouter {
     /// # Returns
     ///
     /// `Ok(())` on success, or an [`MsiError`] if the operation fails.
+    #[allow(
+        clippy::missing_const_for_fn,
+        reason = "Queries UID via rustix on Unix"
+    )]
     pub fn apply_impersonation(&self, no_impersonate: bool) -> Result<()> {
         if no_impersonate {
             // Leave elevated privileges intact

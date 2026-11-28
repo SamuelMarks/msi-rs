@@ -131,11 +131,12 @@ impl SysrootMountGuard {
                 std::ffi::CString::new(target.as_os_str().as_encoded_bytes()).unwrap_or_default();
             let c_type = fstype.and_then(|s| std::ffi::CString::new(s).ok());
             let type_ptr = c_type.as_ref().map_or(std::ptr::null(), |c| c.as_ptr());
-            let flags_bytes = flags.to_ne_bytes();
-            let mut ulong_bytes = [0u8; size_of::<libc::c_ulong>()];
-            let copy_len = ulong_bytes.len().min(flags_bytes.len());
-            ulong_bytes[..copy_len].copy_from_slice(&flags_bytes[..copy_len]);
-            let mount_flags = libc::c_ulong::from_ne_bytes(ulong_bytes);
+            #[allow(
+                trivial_numeric_casts,
+                clippy::cast_possible_truncation,
+                reason = "libc::c_ulong is u64 on LP64 Linux and u32 on ILP32 Linux"
+            )]
+            let mount_flags = flags as libc::c_ulong;
             // SAFETY: libc::mount is called with valid null-terminated C string pointers.
             std::hint::black_box(
                 &(unsafe {
@@ -152,6 +153,21 @@ impl SysrootMountGuard {
 
         std::hint::black_box((source, target, fstype, flags));
         Ok(())
+    }
+
+    /// Determines whether an initial `umount2` result requires a `MNT_DETACH` lazy retry.
+    ///
+    /// # Arguments
+    ///
+    /// * `first_rc` - Return code from the initial `libc::umount2` syscall (`0` on success).
+    /// * `lazy` - Whether the initial call already requested `MNT_DETACH`.
+    ///
+    /// # Returns
+    ///
+    /// `true` when `lazy` was `false` and `first_rc` was non-zero.
+    #[must_use]
+    pub const fn should_retry_lazy_unmount(first_rc: i32, lazy: bool) -> bool {
+        !lazy && first_rc != 0
     }
 
     /// Performs live unmount syscall with lazy unmount fallback.
@@ -180,7 +196,7 @@ impl SysrootMountGuard {
             let flags = if lazy { libc::MNT_DETACH } else { 0 };
             // SAFETY: libc::umount2 is called with valid C string.
             let ret = unsafe { libc::umount2(c_tgt.as_ptr(), flags) };
-            if ret != 0 && !lazy {
+            if Self::should_retry_lazy_unmount(ret, lazy) {
                 // Retry with lazy detach fallback
                 // SAFETY: libc::umount2 is called with valid C string and MNT_DETACH flag.
                 std::hint::black_box(&(unsafe { libc::umount2(c_tgt.as_ptr(), libc::MNT_DETACH) }));
@@ -611,6 +627,9 @@ mod tests {
         g.esp_mount_dir = Some(valid_dir.join("nonexistent_esp"));
         assert!(g.unmount_all().is_ok());
         assert!(SysrootMountGuard::perform_unmount(&valid_dir, true).is_ok());
+        assert!(!SysrootMountGuard::should_retry_lazy_unmount(0, false));
+        assert!(SysrootMountGuard::should_retry_lazy_unmount(-1, false));
+        assert!(!SysrootMountGuard::should_retry_lazy_unmount(-1, true));
 
         drop(std::fs::remove_dir_all(&temp_dir));
     }

@@ -3,6 +3,7 @@
 use super::super::*;
 use crate::error::{MsiError, Result};
 use crate::execution::properties::EvaluationContext;
+#[cfg(not(target_os = "windows"))]
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -173,6 +174,7 @@ fn test_executable_custom_action_source_types() -> Result<()> {
 #[test]
 fn test_executable_action_stderr_continue_and_async() -> Result<()> {
     let executor = CustomActionExecutor::new();
+    #[cfg(not(target_os = "windows"))]
     let mut context = EvaluationContext::new();
 
     #[cfg(not(target_os = "windows"))]
@@ -197,46 +199,35 @@ fn test_executable_action_stderr_continue_and_async() -> Result<()> {
             Err(MsiError::CustomActionFailed { .. })
         ));
 
-        let type_fail_continue = CustomActionDefinition::parse(
-            "CA_TestFailContinue",
-            50 + 64,
-            "SH_EXE",
-            r#"dummy -c "exit 1""#,
-        )?;
-        crate::check_eq!(
-            executor.execute(&type_fail_continue, &mut context)?,
-            ERROR_SUCCESS
-        );
-
-        let type_async = CustomActionDefinition::parse(
-            "CA_TestAsync",
-            50 + 128,
-            "SH_EXE",
-            r#"dummy -c "exit 0""#,
-        )?;
-        crate::check_eq!(executor.execute(&type_async, &mut context)?, ERROR_SUCCESS);
-
-        let type_reboot_sync = CustomActionDefinition::parse(
-            "CA_TestRebootSync",
-            50,
-            "SH_EXE",
-            r#"dummy -c "exit 194""#,
-        )?;
-        crate::check_eq!(
-            executor.execute(&type_reboot_sync, &mut context)?,
-            crate::execution::native_action::ERROR_SUCCESS_REBOOT_REQUIRED
-        );
-
-        let type_reboot_continue = CustomActionDefinition::parse(
-            "CA_TestRebootContinue",
-            50 + 64,
-            "SH_EXE",
-            r#"dummy -c "exit 194""#,
-        )?;
-        crate::check_eq!(
-            executor.execute(&type_reboot_continue, &mut context)?,
-            ERROR_SUCCESS
-        );
+        for (name, raw_type, target, expected) in [
+            (
+                "CA_TestFailContinue",
+                50 + 64,
+                r#"dummy -c "exit 1""#,
+                ERROR_SUCCESS,
+            ),
+            (
+                "CA_TestAsync",
+                50 + 128,
+                r#"dummy -c "exit 0""#,
+                ERROR_SUCCESS,
+            ),
+            (
+                "CA_TestRebootSync",
+                50,
+                r#"dummy -c "exit 194""#,
+                crate::execution::native_action::ERROR_SUCCESS_REBOOT_REQUIRED,
+            ),
+            (
+                "CA_TestRebootContinue",
+                50 + 64,
+                r#"dummy -c "exit 194""#,
+                ERROR_SUCCESS,
+            ),
+        ] {
+            let ca = CustomActionDefinition::parse(name, raw_type, "SH_EXE", target)?;
+            crate::check_eq!(executor.execute(&ca, &mut context)?, expected);
+        }
     }
 
     #[cfg(unix)]
@@ -374,7 +365,7 @@ fn test_custom_action_format_syntax_errors_and_mutex_poison() -> Result<()> {
     let mut ctx = EvaluationContext::new();
     ctx.set_property("EXE_PROP", "[UNCLOSED");
     ctx.set_property("EXE_PROP2", "echo");
-    ctx.set_property("DIR_PROP", "/tmp");
+    ctx.set_property("DIR_PROP", std::env::temp_dir().to_string_lossy());
 
     for (name, raw_type, src, target) in [
         ("ErrAbort", MSIDB_CUSTOM_ACTION_TYPE_ERROR, "", "[UNCLOSED"),

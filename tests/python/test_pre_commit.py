@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import runpy
 import subprocess
 import sys
@@ -32,14 +33,22 @@ def test_get_augmented_env(tmp_path: Path) -> None:
         tmp_path: Temporary directory fixture.
     """
     fake_home = tmp_path / "home"
-    (fake_home / ".cargo" / "bin").mkdir(parents=True)
+    cargo_bin = fake_home / ".cargo" / "bin"
+    cargo_bin.mkdir(parents=True)
 
     with (
         patch("pathlib.Path.home", return_value=fake_home),
-        patch.dict("os.environ", {"PATH": "/bin:/usr/bin"}),
+        patch.dict("os.environ", {"PATH": os.pathsep.join(["/bin", "/usr/bin"])}),
     ):
         env = pre_commit.get_augmented_env()
-        assert str(fake_home / ".cargo" / "bin") in env["PATH"].split(":")
+        assert str(cargo_bin) in env["PATH"].split(os.pathsep)
+
+    with (
+        patch("pathlib.Path.home", return_value=fake_home),
+        patch.dict("os.environ", {"PATH": os.pathsep.join([str(cargo_bin), "/usr/bin"])}),
+    ):
+        env_existing = pre_commit.get_augmented_env()
+        assert env_existing["PATH"].split(os.pathsep).count(str(cargo_bin)) == 1
 
 
 def test_run_command_success_and_explicit_env(tmp_path: Path) -> None:

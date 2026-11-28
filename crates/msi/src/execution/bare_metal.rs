@@ -279,7 +279,14 @@ impl OfflineChrootSandbox {
         &self,
         program: &str,
         args: &[String],
-        #[cfg_attr(not(unix), allow(unused_variables))] is_root: bool,
+        #[cfg_attr(
+            not(unix),
+            allow(
+                unused_variables,
+                reason = "Root chroot privilege flag is only consulted on Unix platforms"
+            )
+        )]
+        is_root: bool,
     ) -> Result<std::process::Output> {
         #[cfg(unix)]
         if is_root {

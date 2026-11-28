@@ -217,19 +217,19 @@ mod tests {
     fn test_windows_dispatch() -> Result<()> {
         let resolver = NativeDispatchResolver;
         let obj = resolver.create_object("TestObject")?;
-        assert_eq!(
+        crate::check_eq!(
             obj.invoke("Method", &DispParams::default())?,
             VariantType::Empty
         );
 
         let err = resolver.create_object("").err().unwrap_or_default();
-        assert!(err.to_string().contains("Empty ProgID"));
+        crate::check!(err.to_string().contains("Empty ProgID"));
 
         let err2 = obj
             .invoke("", &DispParams::default())
             .err()
             .unwrap_or_default();
-        assert!(err2.to_string().contains("Invoke name cannot be empty"));
+        crate::check!(err2.to_string().contains("Invoke name cannot be empty"));
         Ok(())
     }
 

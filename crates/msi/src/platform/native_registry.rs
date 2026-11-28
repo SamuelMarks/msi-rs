@@ -33,7 +33,11 @@ fn to_pcwstr(s: &str) -> Vec<u16> {
 /// Decodes a little-endian byte buffer into a UTF-16 `u16` vector.
 fn bytes_to_u16_vec(data: &[u8]) -> Vec<u16> {
     data.chunks_exact(2)
-        .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
+        .map(|chunk| {
+            let lo = chunk.first().copied().unwrap_or(0);
+            let hi = chunk.get(1).copied().unwrap_or(0);
+            u16::from_le_bytes([lo, hi])
+        })
         .collect()
 }
 
@@ -52,16 +56,14 @@ fn decode_registry_value(val_type: REG_VALUE_TYPE, data: Vec<u8>) -> Option<Regi
             s.truncate(s.trim_end_matches('\0').len());
             Some(RegistryValue::ExpandSz(s))
         }
-        REG_DWORD => (data.len() >= 4).then(|| {
-            let mut b = [0u8; 4];
-            b.copy_from_slice(&data[0..4]);
-            RegistryValue::Dword(u32::from_le_bytes(b))
-        }),
-        REG_QWORD => (data.len() >= 8).then(|| {
-            let mut b = [0u8; 8];
-            b.copy_from_slice(&data[0..8]);
-            RegistryValue::Qword(u64::from_le_bytes(b))
-        }),
+        REG_DWORD => data
+            .get(..4)
+            .and_then(|s| <[u8; 4]>::try_from(s).ok())
+            .map(|b| RegistryValue::Dword(u32::from_le_bytes(b))),
+        REG_QWORD => data
+            .get(..8)
+            .and_then(|s| <[u8; 8]>::try_from(s).ok())
+            .map(|b| RegistryValue::Qword(u64::from_le_bytes(b))),
         REG_BINARY => Some(RegistryValue::Binary(data)),
         REG_MULTI_SZ => {
             let chars = bytes_to_u16_vec(&data);
@@ -179,9 +181,10 @@ impl NativeRegistryDriver {
             };
 
             if enum_res == ERROR_SUCCESS || WIN32_ERROR(enum_res.0) == ERROR_SUCCESS {
-                let name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
+                let name =
+                    String::from_utf16_lossy(name_buf.get(..name_len as usize).unwrap_or_default());
                 subkeys.push(name);
-                index += 1;
+                index = index.saturating_add(1);
             } else {
                 break;
             }
@@ -243,9 +246,10 @@ impl NativeRegistryDriver {
             };
 
             if enum_res == ERROR_SUCCESS || WIN32_ERROR(enum_res.0) == ERROR_SUCCESS {
-                let name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
+                let name =
+                    String::from_utf16_lossy(name_buf.get(..name_len as usize).unwrap_or_default());
                 names.push(name);
-                index += 1;
+                index = index.saturating_add(1);
             } else {
                 break;
             }

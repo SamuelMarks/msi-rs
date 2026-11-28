@@ -8,10 +8,12 @@ use crate::{
 use clap::{CommandFactory, FromArgMatches, Parser};
 use msi::execution::EvaluationContext;
 use msi::ui::{DisplayBackendType, GuiDesktopRuntime, WizardStyle, WizardTheme};
+#[cfg(unix)]
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Mutex;
+#[cfg(unix)]
 use std::thread;
 
 /// Process-wide mutex serializing `DISPLAY` and `MSI_GUI_*` environment variable mutations in tests.

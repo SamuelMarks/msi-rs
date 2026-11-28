@@ -334,15 +334,14 @@ def test_main_and_dunder_main_entrypoint(tmp_path: Path) -> None:
             "capture_workspace_artifacts",
             return_value=artifacts,
         ),
+        patch.object(Path, "mkdir"),
         patch.object(Image.Image, "save") as mock_save,
     ):
-        generate_screenshots.main()
-        assert mock_save.call_count == 6
+        with patch.object(Path, "exists", return_value=True):
+            generate_screenshots.main()
+            assert mock_save.call_count == 6
 
-        with (
-            patch.object(Path, "exists", return_value=False),
-            patch.object(Path, "mkdir"),
-        ):
+        with patch.object(Path, "exists", return_value=False):
             generate_screenshots.main()
             assert mock_save.call_count == 12
 
@@ -411,8 +410,12 @@ def test_live_msi_gui_software_buffer_screenshot(tmp_path: Path) -> None:
     assert proc.returncode == 0
     decoded = generate_screenshots.decode_png_bytes(png_out.read_bytes())
     assert decoded.size == (740, 540)
-    distinct_colors = len(set(decoded.getdata()))
-    assert distinct_colors >= 4
+    sampled_colors = {
+        decoded.getpixel((x, y))
+        for x in range(0, decoded.width, 8)
+        for y in range(0, decoded.height, 8)
+    }
+    assert len(sampled_colors) >= 4
     state = generate_screenshots.parse_runtime_state(
         state_out.read_text(encoding="utf-8")
     )

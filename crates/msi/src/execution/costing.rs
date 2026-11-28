@@ -45,8 +45,9 @@ pub fn query_host_volume_metrics(path: &str) -> (u64, u64) {
                     )]
                     let frsize = stat.f_frsize as u64;
                     #[allow(
+                        trivial_numeric_casts,
                         clippy::cast_lossless,
-                        reason = "Explicit primitive cast matches target ABI or platform width"
+                        reason = "libc::fsblkcnt_t is u32 on macOS and u64 on 64-bit Linux"
                     )]
                     let bavail = stat.f_bavail as u64;
                     let available = bavail.saturating_mul(frsize);

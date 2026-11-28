@@ -432,7 +432,7 @@ fn run_patch_filesystem_error_cases(
         );
     }
     #[cfg(not(unix))]
-    std::hint::black_box(&((test_file, real_patch_path)));
+    std::hint::black_box(&(test_file, real_patch_path));
 }
 
 /// Tests repair, advertise, and patch commands.

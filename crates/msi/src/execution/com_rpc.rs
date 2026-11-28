@@ -116,7 +116,7 @@ pub mod windows_impl {
     use crate::execution::costing::DiskCostEngine;
     use crate::execution::properties::EvaluationContext;
     use crate::execution::transaction::Transaction;
-    use crate::execution::worker::WorkerContext;
+    use crate::execution::WorkerContext;
     use crate::wix::LinkedDatabase;
     use windows::core::GUID;
     use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
@@ -829,17 +829,17 @@ mod tests {
     #[test]
     fn test_windows_native_server_lifecycle() -> Result<()> {
         let mut server = NativeMsiServer::default();
-        assert_eq!(server.get_state(), RpcConnectionState::Uninitialized);
-        assert!(server.execute_transaction(1).is_err());
-        assert!(server.disconnect().is_err());
+        crate::check_eq!(server.get_state(), RpcConnectionState::Uninitialized);
+        crate::check!(server.execute_transaction(1).is_err());
+        crate::check!(server.disconnect().is_err());
 
         server.connect()?;
-        assert_eq!(server.get_state(), RpcConnectionState::Connected);
-        assert!(server.execute_transaction(0).is_err());
+        crate::check_eq!(server.get_state(), RpcConnectionState::Connected);
+        crate::check!(server.execute_transaction(0).is_err());
         server.execute_transaction(100)?;
 
         server.disconnect()?;
-        assert_eq!(server.get_state(), RpcConnectionState::Disconnected);
+        crate::check_eq!(server.get_state(), RpcConnectionState::Disconnected);
         Ok(())
     }
 }

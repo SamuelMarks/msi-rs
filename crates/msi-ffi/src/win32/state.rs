@@ -9,6 +9,7 @@ use msi::platform::registry_store::{RegistryRoot, RegistryValue};
 use std::panic;
 
 /// Pure helper evaluating whether a POSIX effective user ID represents `root` (`0`).
+#[cfg(any(unix, test))]
 const fn is_euid_elevated(euid: u32) -> bool {
     euid == 0
 }
@@ -62,7 +63,7 @@ fn current_process_is_elevated() -> bool {
                 token,
                 TOKEN_ELEVATION_CLASS,
                 (&raw mut elevation).cast(),
-                u32::try_from(std::mem::size_of::<TokenElevation>()).unwrap_or(4),
+                u32::try_from(size_of::<TokenElevation>()).unwrap_or(4),
                 &raw mut ret_len,
             );
             std::hint::black_box(&(CloseHandle(token)));

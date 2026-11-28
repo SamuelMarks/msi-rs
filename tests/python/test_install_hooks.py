@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+import os
 import runpy
 import sys
 from pathlib import Path
@@ -22,14 +23,22 @@ def test_get_augmented_env(tmp_path: Path) -> None:
     install_hooks = importlib.import_module("install_hooks")
 
     fake_home = tmp_path / "home"
-    (fake_home / ".cargo" / "bin").mkdir(parents=True)
+    cargo_bin = fake_home / ".cargo" / "bin"
+    cargo_bin.mkdir(parents=True)
 
     with (
         patch("pathlib.Path.home", return_value=fake_home),
         patch.dict("os.environ", {"PATH": "/usr/bin"}),
     ):
         env = install_hooks.get_augmented_env()
-        assert str(fake_home / ".cargo" / "bin") in env["PATH"].split(":")
+        assert str(cargo_bin) in env["PATH"].split(os.pathsep)
+
+    with (
+        patch("pathlib.Path.home", return_value=fake_home),
+        patch.dict("os.environ", {"PATH": os.pathsep.join([str(cargo_bin), "/usr/bin"])}),
+    ):
+        env_existing = install_hooks.get_augmented_env()
+        assert env_existing["PATH"].split(os.pathsep).count(str(cargo_bin)) == 1
 
 
 def test_find_pre_commit_cmd_which() -> None:

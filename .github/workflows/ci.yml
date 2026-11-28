@@ -137,6 +137,12 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
         python-version: ["3.9", "3.11", "3.12", "3.13"]
+        exclude:
+          - os: ubuntu-latest
+            python-version: "3.9"
+        include:
+          - os: ubuntu-24.04
+            python-version: "3.9"
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v7
@@ -192,12 +198,12 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Generate Code Coverage Report (LCOV)
-        run: cargo +nightly llvm-cov --workspace --all-targets --branch --lcov --output-path lcov.info -- --test-threads=1
+        run: cargo +nightly llvm-cov --workspace --all-targets --branch --ignore-filename-regex '[/\\]rustlib[/\\]src[/\\]rust[/\\]library[/\\]' --lcov --output-path lcov.info -- --test-threads=1
 
       - name: Generate Code Coverage Report (JSON)
         run: |
           mkdir -p target/llvm-cov
-          cargo +nightly llvm-cov report --branch --json --output-path target/llvm-cov/coverage.json
+          cargo +nightly llvm-cov report --branch --ignore-filename-regex '[/\\]rustlib[/\\]src[/\\]rust[/\\]library[/\\]' --json --output-path target/llvm-cov/coverage.json
 
       - name: Enforce 100% Coverage
         run: |
