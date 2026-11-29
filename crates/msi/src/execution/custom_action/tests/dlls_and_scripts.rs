@@ -349,7 +349,10 @@ fn test_port_probe_heuristics_and_binary_scripts() -> Result<()> {
     crate::check_eq!(executor.binaries().len(), 2);
     crate::check!(!executor.has_native_function("NonExistentFunction"));
 
+    executor.library_loader_mut().wine_mode =
+        crate::execution::native_action::WineMode::Custom("/usr/bin/true".into());
     executor.add_binary("mock.dll", b"MZ_header_stub".to_vec());
+    crate::check!(executor.execution_logs().is_empty());
     crate::check!(executor.has_native_function("AnyFunctionInLoadedLib"));
 
     let _port_zero = probe_port_available(0);

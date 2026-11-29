@@ -513,7 +513,9 @@ def capture_workspace_artifacts(repo_root: Path) -> CapturedWorkspaceArtifacts:
         target_root = tmp_dir / "target_root"
         target_root.mkdir(parents=True, exist_ok=True)
         nl = chr(10)
-        target_prop = f'    <Property Id="TARGETDIR" Value="{target_root}" />{nl}  </Product>'
+        target_prop = (
+            f'    <Property Id="TARGETDIR" Value="{target_root}" />{nl}  </Product>'
+        )
 
         (tmp_dir / "LICENSE.txt").write_text(license_text, encoding="utf-8")
         (tmp_dir / "server.bin").write_bytes(b"\x7fELF" + b"\x00" * 24_576)

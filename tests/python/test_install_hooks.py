@@ -35,7 +35,9 @@ def test_get_augmented_env(tmp_path: Path) -> None:
 
     with (
         patch("pathlib.Path.home", return_value=fake_home),
-        patch.dict("os.environ", {"PATH": os.pathsep.join([str(cargo_bin), "/usr/bin"])}),
+        patch.dict(
+            "os.environ", {"PATH": os.pathsep.join([str(cargo_bin), "/usr/bin"])}
+        ),
     ):
         env_existing = install_hooks.get_augmented_env()
         assert env_existing["PATH"].split(os.pathsep).count(str(cargo_bin)) == 1

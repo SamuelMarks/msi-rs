@@ -207,7 +207,39 @@ jobs:
 
       - name: Enforce 100% Coverage
         run: |
-          python -c "import json, sys; from pathlib import Path; sys.path.insert(0, 'scripts'); from pre_commit import calculate_test_coverage; data = json.load(open('target/llvm-cov/coverage.json')); [print('UNCOVERED:', f['filename'], f['summary']['lines'], [(s[0], s[1], s[2]) for s in f.get('segments', []) if s[2] == 0 and s[3] and s[4]]) for f in data['data'][0]['files'] if f['summary']['lines']['percent'] < 100.0 or f['summary']['functions']['percent'] < 100.0]; pct = calculate_test_coverage(Path('.'), force_run=False); print(f'Test coverage: {pct:.2f}%'); sys.exit(0 if pct >= 100.0 else 1)"
+          python - << 'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          sys.path.insert(0, "scripts")
+          from pre_commit import hook_coverage
+
+          data = json.load(open("target/llvm-cov/coverage.json", encoding="utf-8"))
+          for f in data["data"][0]["files"]:
+              s = f["summary"]
+              if (
+                  s["lines"]["covered"] < s["lines"]["count"]
+                  or s["functions"]["covered"] < s["functions"]["count"]
+                  or s["branches"]["notcovered"] > 0
+              ):
+                  uncov_lines = [
+                      (seg[0], seg[1], seg[2])
+                      for seg in f.get("segments", [])
+                      if seg[2] == 0 and seg[3] and seg[4]
+                  ]
+                  branch_totals: dict[tuple[int, int, int, int], tuple[int, int]] = {}
+                  for b in f.get("branches", []):
+                      key = (b[0], b[1], b[2], b[3])
+                      prev_t, prev_f = branch_totals.get(key, (0, 0))
+                      branch_totals[key] = (prev_t + b[4], prev_f + b[5])
+                  uncov_branches = [
+                      (k, v) for k, v in sorted(branch_totals.items()) if v[0] == 0 or v[1] == 0
+                  ]
+                  print("UNCOVERED:", f["filename"], s["lines"], s["branches"], uncov_lines, uncov_branches)
+
+          sys.exit(hook_coverage(Path("."), force_run=False))
+          PY
 
       - name: Upload Coverage Artifact
         uses: actions/upload-artifact@v7

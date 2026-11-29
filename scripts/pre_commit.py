@@ -21,7 +21,7 @@ import re
 import shutil
 import subprocess
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 
 
@@ -34,8 +34,43 @@ def get_repo_root() -> Path:
     return Path(__file__).resolve().parent.parent
 
 
-def get_augmented_env() -> dict[str, str]:
-    """Returns os.environ augmented with standard cargo and toolchain paths.
+def resolve_cargo_target_dir(
+    repo_root: Path,
+    env: Mapping[str, str] | None = None,
+) -> Path:
+    """Resolves an isolated Cargo target directory for `repo_root`.
+
+    Honors a non-empty `CARGO_TARGET_DIR` override when present. Otherwise
+    selects `<repo_root.parent>/shared-cargo-target/<repo_root.name>-target`
+    when a sibling `shared-cargo-target` directory exists, falling back to
+    `<repo_root>/target` so builds never contend on a global shared lock.
+
+    Args:
+        repo_root: Repository root directory.
+        env: Optional environment variable mapping to inspect.
+
+    Returns:
+        Path: Isolated Cargo target directory path.
+    """
+    source_env: Mapping[str, str] = os.environ if env is None else env
+    explicit = source_env.get("CARGO_TARGET_DIR", "").strip()
+    if explicit:
+        return Path(explicit)
+
+    resolved_root = repo_root.resolve()
+    shared_root = resolved_root.parent / "shared-cargo-target"
+    if shared_root.is_dir():
+        return shared_root / f"{resolved_root.name}-target"
+
+    return repo_root / "target"
+
+
+def get_augmented_env(repo_root: Path | None = None) -> dict[str, str]:
+    """Returns os.environ augmented with standard cargo paths and an isolated target directory.
+
+    Args:
+        repo_root: Optional repository root directory used to set an isolated
+            `CARGO_TARGET_DIR` when unset.
 
     Returns:
         dict[str, str]: Environment variable mapping with Cargo/Homebrew paths prepended.
@@ -55,6 +90,8 @@ def get_augmented_env() -> dict[str, str]:
             paths.insert(0, str(d))
 
     env["PATH"] = os.pathsep.join(paths)
+    if repo_root is not None:
+        env["CARGO_TARGET_DIR"] = str(resolve_cargo_target_dir(repo_root, env))
     return env
 
 
@@ -79,7 +116,7 @@ def run_command(
         subprocess.CalledProcessError: If the command exits with a non-zero status code.
     """
     if env is None:
-        env = get_augmented_env()
+        env = get_augmented_env(cwd)
 
     executable = cmd[0]
     resolved = shutil.which(executable, path=env.get("PATH"))
@@ -408,7 +445,9 @@ def _check_rust_fn_doc(
         errs.append(f"{rel}:{line_no}: `{fname}` missing # Safety")
 
     is_pymethod = any(
-        tag in a for a in attrs for tag in ("pyo3", "staticmethod", "getter", "new", "setter")
+        tag in a
+        for a in attrs
+        for tag in ("pyo3", "staticmethod", "getter", "new", "setter")
     )
     if is_pymethod:
         return errs
@@ -430,7 +469,9 @@ def _check_rust_fn_doc(
                 if f"`{pname}`" not in doc_text and not re.search(
                     rf"\*\s+{re.escape(pname)}\b", doc_text
                 ):
-                    errs.append(f"{rel}:{line_no}: `{fname}` missing parameter `{pname}`")
+                    errs.append(
+                        f"{rel}:{line_no}: `{fname}` missing parameter `{pname}`"
+                    )
 
     if (
         raw_ret
@@ -482,7 +523,9 @@ def audit_rust_docs(repo_root: Path) -> tuple[int, int, list[str]]:
             violations.append(f"{rel}:1: missing //! module documentation")
 
         for idx_ln, raw_ln in enumerate(lines, 1):
-            if raw_ln.lstrip().startswith("///") and _TAUTOLOGICAL_DOC_RE.search(raw_ln):
+            if raw_ln.lstrip().startswith("///") and _TAUTOLOGICAL_DOC_RE.search(
+                raw_ln
+            ):
                 total += 1
                 violations.append(
                     f"{rel}:{idx_ln}: tautological placeholder doc: {raw_ln.strip()}"
@@ -496,7 +539,8 @@ def audit_rust_docs(repo_root: Path) -> tuple[int, int, list[str]]:
                 docs: list[str] = []
                 attrs: list[str] = []
                 while idx < num_lines and (
-                    lines[idx].strip().startswith(("///", "#[")) or lines[idx].strip() == ""
+                    lines[idx].strip().startswith(("///", "#["))
+                    or lines[idx].strip() == ""
                 ):
                     st = lines[idx].strip()
                     if st.startswith("///"):
@@ -510,7 +554,11 @@ def audit_rust_docs(repo_root: Path) -> tuple[int, int, list[str]]:
                 if fn_re.match(sig):
                     sig_line_no = idx + 1
                     end_j = idx
-                    while end_j + 1 < num_lines and "{" not in sig and not sig.endswith(";"):
+                    while (
+                        end_j + 1 < num_lines
+                        and "{" not in sig
+                        and not sig.endswith(";")
+                    ):
                         end_j += 1
                         sig += " " + lines[end_j].strip()
                     is_test = any("#[test]" in a for a in attrs)
@@ -520,7 +568,12 @@ def audit_rust_docs(repo_root: Path) -> tuple[int, int, list[str]]:
                             sig,
                         )
                     )
-                    if not sig.endswith(";") and docs and not is_test and is_pub_or_unsafe:
+                    if (
+                        not sig.endswith(";")
+                        and docs
+                        and not is_test
+                        and is_pub_or_unsafe
+                    ):
                         total += 1
                         fn_errs = _check_rust_fn_doc(
                             rel, sig_line_no, sig, attrs, "\n".join(docs)
@@ -623,11 +676,15 @@ def audit_python_docs(repo_root: Path) -> tuple[int, int, list[str]]:
                 violations.append(f"{rel}:1: module missing docstring")
 
             for node in ast.walk(tree):
-                if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+                if isinstance(
+                    node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
+                ):
                     total += 1
                     doc = ast.get_docstring(node) or ""
                     if not doc:
-                        violations.append(f"{rel}:{node.lineno}: `{node.name}` missing docstring")
+                        violations.append(
+                            f"{rel}:{node.lineno}: `{node.name}` missing docstring"
+                        )
                         continue
                     if isinstance(node, ast.ClassDef):
                         compliant += 1
@@ -678,7 +735,9 @@ def audit_c_header_docs(repo_root: Path) -> tuple[int, int, list[str]]:
                 item_errs.append(f"{rel}: `{fn_name}` missing @brief")
             else:
                 ret_prefix = full_decl.split(fn_name, 1)[0].strip()
-                is_void = ret_prefix.endswith("void") and "*" not in ret_prefix.split()[-1]
+                is_void = (
+                    ret_prefix.endswith("void") and "*" not in ret_prefix.split()[-1]
+                )
                 if not is_void and "@return" not in doc:
                     item_errs.append(f"{rel}: `{fn_name}` missing @return")
                 p_clean = params.strip()
@@ -689,9 +748,16 @@ def audit_c_header_docs(repo_root: Path) -> tuple[int, int, list[str]]:
                             pname = ids[-1]
                             if not any(
                                 f"{tag} {pname}" in doc
-                                for tag in ("@param", "@param[in]", "@param[out]", "@param[in,out]")
+                                for tag in (
+                                    "@param",
+                                    "@param[in]",
+                                    "@param[out]",
+                                    "@param[in,out]",
+                                )
                             ):
-                                item_errs.append(f"{rel}: `{fn_name}` missing @param {pname}")
+                                item_errs.append(
+                                    f"{rel}: `{fn_name}` missing @param {pname}"
+                                )
             if item_errs:
                 violations.extend(item_errs)
             else:
@@ -700,7 +766,9 @@ def audit_c_header_docs(repo_root: Path) -> tuple[int, int, list[str]]:
         lines = txt.splitlines()
         for idx_ln, raw_ln in enumerate(lines):
             stripped = raw_ln.strip()
-            if (stripped.startswith("typedef ") or stripped.startswith("#define ")) and not stripped.startswith(
+            if (
+                stripped.startswith("typedef ") or stripped.startswith("#define ")
+            ) and not stripped.startswith(
                 ("#define MSI_H", "#define MSI_WIN32_H", "#define MSI_API")
             ):
                 total += 1
@@ -750,7 +818,9 @@ def hook_docs(repo_root: Path) -> int:
             file=sys.stderr,
         )
         return 1
-    print(f"==> [docs] AST documentation audit passed: {compliant}/{total} items (100.00%).")
+    print(
+        f"==> [docs] AST documentation audit passed: {compliant}/{total} items (100.00%)."
+    )
     return 0
 
 
@@ -767,7 +837,8 @@ def calculate_doc_coverage(repo_root: Path, force_run: bool = True) -> float:
     Raises:
         RuntimeError: If a generated rustdoc JSON report cannot be parsed.
     """
-    doc_dir = repo_root / "target" / "doc"
+    target_dir = resolve_cargo_target_dir(repo_root)
+    doc_dir = target_dir / "doc"
 
     if force_run and doc_dir.exists():
         for old_json in doc_dir.glob("*.json"):
@@ -780,7 +851,7 @@ def calculate_doc_coverage(repo_root: Path, force_run: bool = True) -> float:
 
     if force_run or not doc_json_files:
         print("==> [shields] Generating rustdoc documentation coverage...")
-        env = get_augmented_env()
+        env = get_augmented_env(repo_root)
         env["RUSTDOCFLAGS"] = "-Z unstable-options --coverage --output-format json"
         run_command(
             [
@@ -790,7 +861,7 @@ def calculate_doc_coverage(repo_root: Path, force_run: bool = True) -> float:
                 "--workspace",
                 "--no-deps",
                 "--target-dir",
-                str(repo_root / "target"),
+                str(target_dir),
             ],
             cwd=repo_root,
             env=env,
@@ -852,7 +923,9 @@ def get_coverage_metrics(
             pass
 
     if force_run or not cov_path.exists():
-        print("==> [coverage] Generating branch coverage report via cargo +nightly llvm-cov...")
+        print(
+            "==> [coverage] Generating branch coverage report via cargo +nightly llvm-cov..."
+        )
         cov_path.parent.mkdir(parents=True, exist_ok=True)
         run_command(
             [

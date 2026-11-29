@@ -456,6 +456,12 @@ impl FontManager {
         #[cfg(windows)]
         {
             use std::os::windows::ffi::OsStrExt;
+            if font_path.is_dir() {
+                return Err(MsiError::FontRegistration {
+                    stage: FontStage::Install,
+                    reason: format!("Font path is a directory: {}", font_path.display()),
+                });
+            }
             let mut path_utf16: Vec<u16> = font_path.as_os_str().encode_wide().collect();
             path_utf16.push(0);
             if let Some(ref dir) = self.target_dir {

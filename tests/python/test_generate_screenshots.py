@@ -266,9 +266,7 @@ def test_ensure_binaries_and_capture_cli_flags(tmp_path: Path) -> None:
                 encoding="utf-8",
             )
         res = MagicMock()
-        res.stdout = (
-            f"[INFO] Media cabinets: 4{nl}  * DiskId 1: #engine.cab{nl}Successfully installed{nl}"
-        )
+        res.stdout = f"[INFO] Media cabinets: 4{nl}  * DiskId 1: #engine.cab{nl}Successfully installed{nl}"
         return res
 
     with patch("subprocess.run", side_effect=fake_run):
@@ -420,4 +418,3 @@ def test_live_msi_gui_software_buffer_screenshot(tmp_path: Path) -> None:
         state_out.read_text(encoding="utf-8")
     )
     assert state.active_dialog == "WelcomeDlg"
-

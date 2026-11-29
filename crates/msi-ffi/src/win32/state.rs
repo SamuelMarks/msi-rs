@@ -27,17 +27,28 @@ fn current_process_is_elevated() -> bool {
     }
     #[cfg(windows)]
     {
+        /// Win32 `TOKEN_ELEVATION` layout returned by `GetTokenInformation(TokenElevation)`.
         #[repr(C)]
         struct TokenElevation {
+            /// Non-zero when the queried access token holds elevated privileges.
             token_is_elevated: u32,
         }
+        #[link(name = "kernel32")]
         extern "system" {
+            /// Returns a pseudo-handle to the calling Win32 process.
             fn GetCurrentProcess() -> *mut std::ffi::c_void;
+            /// Closes an open Win32 kernel object handle.
+            fn CloseHandle(hObject: *mut std::ffi::c_void) -> i32;
+        }
+        #[link(name = "advapi32")]
+        extern "system" {
+            /// Opens the access token associated with a Win32 process handle.
             fn OpenProcessToken(
                 ProcessHandle: *mut std::ffi::c_void,
                 DesiredAccess: u32,
                 TokenHandle: *mut *mut std::ffi::c_void,
             ) -> i32;
+            /// Retrieves a specified type of information about an access token.
             fn GetTokenInformation(
                 TokenHandle: *mut std::ffi::c_void,
                 TokenInformationClass: u32,
@@ -45,7 +56,6 @@ fn current_process_is_elevated() -> bool {
                 TokenInformationLength: u32,
                 ReturnLength: *mut u32,
             ) -> i32;
-            fn CloseHandle(hObject: *mut std::ffi::c_void) -> i32;
         }
         const TOKEN_QUERY: u32 = 0x0008;
         const TOKEN_ELEVATION_CLASS: u32 = 20;

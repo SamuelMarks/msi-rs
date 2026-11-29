@@ -17,7 +17,18 @@ from enum import IntEnum
 from importlib.machinery import ExtensionFileLoader
 from pathlib import Path
 from types import ModuleType
-from typing import Callable, Dict, List, Mapping, MutableMapping, Optional, Sequence, Tuple, TypedDict, Union
+from typing import (
+    Callable,
+    Dict,
+    List,
+    Mapping,
+    MutableMapping,
+    Optional,
+    Sequence,
+    Tuple,
+    TypedDict,
+    Union,
+)
 
 TableFieldValue = Union[None, int, str, bytes]
 TableRow = Dict[str, TableFieldValue]
@@ -35,7 +46,11 @@ def _is_valid_msi_extension(mod: object) -> bool:
         bool: True if `mod` exposes `ProductVersion.parse` and `PackageBuilder`.
     """
     pv = getattr(mod, "ProductVersion", None)
-    return pv is not None and callable(getattr(pv, "parse", None)) and hasattr(mod, "PackageBuilder")
+    return (
+        pv is not None
+        and callable(getattr(pv, "parse", None))
+        and hasattr(mod, "PackageBuilder")
+    )
 
 
 def _candidate_extension_dirs(
@@ -148,7 +163,9 @@ def _load_native_extension(
     Raises:
         ImportError: If no valid compiled `_msi` extension binary can be located.
     """
-    resolved_pkg_dir = pkg_dir if pkg_dir is not None else Path(__file__).resolve().parent
+    resolved_pkg_dir = (
+        pkg_dir if pkg_dir is not None else Path(__file__).resolve().parent
+    )
     resolved_env = env if env is not None else os.environ
     resolved_path = search_path if search_path is not None else sys.path
     resolved_modules = modules if modules is not None else sys.modules
@@ -166,7 +183,9 @@ def _load_native_extension(
             return existing
         resolved_modules.pop("_msi", None)
 
-    for directory in _candidate_extension_dirs(resolved_pkg_dir, resolved_env, resolved_path):
+    for directory in _candidate_extension_dirs(
+        resolved_pkg_dir, resolved_env, resolved_path
+    ):
         if not directory.is_dir():
             continue
         for binary_path in _candidate_extension_files(directory):
@@ -267,14 +286,18 @@ def build_msi(
     """
     src_path = Path(source_dir).resolve()
     if not src_path.is_dir():
-        raise IoError(f"Source directory '{src_path}' does not exist or is not a directory.")
+        raise IoError(
+            f"Source directory '{src_path}' does not exist or is not a directory."
+        )
 
     out_path = Path(output_path).resolve()
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
     resolved_product_code = product_code or ("{" + str(uuid.uuid4()).upper() + "}")
     resolved_upgrade_code = upgrade_code or (
-        "{" + str(uuid.uuid5(uuid.NAMESPACE_DNS, f"{manufacturer}.{product_name}")).upper() + "}"
+        "{"
+        + str(uuid.uuid5(uuid.NAMESPACE_DNS, f"{manufacturer}.{product_name}")).upper()
+        + "}"
     )
 
     builder = PackageBuilder(
@@ -432,7 +455,9 @@ def inspect_msi(msi_path: Union[str, os.PathLike[str]]) -> MsiInspectionReport:
         MsiInspectionReport: Dictionary containing metadata properties and relational database tables.
     """
     pkg = Package.open(str(msi_path))
-    tables: Dict[str, List[TableRow]] = {tbl: pkg.get_table(tbl) for tbl in pkg.table_names}
+    tables: Dict[str, List[TableRow]] = {
+        tbl: pkg.get_table(tbl) for tbl in pkg.table_names
+    }
     return {
         "metadata": pkg.properties,
         "tables": tables,

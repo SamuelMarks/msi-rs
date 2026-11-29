@@ -26,8 +26,55 @@ def test_get_repo_root() -> None:
     assert (root / "Cargo.toml").is_file()
 
 
+def test_resolve_cargo_target_dir(tmp_path: Path) -> None:
+    """Verifies resolve_cargo_target_dir honors explicit overrides, sibling shared targets, and local fallback.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+    """
+    workspace_parent = tmp_path / "repos"
+    ws_dir = workspace_parent / "msi-rs"
+    ws_dir.mkdir(parents=True)
+
+    explicit_dir = tmp_path / "explicit-target"
+    assert (
+        pre_commit.resolve_cargo_target_dir(
+            ws_dir, env={"CARGO_TARGET_DIR": str(explicit_dir)}
+        )
+        == explicit_dir
+    )
+
+    assert (
+        pre_commit.resolve_cargo_target_dir(ws_dir, env={"CARGO_TARGET_DIR": "   "})
+        == ws_dir / "target"
+    )
+
+    with patch.dict("os.environ", {"CARGO_TARGET_DIR": ""}):
+        assert pre_commit.resolve_cargo_target_dir(ws_dir) == ws_dir / "target"
+
+    shared_root = workspace_parent / "shared-cargo-target"
+    shared_root.mkdir()
+    assert (
+        pre_commit.resolve_cargo_target_dir(ws_dir, env={})
+        == shared_root.resolve() / "msi-rs-target"
+    )
+
+    prev_cwd = Path.cwd()
+    try:
+        os.chdir(ws_dir)
+        assert (
+            pre_commit.resolve_cargo_target_dir(Path("."), env={})
+            == shared_root.resolve() / "msi-rs-target"
+        )
+    finally:
+        os.chdir(prev_cwd)
+
+    with patch.dict("os.environ", {"CARGO_TARGET_DIR": str(explicit_dir)}):
+        assert pre_commit.resolve_cargo_target_dir(ws_dir) == explicit_dir
+
+
 def test_get_augmented_env(tmp_path: Path) -> None:
-    """Verifies get_augmented_env prefixes existing candidate directories to PATH.
+    """Verifies get_augmented_env prefixes existing candidate directories to PATH and sets CARGO_TARGET_DIR.
 
     Args:
         tmp_path: Temporary directory fixture.
@@ -38,21 +85,30 @@ def test_get_augmented_env(tmp_path: Path) -> None:
 
     with (
         patch("pathlib.Path.home", return_value=fake_home),
-        patch.dict("os.environ", {"PATH": os.pathsep.join(["/bin", "/usr/bin"])}),
+        patch.dict(
+            "os.environ",
+            {"PATH": os.pathsep.join(["/bin", "/usr/bin"]), "CARGO_TARGET_DIR": ""},
+        ),
     ):
         env = pre_commit.get_augmented_env()
         assert str(cargo_bin) in env["PATH"].split(os.pathsep)
+        assert env["CARGO_TARGET_DIR"] == ""
+
+        scoped_env = pre_commit.get_augmented_env(tmp_path)
+        assert scoped_env["CARGO_TARGET_DIR"] == str(tmp_path / "target")
 
     with (
         patch("pathlib.Path.home", return_value=fake_home),
-        patch.dict("os.environ", {"PATH": os.pathsep.join([str(cargo_bin), "/usr/bin"])}),
+        patch.dict(
+            "os.environ", {"PATH": os.pathsep.join([str(cargo_bin), "/usr/bin"])}
+        ),
     ):
         env_existing = pre_commit.get_augmented_env()
         assert env_existing["PATH"].split(os.pathsep).count(str(cargo_bin)) == 1
 
 
 def test_run_command_success_and_explicit_env(tmp_path: Path) -> None:
-    """Verifies run_command resolves executable via PATH and forwards custom environments.
+    """Verifies run_command resolves executable via PATH, sets isolated CARGO_TARGET_DIR, and forwards custom envs.
 
     Args:
         tmp_path: Temporary directory fixture.
@@ -60,11 +116,13 @@ def test_run_command_success_and_explicit_env(tmp_path: Path) -> None:
     with (
         patch("shutil.which", return_value="/usr/bin/cargo"),
         patch("subprocess.run") as mock_run,
+        patch.dict("os.environ", {"CARGO_TARGET_DIR": ""}),
     ):
         pre_commit.run_command(["cargo", "--version"], cwd=tmp_path)
         args, kwargs = mock_run.call_args
         assert args[0] == ["/usr/bin/cargo", "--version"]
         assert kwargs["cwd"] == tmp_path
+        assert kwargs["env"]["CARGO_TARGET_DIR"] == str(tmp_path / "target")
         assert kwargs["check"] is True
         assert kwargs["capture_output"] is False
 
@@ -255,8 +313,10 @@ def test_calculate_doc_coverage(tmp_path: Path) -> None:
             env: Optional environment dictionary.
         """
         assert "+nightly" in cmd and "doc" in cmd
+        assert "--target-dir" in cmd and str(tmp_path / "target") in cmd
         assert cwd == tmp_path
         assert env is not None and "--coverage" in env["RUSTDOCFLAGS"]
+        assert env["CARGO_TARGET_DIR"] == str(tmp_path / "target")
         report = {
             "crate_a": {"total": 50, "with_docs": 45},
             "crate_b": {"total": 50, "with_docs": 45},
@@ -264,31 +324,35 @@ def test_calculate_doc_coverage(tmp_path: Path) -> None:
         }
         (doc_dir / "report.json").write_text(json.dumps(report), encoding="utf-8")
 
-    with (
-        patch("pre_commit.run_command", side_effect=mock_run_cmd),
-        patch("pathlib.Path.unlink", side_effect=OSError("unlink error")),
-    ):
-        assert pre_commit.calculate_doc_coverage(tmp_path, force_run=True) == 90.0
+    with patch.dict("os.environ", {"CARGO_TARGET_DIR": ""}):
+        with (
+            patch("pre_commit.run_command", side_effect=mock_run_cmd),
+            patch("pathlib.Path.unlink", side_effect=OSError("unlink error")),
+        ):
+            assert pre_commit.calculate_doc_coverage(tmp_path, force_run=True) == 90.0
 
-    # Normal unlink success branch on subsequent forced run, plus zero-item report
-    for jf in doc_dir.glob("*.json"):
-        jf.unlink()
-    (doc_dir / "empty.json").write_text("{}", encoding="utf-8")
-    assert pre_commit.calculate_doc_coverage(tmp_path, force_run=False) == 100.0
+        # Normal unlink success branch on subsequent forced run, plus zero-item report
+        for jf in doc_dir.glob("*.json"):
+            jf.unlink()
+        (doc_dir / "empty.json").write_text("{}", encoding="utf-8")
+        assert pre_commit.calculate_doc_coverage(tmp_path, force_run=False) == 100.0
 
-    with patch("pre_commit.run_command"):
-        assert pre_commit.calculate_doc_coverage(tmp_path, force_run=True) == 100.0
+        with patch("pre_commit.run_command"):
+            assert pre_commit.calculate_doc_coverage(tmp_path, force_run=True) == 100.0
 
-    # Non-existent doc_dir with force_run=False triggers generation
-    missing_root = tmp_path / "no_doc_dir"
-    missing_root.mkdir()
-    with patch("pre_commit.run_command") as mock_gen:
-        assert pre_commit.calculate_doc_coverage(missing_root, force_run=False) == 100.0
-        mock_gen.assert_called_once()
+        # Non-existent doc_dir with force_run=False triggers generation
+        missing_root = tmp_path / "no_doc_dir"
+        missing_root.mkdir()
+        with patch("pre_commit.run_command") as mock_gen:
+            assert (
+                pre_commit.calculate_doc_coverage(missing_root, force_run=False)
+                == 100.0
+            )
+            mock_gen.assert_called_once()
 
-    (doc_dir / "bad.json").write_text("invalid json", encoding="utf-8")
-    with pytest.raises(RuntimeError, match="Failed to parse rustdoc JSON"):
-        pre_commit.calculate_doc_coverage(tmp_path, force_run=False)
+        (doc_dir / "bad.json").write_text("invalid json", encoding="utf-8")
+        with pytest.raises(RuntimeError, match="Failed to parse rustdoc JSON"):
+            pre_commit.calculate_doc_coverage(tmp_path, force_run=False)
 
 
 def test_coverage_metrics_and_branch_enforcement(tmp_path: Path) -> None:
@@ -532,7 +596,9 @@ def test_ast_doc_coverage_auditors_and_hook_docs(
     ]
     assert pre_commit._parse_rust_fn_signature("struct NotAFn") is None
     assert pre_commit._parse_rust_fn_signature("fn missing_parens") is None
-    assert pre_commit._parse_rust_fn_signature("fn spaced <T: Into<Vec<u8>>> (x: T)") == (
+    assert pre_commit._parse_rust_fn_signature(
+        "fn spaced <T: Into<Vec<u8>>> (x: T)"
+    ) == (
         "spaced",
         "x: T",
         "",

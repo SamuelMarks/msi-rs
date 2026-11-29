@@ -278,25 +278,28 @@ impl SysrootMountGuard {
         Ok(guard)
     }
 
-    /// Mounts essential virtual pseudofs (`/dev`, `/dev/pts`, `/proc`, `/sys`, `/run`) into the sysroot.
+    /// Mounts essential virtual pseudofs (`dev`, `dev/pts`, `proc`, `sys`, `run`) from `/`.
     ///
     /// # Errors
     ///
     /// Returns [`MsiError::SysrootMountError`] if creating mountpoints fails.
-    ///
-    /// # Returns
-    ///
-    /// `Ok(())` on success, or an [`MsiError`] if the operation fails.
     pub fn mount_pseudofs(&mut self) -> Result<()> {
-        let pseudofs = [
-            ("dev", "/dev"),
-            ("dev/pts", "/dev/pts"),
-            ("proc", "/proc"),
-            ("sys", "/sys"),
-            ("run", "/run"),
-        ];
+        self.mount_pseudofs_from_root(Path::new("/"))
+    }
 
-        for (rel, host_src) in pseudofs {
+    /// Mounts essential virtual pseudofs (`dev`, `dev/pts`, `proc`, `sys`, `run`) relative to `host_root`.
+    ///
+    /// # Arguments
+    ///
+    /// * `host_root` - Host root directory from which existing pseudo-filesystem source paths are bound.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MsiError::SysrootMountError`] if creating target mountpoint directories fails.
+    pub fn mount_pseudofs_from_root(&mut self, host_root: &Path) -> Result<()> {
+        let pseudofs = ["dev", "dev/pts", "proc", "sys", "run"];
+
+        for rel in pseudofs {
             let target_sub = self.scratch_dir.join(rel);
             std::fs::create_dir_all(&target_sub).map_err(|e| MsiError::SysrootMountError {
                 path: target_sub.display().to_string(),
@@ -304,9 +307,9 @@ impl SysrootMountGuard {
             })?;
 
             if !self.mock_mode {
-                let host_path = Path::new(host_src);
+                let host_path = host_root.join(rel);
                 if host_path.exists() {
-                    drop(Self::perform_mount(host_path, &target_sub, None, 4096));
+                    drop(Self::perform_mount(&host_path, &target_sub, None, 4096));
                 }
             }
             self.mounted_points.push(target_sub);
@@ -630,6 +633,17 @@ mod tests {
         assert!(!SysrootMountGuard::should_retry_lazy_unmount(0, false));
         assert!(SysrootMountGuard::should_retry_lazy_unmount(-1, false));
         assert!(!SysrootMountGuard::should_retry_lazy_unmount(-1, true));
+
+        // Partial host root covers both existing (`dev`) and missing (`proc`, `sys`, `run`) pseudofs branches on all OSes
+        let partial_host = temp_dir.join("partial_host_root");
+        assert!(std::fs::create_dir_all(partial_host.join("dev")).is_ok());
+        let partial_scratch = temp_dir.join("partial_scratch");
+        let mut partial_guard =
+            SysrootMountGuard::new(BlockDevicePath::new("/dev/sda3"), None, &partial_scratch);
+        assert!(partial_guard
+            .mount_pseudofs_from_root(&partial_host)
+            .is_ok());
+        assert!(partial_guard.unmount_all().is_ok());
 
         drop(std::fs::remove_dir_all(&temp_dir));
     }

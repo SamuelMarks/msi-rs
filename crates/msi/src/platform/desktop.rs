@@ -835,7 +835,10 @@ mod tests {
             Ok(&dir_target)
         );
         assert!(dir_target.exists());
+        #[cfg(unix)]
         assert!(std::fs::remove_file(&dir_target).is_ok());
+        #[cfg(not(unix))]
+        assert!(std::fs::remove_dir_all(&dir_target).is_ok());
 
         let file_target = app_test_dir.join("ExistingFile.app");
         assert!(std::fs::write(&file_target, b"regular file content").is_ok());
@@ -853,9 +856,9 @@ mod tests {
         let _default_attempted = default_res.is_ok();
         std::env::set_var("MSI_APPLICATIONS_DIR", &app_test_dir);
 
-        assert!(std::fs::remove_file(&target1).is_ok());
         #[cfg(unix)]
         {
+            assert!(std::fs::remove_file(&target1).is_ok());
             let dangling_dest = temp_dir.join("nonexistent_dangling.app");
             assert!(std::os::unix::fs::symlink(&dangling_dest, &target1).is_ok());
             assert!(MacOsAppBundle::create_applications_symlink(
@@ -863,8 +866,8 @@ mod tests {
                 Some("MyStudioLink.app")
             )
             .is_ok());
+            assert!(std::fs::remove_file(&target1).is_ok());
         }
-        assert!(std::fs::remove_file(&target1).is_ok());
 
         let target2 = app_test_dir.join("MyStudioLink.app");
         assert_eq!(
@@ -872,6 +875,7 @@ mod tests {
                 .as_ref(),
             Ok(&target2)
         );
+        #[cfg(unix)]
         assert!(std::fs::remove_file(&target2).is_ok());
 
         let target3 = app_test_dir.join("MyStudio.app");
@@ -879,6 +883,7 @@ mod tests {
             MacOsAppBundle::create_applications_symlink(&mock_bundle, None).as_ref(),
             Ok(&target3)
         );
+        #[cfg(unix)]
         assert!(std::fs::remove_file(&target3).is_ok());
 
         let target4 = app_test_dir.join("App.app");
@@ -886,6 +891,7 @@ mod tests {
             MacOsAppBundle::create_applications_symlink(Path::new("/"), None).as_ref(),
             Ok(&target4)
         );
+        #[cfg(unix)]
         assert!(std::fs::remove_file(&target4).is_ok());
 
         #[cfg(unix)]

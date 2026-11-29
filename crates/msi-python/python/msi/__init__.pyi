@@ -6,7 +6,19 @@ import os
 from enum import IntEnum
 from pathlib import Path
 from types import ModuleType, TracebackType
-from typing import Callable, Dict, List, Mapping, MutableMapping, Optional, Sequence, Tuple, Type, TypedDict, Union
+from typing import (
+    Callable,
+    Dict,
+    List,
+    Mapping,
+    MutableMapping,
+    Optional,
+    Sequence,
+    Tuple,
+    Type,
+    TypedDict,
+    Union,
+)
 
 TableFieldValue = Union[None, int, str, bytes]
 TableRow = Dict[str, TableFieldValue]

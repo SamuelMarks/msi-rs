@@ -359,7 +359,12 @@ def test_windows_stdlib_msilib_collision_resilience(tmp_path: Path) -> None:
         msi._load_native_extension(
             pkg_dir=pkg_dir,
             env={"CARGO_TARGET_DIR": str(cargo_target)},
-            search_path=["", str(pkg_dir.parent), str(sp_root), str(tmp_path / "missing_sp")],
+            search_path=[
+                "",
+                str(pkg_dir.parent),
+                str(sp_root),
+                str(tmp_path / "missing_sp"),
+            ],
             modules=mods_prev,
         )
     assert "_msi" not in mods_prev
@@ -434,18 +439,41 @@ def test_cab_slip_traversal_rejected_in_python(tmp_path: Path) -> None:
     cab_len = cfdata_off + 8 + len(payload)
 
     cab = bytearray()
-    cab += b"MSCF" + (0).to_bytes(4, "little") + cab_len.to_bytes(4, "little") + (0).to_bytes(4, "little")
+    cab += (
+        b"MSCF"
+        + (0).to_bytes(4, "little")
+        + cab_len.to_bytes(4, "little")
+        + (0).to_bytes(4, "little")
+    )
     cab += cffile_off.to_bytes(4, "little") + (0).to_bytes(4, "little")
     cab += bytes([3, 1]) + (1).to_bytes(2, "little") + (1).to_bytes(2, "little")
-    cab += (0).to_bytes(2, "little") + (1).to_bytes(2, "little") + (0).to_bytes(2, "little")
+    cab += (
+        (0).to_bytes(2, "little")
+        + (1).to_bytes(2, "little")
+        + (0).to_bytes(2, "little")
+    )
     # CFFOLDER: data_offset, data_count=1, comp_type=0 (None)
-    cab += cfdata_off.to_bytes(4, "little") + (1).to_bytes(2, "little") + (0).to_bytes(2, "little")
+    cab += (
+        cfdata_off.to_bytes(4, "little")
+        + (1).to_bytes(2, "little")
+        + (0).to_bytes(2, "little")
+    )
     # CFFILE: file_size, folder_offset=0, folder_index=0, date=0, time=0, attribs=0, filename
     cab += len(payload).to_bytes(4, "little") + (0).to_bytes(4, "little")
-    cab += (0).to_bytes(2, "little") + (0).to_bytes(2, "little") + (0).to_bytes(2, "little") + (0).to_bytes(2, "little")
+    cab += (
+        (0).to_bytes(2, "little")
+        + (0).to_bytes(2, "little")
+        + (0).to_bytes(2, "little")
+        + (0).to_bytes(2, "little")
+    )
     cab += fname
     # CFDATA: csum=0 (skipped when 0), cbData, cbUncomp, payload
-    cab += (0).to_bytes(4, "little") + len(payload).to_bytes(2, "little") + len(payload).to_bytes(2, "little") + payload
+    cab += (
+        (0).to_bytes(4, "little")
+        + len(payload).to_bytes(2, "little")
+        + len(payload).to_bytes(2, "little")
+        + payload
+    )
 
     with msi.PackageBuilder(
         "SecApp",
@@ -507,5 +535,3 @@ def test_markdown_python_examples(
         for idx, code in enumerate(blocks):
             exec_globals: dict[str, object] = {"__name__": "__main__"}
             exec(compile(code, f"{rel_doc}#block{idx}", "exec"), exec_globals)
-
-
