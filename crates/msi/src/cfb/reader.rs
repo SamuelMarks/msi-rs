@@ -260,6 +260,8 @@ impl CfbReader {
             });
         }
 
+        Self::validate_directory_tree(&directory_entries)?;
+
         let root_entry = crate::error::slice_get(&directory_entries, 0)?;
         let mini_stream_len = usize::try_from(root_entry.stream_size()).unwrap_or(usize::MAX);
         let mini_stream = if mini_stream_len > 0 && root_entry.start_sector().is_regular() {
@@ -403,6 +405,46 @@ impl CfbReader {
         &self.header
     }
 
+    /// Validates that the CFB directory tree rooted at entry `0` contains no cycles or shared nodes.
+    ///
+    /// # Arguments
+    ///
+    /// * `directory_entries` - Parsed CFB directory entries.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` when the directory hierarchy is acyclic.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MsiError::CfbCorrupted`] if any sibling or child link revisits an already-visited entry.
+    fn validate_directory_tree(directory_entries: &[DirectoryEntry]) -> Result<()> {
+        let mut visited = HashSet::with_capacity(directory_entries.len());
+        visited.insert(0_u32);
+        let root = crate::error::slice_get(directory_entries, 0)?;
+        let mut stack = vec![root.left_sibling(), root.right_sibling(), root.child()];
+        while let Some(stream_id) = stack.pop() {
+            if !stream_id.is_valid() {
+                continue;
+            }
+            let raw_id = stream_id.as_u32();
+            if !visited.insert(raw_id) {
+                return Err(MsiError::CfbCorrupted {
+                    offset: 0,
+                    reason: format!(
+                        "Cycle or shared node detected in CFB directory tree at entry {raw_id}"
+                    ),
+                });
+            }
+            if let Some(entry) = directory_entries.get(raw_id as usize) {
+                stack.push(entry.left_sibling());
+                stack.push(entry.right_sibling());
+                stack.push(entry.child());
+            }
+        }
+        Ok(())
+    }
+
     /// Extracts a named root sub-storage into a standalone serialized `CFB` container.
     ///
     /// # Arguments
@@ -416,7 +458,7 @@ impl CfbReader {
     /// # Errors
     ///
     /// Returns [`MsiError::StreamNotFound`] if `name` is absent, [`MsiError::InvalidArgument`] if
-    /// `name` is not an `ObjectType::Storage`, or [`MsiError`] if a child index or stream is corrupt.
+    /// `name` is not an `ObjectType::Storage`, or [`MsiError::CfbCorrupted`] if a child index, cycle, or stream is corrupt.
     pub fn extract_sub_storage(&self, name: &str) -> Result<Vec<u8>> {
         use crate::cfb::header::CfbVersion;
         use crate::cfb::writer::CfbWriter;
@@ -430,10 +472,17 @@ impl CfbReader {
 
         let mut writer = CfbWriter::new(CfbVersion::V3).with_root_clsid(entry.storage_clsid());
 
+        let mut visited = HashSet::new();
         let mut queue = vec![entry.child()];
         while let Some(current_id) = queue.pop() {
             if current_id == StreamId::NO_STREAM {
                 continue;
+            }
+            if !visited.insert(current_id.as_u32()) {
+                return Err(MsiError::CfbCorrupted {
+                    offset: 0,
+                    reason: "Cycle detected in CFB sub-storage directory tree".into(),
+                });
             }
             let idx = current_id.as_u32() as usize;
             if idx >= self.directory_entries.len() {
@@ -489,10 +538,21 @@ impl CfbReader {
     ///
     /// # Returns
     ///
-    /// The matching [`StreamId`], or `None` if not found.
-    fn find_in_tree(&self, root_id: StreamId, target_name: &str) -> Option<StreamId> {
+    /// `Ok(Some(StreamId))` if found, or `Ok(None)` if absent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MsiError::CfbCorrupted`] if a cycle is encountered in the sibling links.
+    fn find_in_tree(&self, root_id: StreamId, target_name: &str) -> Result<Option<StreamId>> {
+        let mut visited = HashSet::new();
         let mut current_id = root_id;
         while current_id.is_valid() {
+            if !visited.insert(current_id.as_u32()) {
+                return Err(MsiError::CfbCorrupted {
+                    offset: 0,
+                    reason: "Cycle detected in CFB directory Red-Black tree".into(),
+                });
+            }
             let idx = current_id.as_u32() as usize;
             let Some(entry) = self.directory_entries.get(idx) else {
                 break;
@@ -506,11 +566,11 @@ impl CfbReader {
                     current_id = entry.right_sibling();
                 }
                 Ordering::Equal => {
-                    return Some(current_id);
+                    return Ok(Some(current_id));
                 }
             }
         }
-        None
+        Ok(None)
     }
 
     /// Finds a directory entry by its stream name under the root storage.
@@ -525,10 +585,11 @@ impl CfbReader {
     ///
     /// # Errors
     ///
-    /// Returns [`MsiError::StreamNotFound`] if no entry with this name exists.
+    /// Returns [`MsiError::StreamNotFound`] if no entry with this name exists, or
+    /// [`MsiError::CfbCorrupted`] if the directory Red-Black tree contains a cycle.
     pub fn find_entry(&self, name: &str) -> Result<&DirectoryEntry> {
         let root_child = crate::error::slice_get(&self.directory_entries, 0)?.child();
-        let Some(stream_id) = self.find_in_tree(root_child, name) else {
+        let Some(stream_id) = self.find_in_tree(root_child, name)? else {
             return Err(MsiError::StreamNotFound {
                 name: name.to_string(),
             });
@@ -1333,5 +1394,108 @@ mod extra_coverage_tests {
 
         let res = CfbReader::new(&buf);
         assert!(matches!(res, Err(MsiError::SectorChainCycle { sector: 0 })));
+    }
+
+    /// Verifies `CfbReader::new`, `find_in_tree`, and `extract_sub_storage` reject directory cycles without hanging.
+    #[test]
+    fn test_cfb_directory_cycles_rejected() -> Result<()> {
+        use crate::cfb::writer::CfbWriter;
+
+        let mut writer = CfbWriter::new(CfbVersion::V3);
+        writer.add_stream("AA", b"1")?;
+        writer.add_stream("ZZ", b"2")?;
+        let mut cfb_bytes = writer.build();
+
+        // Corrupt entry 1 (left_sibling -> 2) and entry 2 (right_sibling -> 1) in directory sector
+        let header = CfbHeader::parse(&cfb_bytes)?;
+        let dir_offset = ((header.first_dir_sector().as_u32() as usize).saturating_add(1))
+            << header.sector_shift();
+        let entry1_left = dir_offset.saturating_add(128).saturating_add(68);
+        let entry2_right = dir_offset.saturating_add(256).saturating_add(72);
+        crate::error::slice_copy(
+            cfb_bytes.as_mut(),
+            entry1_left..entry1_left + 4,
+            &2_u32.to_le_bytes(),
+        );
+        crate::error::slice_copy(
+            cfb_bytes.as_mut(),
+            entry2_right..entry2_right + 4,
+            &1_u32.to_le_bytes(),
+        );
+        crate::check!(matches!(
+            CfbReader::new(&cfb_bytes),
+            Err(MsiError::CfbCorrupted { .. })
+        ));
+
+        // Also cover out-of-bounds sibling link in validate_directory_tree (Some vs None branch)
+        let mut writer2 = CfbWriter::new(CfbVersion::V3);
+        writer2.add_stream("AA", b"1")?;
+        let mut oob_bytes = writer2.build();
+        let hdr2 = CfbHeader::parse(&oob_bytes)?;
+        let dir_off2 =
+            ((hdr2.first_dir_sector().as_u32() as usize).saturating_add(1)) << hdr2.sector_shift();
+        let e1_left = dir_off2.saturating_add(128).saturating_add(68);
+        crate::error::slice_copy(
+            oob_bytes.as_mut(),
+            e1_left..e1_left + 4,
+            &99_u32.to_le_bytes(),
+        );
+        let oob_reader = CfbReader::new(&oob_bytes)?;
+        crate::check!(oob_reader.find_entry("A").is_err());
+
+        // Direct find_in_tree cycle check (sibling cycle, right-child cycle, root self-loop)
+        let mut root = DirectoryEntry::new("Root Entry", ObjectType::Root);
+        root.set_child(StreamId::new(1));
+        let mut node_a = DirectoryEntry::new("AA", ObjectType::Stream);
+        node_a.set_right_sibling(StreamId::new(2));
+        let mut node_b = DirectoryEntry::new("ZZ", ObjectType::Stream);
+        node_b.set_left_sibling(StreamId::new(1));
+        let direct_reader = CfbReader {
+            directory_entries: vec![root.clone(), node_a, node_b],
+            ..CfbReader::default()
+        };
+        crate::check!(matches!(
+            direct_reader.find_entry("MM"),
+            Err(MsiError::CfbCorrupted { .. })
+        ));
+
+        let mut right_self = DirectoryEntry::new("AA", ObjectType::Stream);
+        right_self.set_right_sibling(StreamId::new(1));
+        let right_cycle_reader = CfbReader {
+            directory_entries: vec![root.clone(), right_self],
+            ..CfbReader::default()
+        };
+        crate::check!(matches!(
+            right_cycle_reader.find_entry("ZZ"),
+            Err(MsiError::CfbCorrupted { .. })
+        ));
+
+        let mut root_loop_node = DirectoryEntry::new("ZZ", ObjectType::Stream);
+        root_loop_node.set_left_sibling(StreamId::new(1));
+        let root_self_reader = CfbReader {
+            directory_entries: vec![root, root_loop_node],
+            ..CfbReader::default()
+        };
+        crate::check!(matches!(
+            root_self_reader.find_entry("AA"),
+            Err(MsiError::CfbCorrupted { .. })
+        ));
+
+        // Direct extract_sub_storage self-loop check
+        let mut root2 = DirectoryEntry::new("Root Entry", ObjectType::Root);
+        root2.set_child(StreamId::new(1));
+        let mut storage = DirectoryEntry::new("Sub", ObjectType::Storage);
+        storage.set_child(StreamId::new(2));
+        let mut loop_stream = DirectoryEntry::new("X", ObjectType::Stream);
+        loop_stream.set_left_sibling(StreamId::new(2));
+        let sub_reader = CfbReader {
+            directory_entries: vec![root2, storage, loop_stream],
+            ..CfbReader::default()
+        };
+        crate::check!(matches!(
+            sub_reader.extract_sub_storage("Sub"),
+            Err(MsiError::CfbCorrupted { .. })
+        ));
+        Ok(())
     }
 }

@@ -62,7 +62,7 @@ fn test_resolve_directories_hierarchy_and_overrides() -> Result<()> {
 
     let mut context = EvaluationContext::new();
     context.set_property("TARGETDIR", "/custom/root");
-    let resolved = resolve_directories(&db, &mut context);
+    let resolved = resolve_directories(&db, &mut context)?;
 
     crate::check_eq!(
         resolved.get("TARGETDIR"),
@@ -145,7 +145,7 @@ fn test_resolve_directories_edge_cases_and_deep_chains() -> Result<()> {
     );
 
     let mut context = EvaluationContext::new();
-    let resolved = resolve_directories(&db, &mut context);
+    let resolved = resolve_directories(&db, &mut context)?;
     for key in [
         "TARGETDIR",
         "RootParent",
@@ -176,8 +176,25 @@ fn test_resolve_directories_edge_cases_and_deep_chains() -> Result<()> {
         ]),
     );
     let mut dir_ctx_chain = EvaluationContext::new();
-    let chain_resolved = resolve_directories(&dir_db_chain, &mut dir_ctx_chain);
+    let chain_resolved = resolve_directories(&dir_db_chain, &mut dir_ctx_chain)?;
     crate::check!(chain_resolved.contains_key("D16"));
+    Ok(())
+}
+
+/// Verifies `Transaction::prepare` rejects malicious `Directory.DefaultDir` traversal segments.
+#[test]
+fn test_resolve_directories_rejects_defaultdir_traversal() -> Result<()> {
+    let mut bad_dir_db = LinkedDatabase::new()?;
+    bad_dir_db.add_record(
+        "Directory",
+        Record::with_fields(vec![
+            FieldValue::String("BAD_DIR".to_string()),
+            FieldValue::String("TARGETDIR".to_string()),
+            FieldValue::String("safe:..|..".to_string()),
+        ]),
+    );
+    let tx_bad = Transaction::new(bad_dir_db, EvaluationContext::new(), DiskCostEngine::new());
+    crate::check!(tx_bad.prepare().is_err());
     Ok(())
 }
 
@@ -591,6 +608,48 @@ fn populate_matrix_files_shortcuts_and_components(db: &mut LinkedDatabase) {
             FieldValue::String("comp_null_dir".to_string()),
             FieldValue::String("{22222222-2222-3333-4444-555555555555}".to_string()),
             FieldValue::Null,
+        ]),
+    );
+    populate_matrix_registry_prefixes(db);
+}
+
+/// Populates `Registry` rows covering `#`-prefixed MSI value encodings and malformed format brackets.
+///
+/// # Arguments
+///
+/// * `db` - Mutable [`LinkedDatabase`].
+fn populate_matrix_registry_prefixes(db: &mut LinkedDatabase) {
+    for (idx, (rk, rn, rv)) in [
+        (r"Software\App", "Escaped", "##literal_hash"),
+        (r"Software\App", "Expand", r"#%%SystemRoot%\bin"),
+        (r"Software\App", "HexLower", "#x0a0b"),
+        (r"Software\App", "HexUpper", "#X0C0D"),
+        (r"Software\App", "IntVal", "#42"),
+        (r"Software\App", "MultiVal", "alpha[~]beta"),
+        (r"Software\App", "MultiUnclosed", "alpha[~]beta[UNCLOSED"),
+        (r"Software\[UNCLOSED", "[UNCLOSED_NAME", "[UNCLOSED_VAL"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        db.add_record(
+            "Registry",
+            Record::with_fields(vec![
+                FieldValue::String(format!("reg_edge_{idx}")),
+                FieldValue::Short(2),
+                FieldValue::String(rk.to_string()),
+                FieldValue::String(rn.to_string()),
+                FieldValue::String(rv.to_string()),
+                FieldValue::String("comp1".to_string()),
+            ]),
+        );
+    }
+    db.add_record(
+        "CustomSeq",
+        Record::with_fields(vec![
+            FieldValue::String("WriteRegistryValues".to_string()),
+            FieldValue::Null,
+            FieldValue::Short(550),
         ]),
     );
 }

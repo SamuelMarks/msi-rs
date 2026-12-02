@@ -132,7 +132,7 @@ fn prepare_service_action(
                     Some(&FieldValue::Long(s)) => u32::try_from(s).unwrap_or(2),
                     _ => 2,
                 };
-                let comp = match si.get(10) {
+                let comp = match si.get(11).or_else(|| si.get(10)) {
                     Some(FieldValue::String(c)) => c.as_str(),
                     _ => "",
                 };

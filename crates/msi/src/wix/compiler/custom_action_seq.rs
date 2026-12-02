@@ -36,7 +36,7 @@ pub(super) fn compile_custom_action(
         element: "CustomAction".to_string(),
         message: "missing required 'Id' attribute".to_string(),
     })?;
-    let (source, target, mut ca_type) = resolve_custom_action_target(child, section);
+    let (source, target, mut ca_type) = resolve_custom_action_target(child, ca_id, section)?;
 
     let bitness_rule = ComponentBitnessRule::parse_from_attributes(
         "CustomAction",
@@ -90,54 +90,105 @@ pub(super) fn compile_custom_action(
 /// # Arguments
 ///
 /// * `child` - `<CustomAction>` [`XmlNode`].
+/// * `ca_id` - Custom action identifier used in diagnostic messages.
 /// * `section` - Active [`IntermediateSection`] receiving `Binary`/`File`/`Directory` references.
 ///
 /// # Returns
 ///
 /// Tuple `(source, target, base_ca_type)`.
+///
+/// # Errors
+///
+/// Returns [`MsiError::WixCompiler`] if no valid `CustomAction` source/target attribute combination is specified.
 fn resolve_custom_action_target<'a>(
     child: &'a XmlNode,
+    ca_id: &str,
     section: &mut IntermediateSection,
-) -> (&'a str, &'a str, i16) {
-    match (
-        child.attribute("BinaryKey"),
-        child.attribute("FileKey"),
-        child.attribute("Property"),
-        child.attribute("Directory"),
-        child.attribute("Script"),
-        child.attribute("Error"),
-    ) {
-        (Some(bin), _, _, _, _, _) => {
-            section.add_reference(Reference::new("Binary", bin));
-            match (
-                child.attribute("VBScriptCall"),
-                child.attribute("JScriptCall"),
-                child.attribute("DllEntry"),
-                child.attribute("ExeCommand"),
-            ) {
-                (Some(vbs), _, _, _) => (bin, vbs, 6),
-                (None, Some(js), _, _) => (bin, js, 5),
-                (None, None, Some(dll), _) => (bin, dll, 1),
-                (None, None, None, Some(exe)) => (bin, exe, 2),
-                _ => (bin, "", 1),
-            }
+) -> Result<(&'a str, &'a str, i16)> {
+    let bin_opt = child
+        .attribute("BinaryKey")
+        .or_else(|| child.attribute("BinaryRef"));
+    let file_opt = child
+        .attribute("FileKey")
+        .or_else(|| child.attribute("FileRef"));
+
+    if let Some(bin) = bin_opt {
+        section.add_reference(Reference::new("Binary", bin));
+        return match (
+            child.attribute("VBScriptCall"),
+            child.attribute("JScriptCall"),
+            child.attribute("DllEntry"),
+            child.attribute("ExeCommand"),
+        ) {
+            (Some(vbs), _, _, _) => Ok((bin, vbs, 6)),
+            (None, Some(js), _, _) => Ok((bin, js, 5)),
+            (None, None, Some(dll), _) => Ok((bin, dll, 1)),
+            (None, None, None, Some(exe)) => Ok((bin, exe, 2)),
+            _ => Err(MsiError::WixCompiler {
+                element: "CustomAction".to_string(),
+                message: format!(
+                    "CustomAction '{ca_id}' with BinaryKey/BinaryRef requires DllEntry, ExeCommand, VBScriptCall, or JScriptCall"
+                ),
+            }),
+        };
+    }
+
+    if let Some(file) = file_opt {
+        section.add_reference(Reference::new("File", file));
+        return match (
+            child.attribute("VBScriptCall"),
+            child.attribute("JScriptCall"),
+            child.attribute("DllEntry"),
+            child.attribute("ExeCommand"),
+        ) {
+            (Some(vbs), _, _, _) => Ok((file, vbs, 22)),
+            (None, Some(js), _, _) => Ok((file, js, 21)),
+            (None, None, Some(dll), _) => Ok((file, dll, 17)),
+            (None, None, None, Some(exe)) => Ok((file, exe, 18)),
+            _ => Err(MsiError::WixCompiler {
+                element: "CustomAction".to_string(),
+                message: format!(
+                    "CustomAction '{ca_id}' with FileKey/FileRef requires ExeCommand, DllEntry, VBScriptCall, or JScriptCall"
+                ),
+            }),
+        };
+    }
+
+    if let Some(prop) = child.attribute("Property") {
+        if let Some(val) = child.attribute("Value") {
+            return Ok((prop, val, 51));
         }
-        (None, Some(file), _, _, _, _) => {
-            section.add_reference(Reference::new("File", file));
-            (file, child.attribute("ExeCommand").unwrap_or(""), 18)
+        if let Some(exe) = child.attribute("ExeCommand") {
+            return Ok((prop, exe, 50));
         }
-        (None, None, Some(prop), _, _, _) => (prop, child.attribute("Value").unwrap_or(""), 51),
-        (None, None, None, Some(dir), _, _) => {
-            section.add_reference(Reference::new("Directory", dir));
-            child.attribute("Value").map_or_else(
-                || (dir, child.attribute("ExeCommand").unwrap_or(""), 34),
-                |val| (dir, val, 35),
-            )
+        if let Some(vbs) = child.attribute("VBScriptCall") {
+            return Ok((prop, vbs, 54));
         }
-        (None, None, None, None, Some("vbscript"), _) => ("", child.text.as_str(), 6),
-        (None, None, None, None, Some("jscript"), _) => ("", child.text.as_str(), 5),
-        (None, None, None, None, _, Some(err)) => ("", err, 19),
-        _ => ("", "", 1),
+        if let Some(js) = child.attribute("JScriptCall") {
+            return Ok((prop, js, 53));
+        }
+    }
+
+    if let Some(dir) = child.attribute("Directory") {
+        section.add_reference(Reference::new("Directory", dir));
+        if let Some(val) = child.attribute("Value") {
+            return Ok((dir, val, 35));
+        }
+        if let Some(exe) = child.attribute("ExeCommand") {
+            return Ok((dir, exe, 34));
+        }
+    }
+
+    match (child.attribute("Script"), child.attribute("Error")) {
+        (Some("vbscript"), _) => Ok(("", child.text.as_str(), 6)),
+        (Some("jscript"), _) => Ok(("", child.text.as_str(), 5)),
+        (_, Some(err)) => Ok(("", err, 19)),
+        _ => Err(MsiError::WixCompiler {
+            element: "CustomAction".to_string(),
+            message: format!(
+                "CustomAction '{ca_id}' lacks a valid source/target attribute combination"
+            ),
+        }),
     }
 }
 
@@ -283,6 +334,288 @@ pub(super) fn compile_embedded_chainer(
     Ok(())
 }
 
+/// Compiles a `<ServiceConfig>` or `<util:ServiceConfig>` element into `MsiServiceConfig`.
+///
+/// # Arguments
+///
+/// * `cfg_node` - `<ServiceConfig>` or `<util:ServiceConfig>` [`XmlNode`].
+/// * `default_svc_name` - Enclosing `<ServiceInstall>` service name, if nested.
+/// * `comp_name` - Enclosing component identifier.
+/// * `tables` - Mutable intermediate table map receiving `MsiServiceConfig` rows.
+#[allow(
+    clippy::redundant_pub_crate,
+    reason = "Visibility restricted to crate under workspace -D unreachable-pub"
+)]
+pub(crate) fn compile_service_config_element(
+    cfg_node: &XmlNode,
+    default_svc_name: Option<&str>,
+    comp_name: &str,
+    tables: &mut HashMap<String, IntermediateTable>,
+) {
+    let svc_name = cfg_node
+        .attribute("ServiceName")
+        .or(default_svc_name)
+        .unwrap_or("Service1");
+
+    let mut event: i32 = 0;
+    if cfg_node
+        .attribute("OnInstall")
+        .is_some_and(|s| s.eq_ignore_ascii_case("yes"))
+    {
+        event |= 0x01;
+    }
+    if cfg_node
+        .attribute("OnUninstall")
+        .is_some_and(|s| s.eq_ignore_ascii_case("yes"))
+    {
+        event |= 0x02;
+    }
+    if cfg_node
+        .attribute("OnReinstall")
+        .is_some_and(|s| s.eq_ignore_ascii_case("yes"))
+    {
+        event |= 0x04;
+    }
+    if event == 0 {
+        event = 0x01;
+    }
+
+    let mut emitted = Vec::new();
+    if let Some(delayed) = cfg_node.attribute("DelayedAutoStart") {
+        let arg = if delayed.eq_ignore_ascii_case("yes") || delayed == "1" {
+            "1"
+        } else {
+            "0"
+        };
+        emitted.push(("DelayedAutoStart", 3_i32, arg.to_string()));
+    }
+    if let Some(fa_flag) = cfg_node.attribute("FailureActionsWhen") {
+        let arg = if fa_flag.eq_ignore_ascii_case("failedToStopOrReturnedNonZero")
+            || fa_flag.eq_ignore_ascii_case("yes")
+            || fa_flag == "1"
+        {
+            "1"
+        } else {
+            "0"
+        };
+        emitted.push(("FailureActionsWhen", 4_i32, arg.to_string()));
+    }
+    if let Some(sid) = cfg_node.attribute("ServiceSid") {
+        let arg = match sid {
+            "unrestricted" => "1",
+            "restricted" => "3",
+            _ => "0",
+        };
+        emitted.push(("ServiceSid", 5_i32, arg.to_string()));
+    }
+    if let Some(preshut) = cfg_node.attribute("PreshutdownTimeout") {
+        emitted.push(("PreshutdownTimeout", 7_i32, preshut.to_string()));
+    }
+
+    let cfg_tbl = tables
+        .entry("MsiServiceConfig".to_string())
+        .or_insert_with(|| IntermediateTable::new("MsiServiceConfig"));
+    for (suffix, cfg_type, arg_val) in emitted {
+        let id = cfg_node.attribute("Id").map_or_else(
+            || {
+                generate_deterministic_id(
+                    "svccfg",
+                    &format!("{comp_name}_{svc_name}_{suffix}_{cfg_type}"),
+                )
+            },
+            ToString::to_string,
+        );
+        cfg_tbl.push_record(Record::with_fields(vec![
+            FieldValue::String(id),
+            FieldValue::String(svc_name.to_string()),
+            FieldValue::Long(event),
+            FieldValue::Long(cfg_type),
+            FieldValue::String(arg_val),
+            FieldValue::String(comp_name.to_string()),
+        ]));
+    }
+
+    if cfg_node.attribute("FirstFailureActionType").is_some()
+        || cfg_node.attribute("SecondFailureActionType").is_some()
+        || cfg_node.attribute("ThirdFailureActionType").is_some()
+    {
+        compile_service_config_failure_actions(cfg_node, default_svc_name, comp_name, tables);
+    }
+}
+
+/// Maps a `WiX` failure action name (`none`, `restart`, `reboot`, `runCommand`) to its MSI integer string.
+fn parse_failure_action_code(raw: &str) -> &'static str {
+    if raw.eq_ignore_ascii_case("restart") {
+        "1"
+    } else if raw.eq_ignore_ascii_case("reboot") {
+        "2"
+    } else if raw.eq_ignore_ascii_case("runCommand") || raw.eq_ignore_ascii_case("run_command") {
+        "3"
+    } else {
+        "0"
+    }
+}
+
+/// Compiles `<ServiceConfigFailureActions>` or `<util:ServiceConfig FirstFailureActionType=...>` into `MsiServiceConfigFailureActions`.
+///
+/// # Arguments
+///
+/// * `fa_node` - `<ServiceConfigFailureActions>` or `<util:ServiceConfig>` [`XmlNode`].
+/// * `default_svc_name` - Enclosing `<ServiceInstall>` service name, if nested.
+/// * `comp_name` - Enclosing component identifier.
+/// * `tables` - Mutable intermediate table map receiving `MsiServiceConfigFailureActions` rows.
+#[allow(
+    clippy::redundant_pub_crate,
+    reason = "Visibility restricted to crate under workspace -D unreachable-pub"
+)]
+pub(crate) fn compile_service_config_failure_actions(
+    fa_node: &XmlNode,
+    default_svc_name: Option<&str>,
+    comp_name: &str,
+    tables: &mut HashMap<String, IntermediateTable>,
+) {
+    let svc_name = fa_node
+        .attribute("ServiceName")
+        .or(default_svc_name)
+        .unwrap_or("Service1");
+
+    let mut event: i16 = 0;
+    if fa_node
+        .attribute("OnInstall")
+        .is_some_and(|s| s.eq_ignore_ascii_case("yes"))
+    {
+        event |= 0x01;
+    }
+    if fa_node
+        .attribute("OnUninstall")
+        .is_some_and(|s| s.eq_ignore_ascii_case("yes"))
+    {
+        event |= 0x02;
+    }
+    if fa_node
+        .attribute("OnReinstall")
+        .is_some_and(|s| s.eq_ignore_ascii_case("yes"))
+    {
+        event |= 0x04;
+    }
+    if event == 0 {
+        event = 0x01;
+    }
+
+    let reset_period: Option<i32> = fa_node
+        .attribute("ResetPeriod")
+        .and_then(|s| s.parse::<i32>().ok())
+        .or_else(|| {
+            fa_node
+                .attribute("ResetPeriodInDays")
+                .and_then(|s| s.parse::<i32>().ok())
+                .map(|d| d.saturating_mul(86_400))
+        });
+
+    let default_delay_ms = fa_node
+        .attribute("RestartServiceDelayInSeconds")
+        .and_then(|s| s.parse::<i32>().ok())
+        .map_or_else(
+            || "0".to_string(),
+            |sec| sec.saturating_mul(1_000).to_string(),
+        );
+
+    let mut action_codes: Vec<&str> = Vec::new();
+    let mut delay_codes: Vec<String> = Vec::new();
+
+    for sub in &fa_node.children {
+        let local = sub.tag.rsplit(':').next().unwrap_or(&sub.tag);
+        if local == "Failure" {
+            action_codes.push(parse_failure_action_code(
+                sub.attribute("Action").unwrap_or("none"),
+            ));
+            delay_codes.push(
+                sub.attribute("Delay")
+                    .map_or_else(|| default_delay_ms.clone(), ToString::to_string),
+            );
+        }
+    }
+
+    if action_codes.is_empty() {
+        for attr in [
+            "FirstFailureActionType",
+            "SecondFailureActionType",
+            "ThirdFailureActionType",
+        ] {
+            if let Some(act_str) = fa_node.attribute(attr) {
+                action_codes.push(parse_failure_action_code(act_str));
+                delay_codes.push(default_delay_ms.clone());
+            }
+        }
+    }
+
+    let id = fa_node.attribute("Id").map_or_else(
+        || generate_deterministic_id("svcfa", &format!("{comp_name}_{svc_name}")),
+        ToString::to_string,
+    );
+    let cmd = fa_node
+        .attribute("Command")
+        .or_else(|| fa_node.attribute("ProgramCommandLine"))
+        .map(ToString::to_string);
+    let reboot_msg = fa_node.attribute("RebootMessage").map(ToString::to_string);
+
+    tables
+        .entry("MsiServiceConfigFailureActions".to_string())
+        .or_insert_with(|| IntermediateTable::new("MsiServiceConfigFailureActions"))
+        .push_record(Record::with_fields(vec![
+            FieldValue::String(id),
+            FieldValue::String(svc_name.to_string()),
+            FieldValue::Short(event),
+            reset_period.map_or(FieldValue::Null, FieldValue::Long),
+            reboot_msg.map_or(FieldValue::Null, FieldValue::String),
+            cmd.map_or(FieldValue::Null, FieldValue::String),
+            if action_codes.is_empty() {
+                FieldValue::Null
+            } else {
+                FieldValue::String(action_codes.join("[~]"))
+            },
+            if delay_codes.is_empty() {
+                FieldValue::Null
+            } else {
+                FieldValue::String(delay_codes.join("[~]"))
+            },
+            FieldValue::String(comp_name.to_string()),
+        ]));
+}
+
+/// Formats `<ServiceInstall>` dependency strings (`[~]`-separated and `[~][~]`-terminated).
+fn format_service_dependencies(child: &XmlNode) -> FieldValue {
+    let mut dep_items: Vec<String> = Vec::new();
+    if let Some(attr_dep) = child.attribute("Dependencies").filter(|s| !s.is_empty()) {
+        dep_items.push(attr_dep.to_string());
+    }
+    for sub in &child.children {
+        let local = sub.tag.rsplit(':').next().unwrap_or(&sub.tag);
+        if local == "ServiceDependency" {
+            if let Some(dep_id) = sub.attribute("Id") {
+                if sub
+                    .attribute("Group")
+                    .is_some_and(|g| g.eq_ignore_ascii_case("yes"))
+                {
+                    dep_items.push(format!("+{dep_id}"));
+                } else {
+                    dep_items.push(dep_id.to_string());
+                }
+            }
+        }
+    }
+    if dep_items.is_empty() {
+        FieldValue::Null
+    } else {
+        let joined = dep_items.join("[~]");
+        if joined.ends_with("[~][~]") {
+            FieldValue::String(joined)
+        } else {
+            FieldValue::String(format!("{joined}[~][~]"))
+        }
+    }
+}
+
 /// Compiles a `<ServiceInstall>` element into `ServiceInstall` and optional `MsiServiceConfig` tables.
 ///
 /// # Arguments
@@ -316,16 +649,23 @@ pub(super) fn compile_service_install(
         "disabled" => 4,
         _ => 2,
     };
-    let error_control = match child.attribute("ErrorControl").unwrap_or("normal") {
+    let mut error_control = match child.attribute("ErrorControl").unwrap_or("normal") {
         "ignore" => 0,
         "severe" => 2,
         "critical" => 3,
         _ => 1,
     };
+    if child
+        .attribute("Vital")
+        .is_some_and(|s| s.eq_ignore_ascii_case("yes"))
+    {
+        error_control |= 0x8000;
+    }
     let account = child
         .attribute("Account")
         .or_else(|| child.attribute("StartName"))
         .map(ToString::to_string);
+    let dependencies_field = format_service_dependencies(child);
 
     section.add_symbol(Symbol::new("ServiceInstall", svc_id));
     section.add_reference(Reference::new("Component", comp_name));
@@ -345,28 +685,27 @@ pub(super) fn compile_service_install(
             child
                 .attribute("LoadOrderGroup")
                 .map_or(FieldValue::Null, |s| FieldValue::String(s.to_string())),
-            child
-                .attribute("Dependencies")
-                .map_or(FieldValue::Null, |s| FieldValue::String(s.to_string())),
+            dependencies_field,
             account.map_or(FieldValue::Null, FieldValue::String),
             child
                 .attribute("Password")
                 .map_or(FieldValue::Null, |s| FieldValue::String(s.to_string())),
+            child
+                .attribute("Arguments")
+                .map_or(FieldValue::Null, |s| FieldValue::String(s.to_string())),
             FieldValue::String(comp_name.to_string()),
+            child
+                .attribute("Description")
+                .map_or(FieldValue::Null, |s| FieldValue::String(s.to_string())),
         ]));
 
-    if let Some(desc) = child.attribute("Description") {
-        tables
-            .entry("MsiServiceConfig".to_string())
-            .or_insert_with(|| IntermediateTable::new("MsiServiceConfig"))
-            .push_record(Record::with_fields(vec![
-                FieldValue::String(format!("{svc_id}_Config")),
-                FieldValue::String(svc_name.to_string()),
-                FieldValue::Long(1),
-                FieldValue::Long(1),
-                FieldValue::String(desc.to_string()),
-                FieldValue::String(comp_name.to_string()),
-            ]));
+    for sub in &child.children {
+        let local = sub.tag.rsplit(':').next().unwrap_or(&sub.tag);
+        if local == "ServiceConfig" {
+            compile_service_config_element(sub, Some(svc_name), comp_name, tables);
+        } else if local == "ServiceConfigFailureActions" {
+            compile_service_config_failure_actions(sub, Some(svc_name), comp_name, tables);
+        }
     }
 }
 
@@ -664,42 +1003,4 @@ pub(super) fn compile_sql_script(
             sequence.map_or(FieldValue::Null, FieldValue::Long),
         ]));
     Ok(())
-}
-
-/// Compiles unrecognized prefixed `WiX` extension elements into `_<prefix:Tag>` staging tables.
-///
-/// # Arguments
-///
-/// * `child` - Prefixed extension [`XmlNode`].
-/// * `parent_id` - Enclosing component identifier, if any.
-/// * `section` - Active [`IntermediateSection`].
-/// * `tables` - Mutable intermediate table map.
-pub(super) fn compile_extension_element(
-    child: &XmlNode,
-    parent_id: Option<&str>,
-    section: &mut IntermediateSection,
-    tables: &mut HashMap<String, IntermediateTable>,
-) {
-    let id = child.attribute("Id").unwrap_or("ExtensionItem");
-    section.add_symbol(Symbol::new("Extension", id));
-    if let Some(parent) = parent_id {
-        section.add_reference(Reference::new("Component", parent));
-    }
-
-    let tag = &child.tag;
-    let mut fields = vec![
-        FieldValue::String(id.to_string()),
-        FieldValue::String(tag.clone()),
-    ];
-    if let Some(val) = child
-        .attribute("Value")
-        .or_else(|| child.attribute("Name"))
-        .or_else(|| child.attribute("Target"))
-    {
-        fields.push(FieldValue::String(val.to_string()));
-    }
-    tables
-        .entry(format!("_{tag}"))
-        .or_insert_with(|| IntermediateTable::new(format!("_{tag}")))
-        .push_record(Record::with_fields(fields));
 }

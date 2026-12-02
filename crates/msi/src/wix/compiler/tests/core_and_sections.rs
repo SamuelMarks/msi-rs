@@ -47,15 +47,12 @@ fn test_compiler_with_extensions_and_util_namespace() {
     let xml = r#"
 <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi"
      xmlns:util="http://schemas.microsoft.com/wix/UtilExtension"
-     xmlns:unreg="http://schemas.microsoft.com/wix/UnregisteredExtension"
      OtherAttr="ignored">
     <Product Id="{12345678-1234-1234-1234-1234567890AB}" Name="MyApp" Version="2.0.0" Manufacturer="Acme">
         <Package Description="Installer" />
         <Directory Id="TARGETDIR" Name="SourceDir">
             <Component Id="MainComp" Guid="{11111111-1111-1111-1111-111111111111}">
                 <util:User Id="usr1" Name="admin" Domain="WORKGROUP" />
-                <unreg:UnknownCustomTag Id="c1" />
-                <unknownprefix:Tag Id="c2" />
             </Component>
         </Directory>
     </Product>
@@ -66,9 +63,8 @@ fn test_compiler_with_extensions_and_util_namespace() {
     registry.register(std::sync::Arc::new(
         crate::wix::extensions::util::UtilExtension::new(),
     ));
-    let obj = Compiler::with_extensions(registry)
-        .compile(&root)
-        .unwrap_or_default();
+    let compiler = Compiler::with_extensions(registry);
+    let obj = compiler.compile(&root).unwrap_or_default();
     assert_eq!(obj.sections.len(), 1);
     assert!(obj
         .sections
@@ -78,6 +74,10 @@ fn test_compiler_with_extensions_and_util_namespace() {
         .tables
         .iter()
         .any(|t| t.name == "_util:User"));
+
+    let unreg_xml = r#"<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi" xmlns:unreg="http://schemas.microsoft.com/wix/UnregisteredExtension"><Product Id="{12345678-1234-1234-1234-1234567890AB}" Name="MyApp" Version="2.0.0" Manufacturer="Acme"><unreg:UnknownCustomTag Id="c1" /></Product></Wix>"#;
+    let unreg_root = XmlParser::new().parse(unreg_xml).unwrap_or_default();
+    assert!(compiler.compile(&unreg_root).is_err());
 }
 
 /// Verifies `<Product>`, `<Package>`, `<Media>`, `<Directory>`, `<Component>`, `<File>`, and `<Feature>` compilation.

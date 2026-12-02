@@ -34,8 +34,24 @@ pub struct WixlOptions {
     pub verbose: bool,
     /// Enable UI dialogs (`-u`, `--ui`).
     pub ui: bool,
+    /// Loaded `WiX` / `wixl` extensions (`-e`, `--ext`).
+    pub extensions: Vec<String>,
     /// Input `.wxs` source manifests to compile and link.
     pub sources: Vec<PathBuf>,
+}
+
+/// Maps short `wixl` extension aliases (`ui`, `util`, `firewall`, etc.) to canonical `WiX` extension names.
+fn canonicalize_wixl_ext(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "ui" => "WixUIExtension".to_string(),
+        "util" => "WixUtilExtension".to_string(),
+        "firewall" => "WixFirewallExtension".to_string(),
+        "netfx" => "WixNetFxExtension".to_string(),
+        "iis" => "WixIIsExtension".to_string(),
+        "sql" => "WixSqlExtension".to_string(),
+        "bal" => "WixBalExtension".to_string(),
+        _ => raw.to_string(),
+    }
 }
 
 impl WixlOptions {
@@ -120,6 +136,23 @@ impl WixlOptions {
                 idx = idx.saturating_add(1);
             } else if arg == "-u" || arg == "--ui" {
                 opts.ui = true;
+                opts.extensions.push("WixUIExtension".to_string());
+                idx = idx.saturating_add(1);
+            } else if arg == "-e" || arg == "--ext" {
+                idx = idx.saturating_add(1);
+                let Some(ext_name) = args.get(idx).filter(|s| !s.starts_with('-')) else {
+                    return Err(MsiError::CliUsage {
+                        tool: "wixl",
+                        reason: "missing argument value for '--ext'".to_string(),
+                    });
+                };
+                opts.extensions.push(canonicalize_wixl_ext(ext_name));
+                idx = idx.saturating_add(1);
+            } else if let Some(ext_name) = arg
+                .strip_prefix("--ext=")
+                .or_else(|| arg.strip_prefix("-e="))
+            {
+                opts.extensions.push(canonicalize_wixl_ext(ext_name));
                 idx = idx.saturating_add(1);
             } else if !arg.starts_with('-') {
                 opts.sources.push(PathBuf::from(arg));
@@ -161,6 +194,7 @@ pub fn run(args: &[String]) -> i32 {
 
     let build_opts = WixBuildOptions {
         arch: opts.arch,
+        extensions: opts.extensions,
         output: opts.output,
         defines: opts.defines,
         include_dirs: opts.include_dirs,
@@ -225,7 +259,50 @@ mod tests {
         assert!(WixlOptions::parse(&["-D".to_string()]).is_err());
         assert!(WixlOptions::parse(&["-I".to_string()]).is_err());
         assert!(WixlOptions::parse(&["-b".to_string()]).is_err());
+        assert!(WixlOptions::parse(&["--ext".to_string()]).is_err());
+        assert!(WixlOptions::parse(&["-e".to_string()]).is_err());
+        assert!(WixlOptions::parse(&[
+            "--ext".to_string(),
+            "-o".to_string(),
+            "out.msi".to_string(),
+            "product.wxs".to_string(),
+        ])
+        .is_err());
         assert!(WixlOptions::parse(&["-a".to_string(), "x64".to_string()]).is_err());
+    }
+
+    #[test]
+    fn test_wixl_options_parse_ext_variants() {
+        let args = vec![
+            "--ext".to_string(),
+            "ui".to_string(),
+            "-e".to_string(),
+            "util".to_string(),
+            "--ext=firewall".to_string(),
+            "-e=netfx".to_string(),
+            "--ext=iis".to_string(),
+            "--ext=sql".to_string(),
+            "--ext=bal".to_string(),
+            "--ext=CustomExt".to_string(),
+            "-o".to_string(),
+            "out.msi".to_string(),
+            "product.wxs".to_string(),
+        ];
+        let opts = WixlOptions::parse(&args).unwrap_or_default();
+        assert_eq!(
+            opts.extensions,
+            vec![
+                "WixUIExtension".to_string(),
+                "WixUtilExtension".to_string(),
+                "WixFirewallExtension".to_string(),
+                "WixNetFxExtension".to_string(),
+                "WixIIsExtension".to_string(),
+                "WixSqlExtension".to_string(),
+                "WixBalExtension".to_string(),
+                "CustomExt".to_string(),
+            ]
+        );
+        assert_eq!(opts.sources, vec![PathBuf::from("product.wxs")]);
     }
 
     #[test]
@@ -360,6 +437,27 @@ mod tests {
             src_file.to_string_lossy().to_string(),
         ];
         assert_eq!(run(&non_verbose_args), 0);
+
+        let ext_parsed = WixlOptions::parse(&[
+            "-e".to_string(),
+            "ui".to_string(),
+            "--ext".to_string(),
+            "util".to_string(),
+            "--ext=firewall".to_string(),
+            "-e=netfx".to_string(),
+            "-e".to_string(),
+            "iis".to_string(),
+            "-e".to_string(),
+            "sql".to_string(),
+            "-e".to_string(),
+            "bal".to_string(),
+            "-e".to_string(),
+            "CustomExt".to_string(),
+            src_file.to_string_lossy().to_string(),
+        ]);
+        assert!(ext_parsed.is_ok());
+        assert!(WixlOptions::parse(&["-e".to_string()]).is_err());
+        assert!(WixlOptions::parse(&["--ext".to_string(), "-v".to_string()]).is_err());
 
         // Error during build execution
         let bad_src = temp_dir.join("bad.wxs");

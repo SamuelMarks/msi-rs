@@ -1024,7 +1024,7 @@ pub fn validate_ice01(db: &LinkedDatabase) -> Option<IceReport> {
     None
 }
 
-/// ICE03: Validates table cell nullability, string bounds, and field data types against `db.catalog`.
+/// ICE03: Validates table cell nullability, string bounds, field data types, and primary-key uniqueness against `db.catalog`.
 ///
 /// # Arguments
 ///
@@ -1032,11 +1032,20 @@ pub fn validate_ice01(db: &LinkedDatabase) -> Option<IceReport> {
 ///
 /// # Returns
 ///
-/// `Some(IceReport)` if any table record violates its column schema, otherwise `None`.
+/// `Some(IceReport)` if any table record violates its column schema or primary-key uniqueness, otherwise `None`.
 #[must_use]
 pub fn validate_ice03(db: &LinkedDatabase) -> Option<IceReport> {
     for (tbl_name, records) in &db.tables {
         if let Some(schema) = db.catalog.get_table(tbl_name) {
+            let pk_indices: Vec<usize> = schema
+                .columns()
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, col)| col.primary_key.then_some(idx))
+                .collect();
+            let mut seen_pks: std::collections::BTreeSet<Vec<FieldValue>> =
+                std::collections::BTreeSet::new();
+
             for (rec_idx, rec) in records.iter().enumerate() {
                 if let Err(err) = rec.validate(tbl_name, schema.columns()) {
                     return Some(
@@ -1046,6 +1055,23 @@ pub fn validate_ice03(db: &LinkedDatabase) -> Option<IceReport> {
                         )
                         .with_table(tbl_name),
                     );
+                }
+                if !pk_indices.is_empty() {
+                    let pk: Vec<FieldValue> = pk_indices
+                        .iter()
+                        .map(|&idx| rec.get(idx).cloned().unwrap_or(FieldValue::Null))
+                        .collect();
+                    if !seen_pks.insert(pk) {
+                        return Some(
+                            IceReport::error(
+                                "ICE03",
+                                format!(
+                                    "table '{tbl_name}' record {rec_idx} has a duplicate primary key"
+                                ),
+                            )
+                            .with_table(tbl_name),
+                        );
+                    }
                 }
             }
         }

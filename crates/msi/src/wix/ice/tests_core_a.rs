@@ -63,6 +63,42 @@ fn test_ice01_ice02_and_ice03() {
     );
     assert!(structural::validate_ice03(&db_ice3).is_some());
 
+    let mut db_ice3_dup = LinkedDatabase::default();
+    db_ice3_dup.tables.insert(
+        "Directory".to_string(),
+        vec![
+            Record::with_fields(vec![
+                FieldValue::String("TARGETDIR".to_string()),
+                FieldValue::Null,
+                FieldValue::String("SourceDir".to_string()),
+            ]),
+            Record::with_fields(vec![
+                FieldValue::String("TARGETDIR".to_string()),
+                FieldValue::Null,
+                FieldValue::String("SourceDir".to_string()),
+            ]),
+        ],
+    );
+    assert!(structural::validate_ice03(&db_ice3_dup).is_some());
+
+    let mut db_ice3_keyless = LinkedDatabase::default();
+    db_ice3_keyless.catalog.upsert_table(
+        crate::database::TableSchema::new("KeylessTbl").with_column(
+            crate::database::column::ColumnDef::new(
+                "Note",
+                crate::database::column::DataType::String { max_len: 64 },
+            )
+            .nullable(),
+        ),
+    );
+    db_ice3_keyless.tables.insert(
+        "KeylessTbl".to_string(),
+        vec![Record::with_fields(vec![FieldValue::String(
+            "ok".to_string(),
+        )])],
+    );
+    assert!(structural::validate_ice03(&db_ice3_keyless).is_none());
+
     let mut db_ice3_unknown = LinkedDatabase::default();
     db_ice3_unknown.tables.insert(
         "UnregisteredCustomTable".to_string(),
@@ -258,7 +294,7 @@ fn test_ice09_component_keypaths() {
     for (comp, attr, kp) in [
         ("CF", Some(0), Some("ValidFile")),
         ("CD", None, Some("ValidDir")),
-        ("CR", Some(0x0010), Some("ValidReg")),
+        ("CR", Some(0x0004), Some("ValidReg")),
         ("CE", Some(0), Some("")),
         ("CN", Some(0), None),
     ] {
@@ -283,7 +319,7 @@ fn test_ice09_component_keypaths() {
             FieldValue::String("CBadReg".to_string()),
             FieldValue::Null,
             FieldValue::String("ValidDir".to_string()),
-            FieldValue::Short(0x0010),
+            FieldValue::Short(0x0004),
             FieldValue::Null,
             FieldValue::String("MissingReg".to_string()),
         ]),

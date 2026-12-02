@@ -261,7 +261,11 @@ impl MsiExtractOptions {
             let mut path = PathBuf::new();
             let mut curr = Some(id.clone());
             let mut components = Vec::new();
+            let mut visited = std::collections::HashSet::new();
             while let Some(c) = curr {
+                if !visited.insert(c.clone()) {
+                    break;
+                }
                 if let Some(n) = names.get(&c) {
                     if !n.is_empty() {
                         components.push(n.clone());
@@ -310,6 +314,33 @@ impl MsiExtractOptions {
         file_map
     }
 
+    /// Validates every `Directory.DefaultDir` segment (`TargetDir` and `SourceDir`) against [`msi::cab::SafeRelativePath`].
+    ///
+    /// # Arguments
+    ///
+    /// * `pkg` - Loaded MSI [`Package`] whose `Directory` table is inspected.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` if all `DefaultDir` entries are safe relative directory names.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MsiError::PathTraversal`] if any `TargetDir` or `SourceDir` segment attempts traversal or uses a reserved device name.
+    fn validate_directory_default_dirs(pkg: &Package) -> Result<(), MsiError> {
+        for r in pkg.database().get_records("Directory") {
+            if let Some(msi::database::FieldValue::String(raw_spec)) = r.get(2) {
+                for half in raw_spec.split(':') {
+                    let seg = half.split('|').next_back().unwrap_or(half);
+                    if !matches!(seg, "" | "." | "SourceDir") {
+                        drop(msi::cab::SafeRelativePath::parse(seg)?);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Executes the extraction or listing operation.
     ///
     /// # Returns
@@ -329,6 +360,7 @@ impl MsiExtractOptions {
             reason: format!("failed opening package '{}': {e}", self.input_msi.display()),
         })?;
 
+        Self::validate_directory_default_dirs(&pkg)?;
         let file_map = Self::build_file_map(&pkg);
 
         if self.list_only {
@@ -1026,6 +1058,33 @@ mod tests {
             )
             .build()
             .unwrap_or_default();
+        no_dir_pkg.database_mut().add_record(
+            "Directory",
+            Record::with_fields(vec![
+                FieldValue::String("CYCLE_DIR".to_string()),
+                FieldValue::String("CYCLE_DIR".to_string()),
+                FieldValue::String("CycleSub".to_string()),
+            ]),
+        );
+        let _cycle_map = MsiExtractOptions::build_file_map(&no_dir_pkg);
+        no_dir_pkg.database_mut().add_record(
+            "Directory",
+            Record::with_fields(vec![
+                FieldValue::String("ESC_DIR".to_string()),
+                FieldValue::String("TARGETDIR".to_string()),
+                FieldValue::String("ok:..|..".to_string()),
+            ]),
+        );
+        let esc_msi = temp_dir.join("esc_defaultdir.msi");
+        drop(no_dir_pkg.save(&esc_msi));
+        assert_eq!(
+            run(&[
+                "-C".to_string(),
+                temp_dir.join("esc_out").to_string_lossy().to_string(),
+                esc_msi.to_string_lossy().to_string(),
+            ]),
+            1
+        );
         no_dir_pkg.database_mut().tables.remove("Directory");
         assert!(MsiExtractOptions::build_file_map(&no_dir_pkg).is_empty());
 

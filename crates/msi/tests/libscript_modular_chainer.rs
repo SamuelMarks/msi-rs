@@ -221,7 +221,7 @@ fn test_standalone_component_service_lifecycle() -> Result<()> {
     let pkg = Package::open(&out_msi)?;
     let db = pkg.database();
 
-    // Verify Component.Attributes has 0x0020 (SharedDllRefCount)
+    // Verify Component.Attributes has 0x0008 (SharedDllRefCount)
     let comp_records = db.get_records("Component");
     msi::check_eq!(comp_records.len(), 1);
     let comp_attrs = match msi::slice_get(comp_records, 0)?.get(3) {
@@ -229,7 +229,7 @@ fn test_standalone_component_service_lifecycle() -> Result<()> {
         Some(FieldValue::Long(v)) => *v,
         _ => 0,
     };
-    msi::check_ne!(comp_attrs & 0x0020, 0);
+    msi::check_ne!(comp_attrs & 0x0008, 0);
 
     // Verify ServiceInstall fields
     let svc_records = db.get_records("ServiceInstall");

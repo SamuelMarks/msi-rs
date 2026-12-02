@@ -13,9 +13,17 @@ use crate::wix::wixobj::{IntermediateSection, IntermediateTable};
 use crate::wix::xml::XmlNode;
 use std::collections::HashMap;
 
-/// Namespace URI for `WiX` Firewall Extension.
+/// Namespace URI for `WiX` v3 Firewall Extension.
 pub const WIX_FIREWALL_EXTENSION_NAMESPACE: &str =
     "http://schemas.microsoft.com/wix/FirewallExtension";
+
+/// Namespace URI for `WiX` v4 Firewall Extension.
+pub const WIX_FIREWALL_EXTENSION_NAMESPACE_V4: &str =
+    "http://wixtoolset.org/schemas/v4/wxs/firewall";
+
+/// Namespace URI for `WiX` v5 Firewall Extension.
+pub const WIX_FIREWALL_EXTENSION_NAMESPACE_V5: &str =
+    "http://wixtoolset.org/schemas/v5/wxs/firewall";
 
 /// Backend implementation for `WixFirewallExtension`.
 #[derive(Debug, Default, Clone, Copy)]
@@ -103,7 +111,11 @@ impl WixExtension for FirewallExtension {
     }
 
     fn supported_namespaces(&self) -> &[&'static str] {
-        &[WIX_FIREWALL_EXTENSION_NAMESPACE]
+        &[
+            WIX_FIREWALL_EXTENSION_NAMESPACE,
+            WIX_FIREWALL_EXTENSION_NAMESPACE_V4,
+            WIX_FIREWALL_EXTENSION_NAMESPACE_V5,
+        ]
     }
 
     fn compile_node(
@@ -125,6 +137,10 @@ impl WixExtension for FirewallExtension {
     }
 
     fn link_database(&self, db: &mut LinkedDatabase) -> Result<()> {
+        use crate::database::catalogs::TableSchema;
+        use crate::database::column::{ColumnDef, DataType};
+        use crate::database::tables::types::StringPoolId;
+
         let has_fw = db
             .tables
             .get("WixFirewallException")
@@ -134,48 +150,78 @@ impl WixExtension for FirewallExtension {
             return Ok(());
         }
 
-        let ca_install = "WixExecFirewallExceptionsInstall".to_string();
-        let ca_uninstall = "WixExecFirewallExceptionsUninstall".to_string();
-        let ca_rollback = "WixExecFirewallExceptionsRollback".to_string();
+        db.catalog.upsert_table(
+            TableSchema::new("WixFirewallException")
+                .with_column(
+                    ColumnDef::new("WixFirewallException", DataType::String { max_len: 72 })
+                        .primary_key(),
+                )
+                .with_column(ColumnDef::new("Name", DataType::String { max_len: 255 }))
+                .with_column(
+                    ColumnDef::new("Program", DataType::String { max_len: 255 }).nullable(),
+                )
+                .with_column(ColumnDef::new("Port", DataType::String { max_len: 32 }).nullable())
+                .with_column(ColumnDef::new("Protocol", DataType::Long))
+                .with_column(ColumnDef::new("Scope", DataType::Long))
+                .with_column(ColumnDef::new("Attributes", DataType::Long))
+                .with_column(ColumnDef::new(
+                    "Component_",
+                    DataType::String { max_len: 72 },
+                )),
+        );
 
-        for ca_name in [&ca_install, &ca_uninstall, &ca_rollback] {
+        drop(db.add_or_merge_record(
+            "Binary",
+            Record::with_fields(vec![
+                FieldValue::String("WixFirewallCA".to_string()),
+                FieldValue::Stream(StringPoolId::new(1)),
+            ]),
+        ));
+        db.embedded_cabinets
+            .entry("Binary.WixFirewallCA".to_string())
+            .or_insert_with(super::minimal_stub_pe_dll);
+
+        let ca_sched_inst = "WixSchedFirewallExceptionsInstall";
+        let ca_sched_uninst = "WixSchedFirewallExceptionsUninstall";
+        let ca_install = "WixExecFirewallExceptionsInstall";
+        let ca_uninstall = "WixExecFirewallExceptionsUninstall";
+        let ca_rollback = "WixExecFirewallExceptionsRollback";
+
+        for (ca_name, ca_type) in [
+            (ca_sched_inst, 1_i16),
+            (ca_sched_uninst, 1_i16),
+            (ca_install, 3073_i16),
+            (ca_uninstall, 3073_i16),
+            (ca_rollback, 3329_i16),
+        ] {
             drop(db.add_or_merge_record(
                 "CustomAction",
                 Record::with_fields(vec![
-                    FieldValue::String(ca_name.clone()),
-                    FieldValue::Long(1), // Type 1 = Native DLL entry point
+                    FieldValue::String(ca_name.to_string()),
+                    FieldValue::Short(ca_type),
                     FieldValue::String("WixFirewallCA".to_string()),
-                    FieldValue::String(ca_name.clone()),
+                    FieldValue::String(ca_name.to_string()),
+                    FieldValue::Null,
                 ]),
             ));
         }
 
-        drop(db.add_or_merge_record(
-            "InstallExecuteSequence",
-            Record::with_fields(vec![
-                FieldValue::String(ca_install),
-                FieldValue::String(String::new()),
-                FieldValue::Long(6608),
-            ]),
-        ));
-
-        drop(db.add_or_merge_record(
-            "InstallExecuteSequence",
-            Record::with_fields(vec![
-                FieldValue::String(ca_uninstall),
-                FieldValue::String("REMOVE=\"ALL\"".to_string()),
-                FieldValue::Long(3299),
-            ]),
-        ));
-
-        drop(db.add_or_merge_record(
-            "InstallExecuteSequence",
-            Record::with_fields(vec![
-                FieldValue::String(ca_rollback),
-                FieldValue::String(String::new()),
-                FieldValue::Long(6607),
-            ]),
-        ));
+        for (act, cond, seq) in [
+            (ca_sched_uninst, Some("VersionNT > 501"), 3297_i16),
+            (ca_uninstall, Some("VersionNT > 501"), 3299_i16),
+            (ca_sched_inst, Some("VersionNT > 501"), 4050_i16),
+            (ca_rollback, Some("VersionNT > 501"), 4051_i16),
+            (ca_install, Some("VersionNT > 501"), 4052_i16),
+        ] {
+            drop(db.add_or_merge_record(
+                "InstallExecuteSequence",
+                Record::with_fields(vec![
+                    FieldValue::String(act.to_string()),
+                    cond.map_or(FieldValue::Null, |c| FieldValue::String(c.to_string())),
+                    FieldValue::Short(seq),
+                ]),
+            ));
+        }
 
         Ok(())
     }
@@ -206,7 +252,11 @@ mod tests {
         assert_eq!(ext_clone.id(), "WixFirewallExtension");
         assert_eq!(
             ext.supported_namespaces(),
-            &[WIX_FIREWALL_EXTENSION_NAMESPACE]
+            &[
+                WIX_FIREWALL_EXTENSION_NAMESPACE,
+                WIX_FIREWALL_EXTENSION_NAMESPACE_V4,
+                WIX_FIREWALL_EXTENSION_NAMESPACE_V5,
+            ]
         );
     }
 

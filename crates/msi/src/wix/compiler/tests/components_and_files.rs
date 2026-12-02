@@ -139,7 +139,7 @@ fn test_compiler_wix_section11_features() {
         ("ComponentGroup", "ProductComponents"),
         ("FeatureGroup", "AllFeatures"),
         ("PackageGroup", "PkgGroup"),
-        ("CustomAction", "SetDirectory_INSTALLDIR"),
+        ("CustomAction", "SetINSTALLDIR"),
     ] {
         assert!(sec.symbols.contains(&Symbol::new(ns, id)));
     }
@@ -387,7 +387,7 @@ fn test_compiler_environment_parts_and_python_search() {
     assert_eq!(env_tbl.records.len(), 5);
     assert_eq!(
         env_tbl.records.first().cloned().unwrap_or_default().get(1),
-        Some(&FieldValue::String("*=PATH".to_string()))
+        Some(&FieldValue::String("=-*PATH".to_string()))
     );
     assert_eq!(
         env_tbl.records.first().cloned().unwrap_or_default().get(2),

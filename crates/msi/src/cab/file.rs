@@ -36,6 +36,48 @@ use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// Checks whether a single path segment names a Windows DOS reserved device (`CON`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`, etc.).
+///
+/// # Arguments
+///
+/// * `segment` - Individual path component without `/` or `\`.
+///
+/// # Returns
+///
+/// `true` if `segment` (ignoring extensions and trailing spaces/dots) matches a reserved device name.
+fn is_windows_reserved_device_segment(segment: &str) -> bool {
+    let stem = segment
+        .split('.')
+        .next()
+        .unwrap_or(segment)
+        .trim_end_matches([' ', '.']);
+    matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 /// Sanitized, canonicalized archive-relative path guaranteed free of directory traversal,
 /// root prefixes, Windows drive designators, NUL bytes, and empty segments.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -101,6 +143,12 @@ impl SafeRelativePath {
                 return Err(MsiError::PathTraversal {
                     entry: raw.to_string(),
                     reason: format!("disallowed path segment '{part}'"),
+                });
+            }
+            if is_windows_reserved_device_segment(part) {
+                return Err(MsiError::PathTraversal {
+                    entry: raw.to_string(),
+                    reason: format!("Windows reserved device name '{part}'"),
                 });
             }
             segments.push(part.to_string());
@@ -812,5 +860,19 @@ mod tests {
 
         // Unterminated filename (remove null byte)
         assert!(CfFile::parse(bytes.get(0..bytes.len() - 1).unwrap_or_default()).is_err());
+    }
+
+    /// Verifies [`SafeRelativePath::parse`] rejects Windows reserved device names.
+    #[test]
+    fn test_safe_relative_path_reserved_devices() {
+        for bad in [
+            "CON", "con.txt", "sub/NUL", "PRN.log", "aux", "COM1.dat", "LPT9",
+        ] {
+            assert!(matches!(
+                SafeRelativePath::parse(bad),
+                Err(MsiError::PathTraversal { .. })
+            ));
+        }
+        assert!(SafeRelativePath::parse("sub/CONFIG.txt").is_ok());
     }
 }

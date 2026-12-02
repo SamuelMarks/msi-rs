@@ -250,7 +250,7 @@ fn test_linker_file_binding_cab_per_component() -> Result<()> {
 
     crate::check!(linker.embedded_cabinets().contains_key("#comp_Comp1.cab"));
     crate::check!(linker.embedded_cabinets().contains_key("#comp_Comp2.cab"));
-    crate::check_ne!(db.get_records("FileHash").len(), 0);
+    crate::check_ne!(db.get_records("MsiFileHash").len(), 0);
     crate::check_eq!(
         crate::error::slice_get(db.get_records("Font"), 0)?.get(1),
         Some(&FieldValue::String("TestFont".to_string()))

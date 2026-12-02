@@ -159,7 +159,10 @@ fn test_cpack_wix_end_to_end_pipeline() -> Result<()> {
     }));
 
     // Verify Localization string was expanded
-    msi::check_eq!(pkg.summary_info().subject.as_deref(), Some("MyCMakeApp"));
+    msi::check_eq!(
+        pkg.summary_info().subject.as_deref(),
+        Some("CPack Automated WiX Package Description")
+    );
 
     // Verify WixUI standard dialogs and controls were injected
     let dialog_records = pkg.database().get_records("Dialog");

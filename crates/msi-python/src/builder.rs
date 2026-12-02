@@ -550,7 +550,8 @@ impl PyPackageBuilder {
             hash_part3,
             hash_part4,
         };
-        self.inner = std::mem::take(&mut self.inner).add_record("FileHash", hash_row.to_record());
+        self.inner =
+            std::mem::take(&mut self.inner).add_record("MsiFileHash", hash_row.to_record());
         self.staged_files.push((file_id.clone(), data));
 
         Ok(file_id)

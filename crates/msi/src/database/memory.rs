@@ -97,6 +97,97 @@ pub struct Database {
 /// Compatibility type alias preserving [`LinkedDatabase`] across `WiX` linker and FFI callers.
 pub type LinkedDatabase = Database;
 
+/// Registers supplementary standard MSI table schemas (`MsiAssembly*`, `MsiServiceConfigFailureActions`, `ODBCDataSource`, `LockPermissions`, `PublishComponent`).
+fn register_supplementary_schemas(catalog: &mut DatabaseCatalog) {
+    for schema in [
+        TableSchema::new("MsiAssembly")
+            .with_column(
+                ColumnDef::new("Component_", DataType::String { max_len: 72 }).primary_key(),
+            )
+            .with_column(ColumnDef::new("Feature_", DataType::String { max_len: 38 }))
+            .with_column(
+                ColumnDef::new("File_Manifest", DataType::String { max_len: 72 }).nullable(),
+            )
+            .with_column(
+                ColumnDef::new("File_Application", DataType::String { max_len: 72 }).nullable(),
+            )
+            .with_column(ColumnDef::new("Attributes", DataType::Short).nullable()),
+        TableSchema::new("MsiAssemblyName")
+            .with_column(
+                ColumnDef::new("Component_", DataType::String { max_len: 72 }).primary_key(),
+            )
+            .with_column(ColumnDef::new("Name", DataType::String { max_len: 255 }).primary_key())
+            .with_column(ColumnDef::new("Value", DataType::String { max_len: 255 })),
+        TableSchema::new("MsiServiceConfigFailureActions")
+            .with_column(
+                ColumnDef::new(
+                    "MsiServiceConfigFailureActions",
+                    DataType::String { max_len: 72 },
+                )
+                .primary_key(),
+            )
+            .with_column(ColumnDef::new("Name", DataType::String { max_len: 255 }))
+            .with_column(ColumnDef::new("Event", DataType::Short))
+            .with_column(ColumnDef::new("ResetPeriod", DataType::Long).nullable())
+            .with_column(
+                ColumnDef::new("RebootMessage", DataType::String { max_len: 255 }).nullable(),
+            )
+            .with_column(ColumnDef::new("Command", DataType::String { max_len: 255 }).nullable())
+            .with_column(ColumnDef::new("Actions", DataType::String { max_len: 255 }).nullable())
+            .with_column(
+                ColumnDef::new("DelayActions", DataType::String { max_len: 255 }).nullable(),
+            )
+            .with_column(ColumnDef::new(
+                "Component_",
+                DataType::String { max_len: 72 },
+            )),
+        TableSchema::new("ODBCDataSource")
+            .with_column(
+                ColumnDef::new("DataSource", DataType::String { max_len: 72 }).primary_key(),
+            )
+            .with_column(ColumnDef::new(
+                "Component_",
+                DataType::String { max_len: 72 },
+            ))
+            .with_column(ColumnDef::new(
+                "Description",
+                DataType::String { max_len: 255 },
+            ))
+            .with_column(ColumnDef::new(
+                "DriverDescription",
+                DataType::String { max_len: 255 },
+            ))
+            .with_column(ColumnDef::new("Registration", DataType::Short)),
+        TableSchema::new("LockPermissions")
+            .with_column(
+                ColumnDef::new("LockObject", DataType::String { max_len: 72 }).primary_key(),
+            )
+            .with_column(ColumnDef::new("Table", DataType::String { max_len: 32 }).primary_key())
+            .with_column(
+                ColumnDef::new("Domain", DataType::String { max_len: 255 })
+                    .primary_key()
+                    .nullable(),
+            )
+            .with_column(ColumnDef::new("User", DataType::String { max_len: 255 }).primary_key())
+            .with_column(ColumnDef::new("Permission", DataType::Long).nullable()),
+        TableSchema::new("PublishComponent")
+            .with_column(
+                ColumnDef::new("ComponentId", DataType::String { max_len: 38 }).primary_key(),
+            )
+            .with_column(
+                ColumnDef::new("Qualifier", DataType::String { max_len: 255 }).primary_key(),
+            )
+            .with_column(ColumnDef::new(
+                "Component_",
+                DataType::String { max_len: 72 },
+            ))
+            .with_column(ColumnDef::new("AppData", DataType::String { max_len: 255 }).nullable())
+            .with_column(ColumnDef::new("Feature_", DataType::String { max_len: 38 })),
+    ] {
+        drop(catalog.add_table(schema));
+    }
+}
+
 impl Default for Database {
     /// Creates a default empty [`LinkedDatabase`] with all standard schemas pre-populated.
     ///
@@ -108,38 +199,7 @@ impl Default for Database {
         drop(crate::database::tables::populate_standard_tables(
             &mut catalog,
         ));
-        drop(
-            catalog.add_table(
-                TableSchema::new("MsiAssembly")
-                    .with_column(
-                        ColumnDef::new("Component_", DataType::String { max_len: 72 })
-                            .primary_key(),
-                    )
-                    .with_column(ColumnDef::new("Feature_", DataType::String { max_len: 38 }))
-                    .with_column(
-                        ColumnDef::new("File_Manifest", DataType::String { max_len: 72 })
-                            .nullable(),
-                    )
-                    .with_column(
-                        ColumnDef::new("File_Application", DataType::String { max_len: 72 })
-                            .nullable(),
-                    )
-                    .with_column(ColumnDef::new("Attributes", DataType::Short).nullable()),
-            ),
-        );
-        drop(
-            catalog.add_table(
-                TableSchema::new("MsiAssemblyName")
-                    .with_column(
-                        ColumnDef::new("Component_", DataType::String { max_len: 72 })
-                            .primary_key(),
-                    )
-                    .with_column(
-                        ColumnDef::new("Name", DataType::String { max_len: 255 }).primary_key(),
-                    )
-                    .with_column(ColumnDef::new("Value", DataType::String { max_len: 255 })),
-            ),
-        );
+        register_supplementary_schemas(&mut catalog);
         Self {
             tables: HashMap::new(),
             catalog,

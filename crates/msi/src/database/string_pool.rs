@@ -26,6 +26,8 @@ struct StringEntry {
 pub struct StringPool {
     /// Windows code page identifier (e.g., 65001 or 1252).
     codepage: u16,
+    /// Whether `_StringPool` uses 3-byte (`0x8000` header flag) string pool indices.
+    long_string_refs: bool,
     /// Ordered list of strings (index 0 corresponds to ID 1).
     entries: Vec<StringEntry>,
     /// Lookup index mapping string content to 1-based ID.
@@ -46,8 +48,23 @@ impl StringPool {
     pub fn new(codepage: u16) -> Self {
         Self {
             codepage,
+            long_string_refs: false,
             entries: Vec::new(),
             lookup: HashMap::new(),
+        }
+    }
+
+    /// Returns the byte width (`2` or `3`) used to encode string pool references in table streams.
+    ///
+    /// # Returns
+    ///
+    /// `3` when the `0x8000` long-reference header bit is set or pool length exceeds `65534`, else `2`.
+    #[must_use]
+    pub fn string_ref_size(&self) -> usize {
+        if self.long_string_refs || self.entries.len() > 65_534 {
+            3
+        } else {
+            2
         }
     }
 
@@ -120,10 +137,17 @@ impl StringPool {
         }
 
         let new_id = self.entries.len().saturating_add(1) as u32;
+        let is_oversized = val.len() > usize::from(u16::MAX);
         self.entries.push(StringEntry {
             value: val.to_string(),
             ref_count: 1,
         });
+        if is_oversized {
+            self.entries.push(StringEntry {
+                value: String::new(),
+                ref_count: 0,
+            });
+        }
         self.lookup.insert(val.to_string(), new_id);
         new_id
     }
@@ -172,24 +196,35 @@ impl StringPool {
         reason = "Bounded binary format or domain value fits within target integer width"
     )]
     pub fn serialize(&self) -> (Vec<u8>, Vec<u8>) {
-        // _StringPool layout:
-        // Header: 2 bytes codepage
-        // Entry: 2 bytes length (LE) + 2 bytes ref_count (LE)
         let mut pool_bytes =
             Vec::with_capacity(self.entries.len().saturating_mul(4).saturating_add(4));
         pool_bytes.extend_from_slice(&self.codepage.to_le_bytes());
-        pool_bytes.extend_from_slice(&0u16.to_le_bytes());
+        let header_flags: u16 = if self.string_ref_size() == 3 {
+            0x8000
+        } else {
+            0
+        };
+        pool_bytes.extend_from_slice(&header_flags.to_le_bytes());
 
         let mut data_bytes = Vec::new();
+        let mut idx = 0_usize;
 
-        for entry in &self.entries {
+        while let Some(entry) = self.entries.get(idx) {
             let bytes = entry.value.as_bytes();
-            let len = bytes.len() as u16;
-            let ref_count = (entry.ref_count.min(65535)) as u16;
-
-            pool_bytes.extend_from_slice(&len.to_le_bytes());
-            pool_bytes.extend_from_slice(&ref_count.to_le_bytes());
-            data_bytes.extend_from_slice(bytes);
+            let ref_count = (entry.ref_count.min(65_535)) as u16;
+            if bytes.len() > usize::from(u16::MAX) {
+                pool_bytes.extend_from_slice(&0_u16.to_le_bytes());
+                pool_bytes.extend_from_slice(&ref_count.max(1).to_le_bytes());
+                pool_bytes.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+                data_bytes.extend_from_slice(bytes);
+                idx = idx.saturating_add(2);
+            } else {
+                let len = bytes.len() as u16;
+                pool_bytes.extend_from_slice(&len.to_le_bytes());
+                pool_bytes.extend_from_slice(&ref_count.to_le_bytes());
+                data_bytes.extend_from_slice(bytes);
+                idx = idx.saturating_add(1);
+            }
         }
 
         (pool_bytes, data_bytes)
@@ -221,6 +256,7 @@ impl StringPool {
         }
 
         let codepage = crate::error::read_u16_le(pool_bytes, 0);
+        let long_string_refs = (crate::error::read_u16_le(pool_bytes, 2) & 0x8000) != 0;
         let entries_data = pool_bytes.get(4..).unwrap_or_default();
 
         if entries_data.len() % 4 != 0 {
@@ -237,25 +273,28 @@ impl StringPool {
         let mut lookup = HashMap::with_capacity(num_entries);
 
         let mut data_cursor = 0_usize;
-        for i in 0..num_entries {
+        let mut i = 0_usize;
+        while i < num_entries {
             let off = i.saturating_mul(4);
-            let str_len = u16::from_le_bytes([
-                entries_data.get(off).copied().unwrap_or_default(),
-                entries_data
-                    .get(off.saturating_add(1))
-                    .copied()
-                    .unwrap_or_default(),
-            ]) as usize;
-            let ref_count = u32::from(u16::from_le_bytes([
-                entries_data
-                    .get(off.saturating_add(2))
-                    .copied()
-                    .unwrap_or_default(),
-                entries_data
-                    .get(off.saturating_add(3))
-                    .copied()
-                    .unwrap_or_default(),
-            ]));
+            let raw_len = crate::error::read_u16_le(entries_data, off);
+            let ref_count = u32::from(crate::error::read_u16_le(
+                entries_data,
+                off.saturating_add(2),
+            ));
+
+            let (str_len, slots_used) = if raw_len == 0 && ref_count != 0 {
+                let next_idx = i.saturating_add(1);
+                if next_idx >= num_entries {
+                    return Err(MsiError::InvalidStringPool {
+                        reason: "truncated 32-bit string length entry".to_string(),
+                    });
+                }
+                let ext_len =
+                    crate::error::read_u32_le(entries_data, next_idx.saturating_mul(4)) as usize;
+                (ext_len, 2_usize)
+            } else {
+                (usize::from(raw_len), 1_usize)
+            };
 
             let end = data_cursor.saturating_add(str_len);
             if end > data_bytes.len() {
@@ -271,12 +310,22 @@ impl StringPool {
             data_cursor = end;
 
             let id = i.saturating_add(1) as u32;
-            lookup.insert(value.clone(), id);
+            if !value.is_empty() {
+                lookup.insert(value.clone(), id);
+            }
             entries.push(StringEntry { value, ref_count });
+            if slots_used == 2 {
+                entries.push(StringEntry {
+                    value: String::new(),
+                    ref_count: 0,
+                });
+            }
+            i = i.saturating_add(slots_used);
         }
 
         Ok(Self {
             codepage,
+            long_string_refs,
             entries,
             lookup,
         })
@@ -369,6 +418,53 @@ mod tests {
         ];
         let data_bytes = [0x41, 0x42]; // Only 2 bytes provided
         assert!(StringPool::deserialize(&pool_bytes, &data_bytes).is_err());
+
+        // Truncated 32-bit string length slot (raw_len == 0 && ref_count == 1 with no following slot)
+        let truncated_ext = [
+            0xE4, 0x04, 0x00, 0x00, // Codepage 1252
+            0x00, 0x00, 0x01, 0x00, // Oversized marker without 32-bit length slot
+        ];
+        assert!(StringPool::deserialize(&truncated_ext, &[]).is_err());
+    }
+
+    /// Tests >64KiB string entries, free slots, and 3-byte string pool reference sizing.
+    #[test]
+    fn test_string_pool_oversized_and_long_refs() -> Result<()> {
+        let mut pool = StringPool::new(CODEPAGE_ANSI_1252);
+        crate::check_eq!(pool.string_ref_size(), 2);
+        let big = "R".repeat(65_540);
+        let id_big = pool.add_string(&big);
+        let id_after = pool.add_string("AfterBig");
+        crate::check_eq!(id_big, 1);
+        crate::check_eq!(id_after, 3);
+        let (p_bytes, d_bytes) = pool.serialize();
+        let parsed = StringPool::deserialize(&p_bytes, &d_bytes)?;
+        crate::check_eq!(parsed.get_string(1)?, big);
+        crate::check_eq!(parsed.get_string(2)?, "");
+        crate::check_eq!(parsed.get_string(3)?, "AfterBig");
+
+        // Explicit 0x8000 header flag + free slot (len 0, ref 0)
+        let long_hdr = [
+            0xE4, 0x04, 0x00, 0x80, // Codepage 1252 + 0x8000 long ref flag
+            0x00, 0x00, 0x00, 0x00, // Free slot 1
+            0x02, 0x00, 0x01, 0x00, // Slot 2: "Hi"
+        ];
+        let parsed_long = StringPool::deserialize(&long_hdr, b"Hi")?;
+        crate::check_eq!(parsed_long.string_ref_size(), 3);
+        crate::check_eq!(parsed_long.get_string(1)?, "");
+        crate::check_eq!(parsed_long.get_string(2)?, "Hi");
+        let (ser_long, _) = parsed_long.serialize();
+        crate::check_eq!(crate::error::read_u16_le(&ser_long, 2), 0x8000);
+
+        let mut many_pool = StringPool::new(CODEPAGE_ANSI_1252);
+        for n in 0..65_535_u32 {
+            many_pool.entries.push(StringEntry {
+                value: format!("s{n}"),
+                ref_count: 1,
+            });
+        }
+        crate::check_eq!(many_pool.string_ref_size(), 3);
+        Ok(())
     }
 
     /// Tests [`StringPool::default`] constructor.

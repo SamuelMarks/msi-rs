@@ -29,9 +29,9 @@ enum FolderDecompressor {
     /// MSZIP Deflate decompressor.
     Mszip(MszipDecompressor),
     /// LZX history-window decompressor.
-    Lzx(LzxState),
+    Lzx(Box<LzxState>),
     /// Quantum arithmetic decompressor.
-    Quantum(crate::cab::quantum::QuantumDecompressor),
+    Quantum(Box<crate::cab::quantum::QuantumDecompressor>),
 }
 
 impl CabinetReader {
@@ -319,11 +319,22 @@ impl CabinetReader {
             CompressionType::Mszip => FolderDecompressor::Mszip(MszipDecompressor::new()),
             CompressionType::Lzx { window_bits } => {
                 let state = LzxState::new(window_bits)?;
-                FolderDecompressor::Lzx(state)
+                FolderDecompressor::Lzx(Box::new(state))
             }
             CompressionType::Quantum => {
-                let state = crate::cab::quantum::QuantumDecompressor::default();
-                FolderDecompressor::Quantum(state)
+                let header_bytes_len = self.header.to_bytes().len();
+                let folder_reserve = self
+                    .header
+                    .reserve_sizes
+                    .map_or(0_usize, |r| usize::from(r.folder_reserve));
+                let folder_stride = folder_reserve.saturating_add(8);
+                let type_off = header_bytes_len
+                    .saturating_add(folder_idx.saturating_mul(folder_stride))
+                    .saturating_add(6);
+                let raw_comp = crate::error::read_u16_le(&self.data, type_off);
+                let raw_wb = ((raw_comp >> 8) & 0x1F) as u8;
+                let state = crate::cab::quantum::QuantumDecompressor::new(raw_wb)?;
+                FolderDecompressor::Quantum(Box::new(state))
             }
         };
 
@@ -825,6 +836,19 @@ mod tests {
         crate::check_eq!(crate::error::slice_get(&extracted, 1)?.1, b"");
         crate::check_eq!(crate::error::slice_get(&extracted, 2)?.1, b"Alpha");
 
+        // Quantum folder with `Some(CabReserveSizes)` exercises `r.folder_reserve` stride calculation
+        let mut q_writer = CabinetWriter::new(CompressionType::Quantum);
+        q_writer.add_file("q.txt", b"QuantumReserve")?;
+        let q_cab = q_writer.build()?;
+        let mut q_reader = CabinetReader::new(&q_cab)?;
+        crate::check_eq!(q_reader.extract_file("q.txt")?, b"QuantumReserve");
+        q_reader.header.reserve_sizes = Some(crate::cab::header::CabReserveSizes {
+            header_reserve: 0,
+            folder_reserve: 4,
+            data_reserve: 0,
+        });
+        crate::check!(q_reader.extract_file("q.txt").is_err());
+
         // 32-bit `uoffFolderStart + cbFile` overflow in both `extract_file` and `extract_all`
         let mut overflow_reader = reader.clone();
         crate::error::slice_get_mut(&mut overflow_reader.files, 0)?.folder_offset = u32::MAX;
@@ -941,10 +965,12 @@ mod tests {
             lzx_data_offset..lzx_data_offset + 4,
             0,
         );
-        // Corrupt payload bits
-        let last_lzx_idx = bad_lzx_payload.len() - 1;
-        crate::error::slice_with_mut(&mut bad_lzx_payload, last_lzx_idx, |b| *b ^= 0xFF);
-        crate::error::slice_set(bad_lzx_payload.as_mut(), lzx_data_offset + 8, 0xFF);
+        // Corrupt payload header words (sets block_type=0 / block_size=0)
+        crate::error::slice_fill(
+            bad_lzx_payload.as_mut(),
+            lzx_data_offset + 8..lzx_data_offset + 16,
+            0,
+        );
         let reader_bad_lzx = CabinetReader::new(&bad_lzx_payload).unwrap_or_default();
         assert!(reader_bad_lzx.extract_file("lzx.txt").is_err());
     }

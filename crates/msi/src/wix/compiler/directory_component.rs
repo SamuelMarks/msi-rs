@@ -142,7 +142,7 @@ pub(super) fn compile_directory_ref(
     compiler.compile_element_tree(child, Some(dir_id.as_str()), section, tables, section_arch)
 }
 
-/// Parses MSI `Component.Attributes` bitflags for `child`.
+/// Parses MSI `Component.Attributes` bitflags for `child` per Microsoft's Component Table specification.
 ///
 /// # Arguments
 ///
@@ -153,13 +153,30 @@ pub(super) fn compile_directory_ref(
 ///
 /// Combined `i16` bitmask for `Component.Attributes`.
 fn parse_component_attributes(child: &XmlNode, is_64bit_comp: bool) -> i16 {
-    let mut comp_attrs: i16 = if is_64bit_comp { 0x0100 } else { 0 };
+    use crate::database::tables::bitflags::ComponentAttributes;
+
+    let mut comp_attrs = if is_64bit_comp {
+        ComponentAttributes::SIXTY_FOUR_BIT.bits()
+    } else {
+        0
+    };
     for (attr, bit) in [
-        ("Permanent", 0x0040),
-        ("NeverOverwrite", 0x0080),
-        ("Transitive", 0x0200),
-        ("UninstallWhenSuperseded", 0x0400),
-        ("MultiInstance", 0x0800),
+        (
+            "SharedDllRefCount",
+            ComponentAttributes::SHAREDDLLREFCOUNT.bits(),
+        ),
+        ("Permanent", ComponentAttributes::PERMANENT.bits()),
+        ("Transitive", ComponentAttributes::TRANSITIVE.bits()),
+        ("NeverOverwrite", ComponentAttributes::NEVEROVERWRITE.bits()),
+        (
+            "DisableRegistryReflection",
+            ComponentAttributes::DISABLE_REGISTRY_REFLECTION.bits(),
+        ),
+        (
+            "UninstallWhenSuperseded",
+            ComponentAttributes::UNINSTALL_ON_SUPERCEDENCE.bits(),
+        ),
+        ("Shared", ComponentAttributes::SHARED.bits()),
     ] {
         if child
             .attribute(attr)
@@ -168,20 +185,185 @@ fn parse_component_attributes(child: &XmlNode, is_64bit_comp: bool) -> i16 {
             comp_attrs |= bit;
         }
     }
-    if child
-        .attribute("Shared")
-        .or_else(|| child.attribute("SharedDllRefCount"))
-        .is_some_and(|s| s.eq_ignore_ascii_case("yes"))
-    {
-        comp_attrs |= 0x0020;
-    }
     match child.attribute("Location") {
-        Some("local") => comp_attrs |= 0x0001,
-        Some("source") => comp_attrs |= 0x0002,
-        Some("either") => comp_attrs |= 0x0004,
+        Some("source") => comp_attrs |= ComponentAttributes::SOURCEONLY.bits(),
+        Some("either") => comp_attrs |= ComponentAttributes::OPTIONAL.bits(),
         _ => {}
     }
     comp_attrs
+}
+
+/// Resolves a `<Component>` identifier from explicit `Id`, its key/first `<File>`, or deterministic resource hash.
+pub(super) fn resolve_component_id(child: &XmlNode) -> Result<String> {
+    if let Some(id) = child.attribute("Id") {
+        return Ok(id.to_string());
+    }
+    if let Some(kp_file) = child
+        .children
+        .iter()
+        .find(|c| {
+            c.tag == "File"
+                && c.attribute("KeyPath")
+                    .is_some_and(|v| v.eq_ignore_ascii_case("yes"))
+        })
+        .or_else(|| child.children.iter().find(|c| c.tag == "File"))
+    {
+        return super::media_payload::resolve_file_id(kp_file);
+    }
+    if let Some(res) = child.children.iter().find(|c| {
+        matches!(
+            c.tag.as_str(),
+            "RegistryValue"
+                | "RegistryKey"
+                | "CreateFolder"
+                | "ServiceInstall"
+                | "Environment"
+                | "ODBCDataSource"
+        )
+    }) {
+        let seed = format!(
+            "{}_{}_{}_{}",
+            child.attribute("Directory").unwrap_or("TARGETDIR"),
+            res.tag,
+            res.attribute("Key")
+                .or_else(|| res.attribute("Name"))
+                .or_else(|| res.attribute("Id"))
+                .unwrap_or(""),
+            res.attribute("Value").unwrap_or("")
+        );
+        return Ok(generate_deterministic_id("cmp", &seed));
+    }
+    Err(MsiError::WixCompiler {
+        element: "Component".to_string(),
+        message: "missing required 'Id' attribute".to_string(),
+    })
+}
+
+/// Resolves the `Component.KeyPath` and optional `msidbComponentAttributesRegistryKeyPath` (`0x0004`) bit after child resources are compiled.
+fn finalize_component_keypath(
+    child: &XmlNode,
+    comp_id: &str,
+    comp_record_idx: usize,
+    tables: &mut HashMap<String, IntermediateTable>,
+) {
+    if child
+        .attribute("KeyPath")
+        .is_some_and(|kp| kp.eq_ignore_ascii_case("yes") || kp.eq_ignore_ascii_case("no"))
+    {
+        return;
+    }
+
+    // 1. Explicit KeyPath="yes" on a child File
+    if let Some(fid) = child
+        .children
+        .iter()
+        .find(|sub| {
+            sub.tag == "File"
+                && sub
+                    .attribute("KeyPath")
+                    .is_some_and(|v| v.eq_ignore_ascii_case("yes"))
+        })
+        .and_then(|sub| super::media_payload::resolve_file_id(sub).ok())
+    {
+        set_component_keypath(comp_record_idx, &fid, 0, tables);
+        return;
+    }
+
+    // 2. Explicit KeyPath="yes" recorded in _WixComponentRegistryKeyPath
+    let explicit_reg_kp = tables.get("_WixComponentRegistryKeyPath").and_then(|t| {
+        t.records
+            .iter()
+            .find(|r| r.get_str(0) == Some(comp_id))
+            .and_then(|r| Some((r.get_str(1)?.to_string(), r.get_i16(2).unwrap_or(0x0004))))
+    });
+    if let Some((reg_id, attr_bit)) = explicit_reg_kp {
+        set_component_keypath(comp_record_idx, &reg_id, attr_bit, tables);
+        return;
+    }
+
+    // 3. Default to first File belonging to this component (unless KeyPath="no" on that File)
+    let first_eligible_file = child
+        .children
+        .iter()
+        .find(|c| {
+            c.tag == "File"
+                && !c
+                    .attribute("KeyPath")
+                    .is_some_and(|v| v.eq_ignore_ascii_case("no"))
+        })
+        .and_then(|f| super::media_payload::resolve_file_id(f).ok());
+    if let Some(fid) = first_eligible_file {
+        set_component_keypath(comp_record_idx, &fid, 0, tables);
+        return;
+    }
+
+    // 4. If component has no File rows and no CreateFolder, use first Registry or ODBCDataSource row as keypath
+    let has_create_folder = child.children.iter().any(|c| c.tag == "CreateFolder");
+    if !has_create_folder {
+        let first_reg = tables.get("Registry").and_then(|t| {
+            t.records
+                .iter()
+                .find(|r| r.get_str(5) == Some(comp_id))
+                .and_then(|r| r.get_str(0))
+                .map(str::to_string)
+        });
+        if let Some(reg_id) = first_reg {
+            set_component_keypath(comp_record_idx, &reg_id, 0x0004, tables);
+            return;
+        }
+        let first_odbc = tables.get("ODBCDataSource").and_then(|t| {
+            t.records
+                .iter()
+                .find(|r| r.get_str(1) == Some(comp_id))
+                .and_then(|r| r.get_str(0))
+                .map(str::to_string)
+        });
+        if let Some(odbc_id) = first_odbc {
+            set_component_keypath(comp_record_idx, &odbc_id, 0x0020, tables);
+        }
+    }
+}
+
+/// Sets `Component.KeyPath` to `key_path` and ORs `extra_attr_bit` (`0x0004` for `Registry`, `0x0020` for `ODBCDataSource`) into `Component.Attributes`.
+fn set_component_keypath(
+    comp_record_idx: usize,
+    key_path: &str,
+    extra_attr_bit: i16,
+    tables: &mut HashMap<String, IntermediateTable>,
+) {
+    for rec in tables
+        .get_mut("Component")
+        .into_iter()
+        .flat_map(|t| t.records.iter_mut().skip(comp_record_idx).take(1))
+    {
+        if extra_attr_bit != 0 {
+            let cur_attrs = rec.get_i16(3).unwrap_or(0);
+            crate::error::slice_set(
+                rec.fields_mut(),
+                3,
+                FieldValue::Short(cur_attrs | extra_attr_bit),
+            );
+        }
+        crate::error::slice_set(
+            rec.fields_mut(),
+            5,
+            FieldValue::String(key_path.to_string()),
+        );
+    }
+}
+
+/// Looks up the `Directory_` column of an already-emitted `Component` row by its `Component` ID.
+fn lookup_component_directory<'a>(
+    tables: &'a HashMap<String, IntermediateTable>,
+    comp_id: Option<&'a str>,
+) -> Option<&'a str> {
+    let cid = comp_id?;
+    tables
+        .get("Component")?
+        .records
+        .iter()
+        .find(|r| r.get_str(0) == Some(cid))
+        .and_then(|r| r.get_str(2))
 }
 
 /// Compiles a `<Component>` element and its nested resource children.
@@ -210,10 +392,8 @@ pub(super) fn compile_component(
     tables: &mut HashMap<String, IntermediateTable>,
     section_arch: Architecture,
 ) -> Result<()> {
-    let comp_id_str = child.attribute("Id").ok_or_else(|| MsiError::WixCompiler {
-        element: "Component".to_string(),
-        message: "missing required 'Id' attribute".to_string(),
-    })?;
+    let resolved_comp_id = resolve_component_id(child)?;
+    let comp_id_str = resolved_comp_id.as_str();
     let comp_name = ComponentName::new(comp_id_str)?;
     let dir_id = child
         .attribute("Directory")
@@ -234,8 +414,8 @@ pub(super) fn compile_component(
     let is_64bit_comp = bitness_rule.resolve_is_64bit(section_arch);
 
     let comp_guid = match child.attribute("Guid") {
-        Some(g) if !g.is_empty() && g != "*" && g != "?" => Some(ComponentGuid::parse(g)?),
-        Some("*" | "?") => {
+        Some("") => None,
+        None | Some("*" | "?") => {
             let ns_seed = if is_64bit_comp {
                 format!("{}_{}", dir_id.as_str(), section_arch.as_wix_str())
             } else {
@@ -243,11 +423,7 @@ pub(super) fn compile_component(
             };
             Some(ComponentGuid::generate_deterministic(&ns_seed, comp_id_str))
         }
-        Some(_) => None,
-        None => Some(ComponentGuid::generate_deterministic(
-            dir_id.as_str(),
-            comp_id_str,
-        )),
+        Some(g) => Some(ComponentGuid::parse(g)?),
     };
 
     let comp_attrs = parse_component_attributes(child, is_64bit_comp);
@@ -269,10 +445,14 @@ pub(super) fn compile_component(
         condition: comp_cond,
         key_path: child.attribute("KeyPath").map(ToString::to_string),
     };
-    tables
-        .entry("Component".to_string())
-        .or_insert_with(|| IntermediateTable::new("Component"))
-        .push_record(row.to_record());
+    let comp_record_idx = {
+        let comp_tbl = tables
+            .entry("Component".to_string())
+            .or_insert_with(|| IntermediateTable::new("Component"));
+        let idx = comp_tbl.records.len();
+        comp_tbl.push_record(row.to_record());
+        idx
+    };
 
     compiler.compile_element_tree(
         child,
@@ -280,7 +460,10 @@ pub(super) fn compile_component(
         section,
         tables,
         section_arch,
-    )
+    )?;
+
+    finalize_component_keypath(child, comp_name.as_str(), comp_record_idx, tables);
+    Ok(())
 }
 
 /// Compiles a `<ComponentGroup>` element and its member/nested group references.
@@ -340,8 +523,8 @@ pub(super) fn compile_component_group(
                     ]));
             }
         } else if sub.tag == "Component" {
-            let comp_id = sub.attribute("Id").unwrap_or("");
-            let comp_name = ComponentName::new(comp_id)?;
+            let comp_id = resolve_component_id(sub)?;
+            let comp_name = ComponentName::new(&comp_id)?;
             tables
                 .entry("_ComponentGroupMember".to_string())
                 .or_insert_with(|| IntermediateTable::new("_ComponentGroupMember"))
@@ -414,14 +597,15 @@ pub(super) fn compile_create_folder(
 ) -> Result<()> {
     let dir_id_str = child
         .attribute("Directory")
-        .or(parent_id)
-        .unwrap_or("TARGETDIR");
+        .map(ToString::to_string)
+        .or_else(|| lookup_component_directory(tables, parent_id).map(ToString::to_string))
+        .unwrap_or_else(|| parent_id.unwrap_or("TARGETDIR").to_string());
     let comp_name = parent_id.map_or_else(
         || ComponentName::from_static("DefaultComp"),
         ComponentName::from_validated,
     );
     let row = CreateFolderRow {
-        directory: DirectoryId::new(dir_id_str)?,
+        directory: DirectoryId::new(&dir_id_str)?,
         component: comp_name,
     };
     tables
@@ -458,8 +642,9 @@ pub(super) fn compile_remove_folder(
     let dir_prop = child
         .attribute("Directory")
         .or_else(|| child.attribute("Property"))
-        .or(parent_id)
-        .unwrap_or("TARGETDIR");
+        .map(ToString::to_string)
+        .or_else(|| lookup_component_directory(tables, parent_id).map(ToString::to_string))
+        .unwrap_or_else(|| parent_id.unwrap_or("TARGETDIR").to_string());
     let comp_name = parent_id.map_or_else(
         || ComponentName::from_static("DefaultComp"),
         ComponentName::from_validated,
@@ -473,7 +658,7 @@ pub(super) fn compile_remove_folder(
         file_key: rem_id.to_string(),
         component: comp_name,
         file_name: None,
-        dir_property: dir_prop.to_string(),
+        dir_property: dir_prop,
         install_mode: on_mode,
     };
     tables
@@ -780,5 +965,74 @@ pub(super) fn compile_symlink(
         .entry("PosixSymlink".to_string())
         .or_insert_with(|| IntermediateTable::new("PosixSymlink"))
         .push_record(row.to_record());
+    Ok(())
+}
+
+/// Compiles an `<ODBCDataSource>` element into `ODBCDataSource` table and optional component keypath metadata.
+///
+/// # Arguments
+///
+/// * `child` - `<ODBCDataSource>` [`XmlNode`].
+/// * `parent_id` - Enclosing component identifier, if any.
+/// * `section` - Active [`IntermediateSection`].
+/// * `tables` - Mutable intermediate table map.
+///
+/// # Returns
+///
+/// `Ok(())` when `ODBCDataSource` row is emitted.
+///
+/// # Errors
+///
+/// Returns [`MsiError::WixCompiler`] if `Id` or `Name` is missing.
+pub(super) fn compile_odbc_data_source(
+    child: &XmlNode,
+    parent_id: Option<&str>,
+    section: &mut IntermediateSection,
+    tables: &mut HashMap<String, IntermediateTable>,
+) -> Result<()> {
+    let ds_id = child.attribute("Id").ok_or_else(|| MsiError::WixCompiler {
+        element: "ODBCDataSource".to_string(),
+        message: "missing required 'Id' attribute".to_string(),
+    })?;
+    let ds_name = child
+        .attribute("Name")
+        .ok_or_else(|| MsiError::WixCompiler {
+            element: "ODBCDataSource".to_string(),
+            message: "missing required 'Name' attribute".to_string(),
+        })?;
+    let driver = child.attribute("DriverName").unwrap_or("ODBC Driver");
+    let comp = parent_id.unwrap_or("DefaultComp");
+    let reg_scope: i16 = i16::from(
+        child
+            .attribute("Scope")
+            .is_some_and(|s| s.eq_ignore_ascii_case("user")),
+    );
+
+    if child
+        .attribute("KeyPath")
+        .is_some_and(|v| v.eq_ignore_ascii_case("yes"))
+    {
+        tables
+            .entry("_WixComponentRegistryKeyPath".to_string())
+            .or_insert_with(|| IntermediateTable::new("_WixComponentRegistryKeyPath"))
+            .push_record(Record::with_fields(vec![
+                FieldValue::String(comp.to_string()),
+                FieldValue::String(ds_id.to_string()),
+                FieldValue::Short(0x0020),
+            ]));
+    }
+
+    section.add_symbol(Symbol::new("ODBCDataSource", ds_id));
+    section.add_reference(Reference::new("Component", comp));
+    tables
+        .entry("ODBCDataSource".to_string())
+        .or_insert_with(|| IntermediateTable::new("ODBCDataSource"))
+        .push_record(Record::with_fields(vec![
+            FieldValue::String(ds_id.to_string()),
+            FieldValue::String(comp.to_string()),
+            FieldValue::String(ds_name.to_string()),
+            FieldValue::String(driver.to_string()),
+            FieldValue::Short(reg_scope),
+        ]));
     Ok(())
 }

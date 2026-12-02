@@ -3,7 +3,7 @@
 //! Parses `<Wix>` v3 and v4 XML authoring documents into intermediate [`WixObject`]
 //! sections containing symbols, cross-section references, and relational table records.
 
-mod custom_action_seq;
+pub(crate) mod custom_action_seq;
 mod directory_component;
 mod feature;
 mod media_payload;
@@ -23,7 +23,7 @@ use crate::wix::wixobj::{
     IntermediateSection, IntermediateTable, Reference, SectionType, Symbol, WixObject,
 };
 use crate::wix::xml::XmlNode;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -36,6 +36,8 @@ pub struct Compiler {
     extension_registry: ExtensionRegistry,
     /// Namespace prefixes declared on the root `<Wix>` element.
     prefixes: RefCell<HashMap<String, String>>,
+    /// Active `WiX` XML schema version for the document currently being compiled.
+    pub(super) schema_version: Cell<WixSchemaVersion>,
     /// Optional source file parent directory for resolving relative paths during compilation.
     pub(super) source_dir: Option<PathBuf>,
     /// Default target processor architecture for sections without an explicit `Platform` attribute.
@@ -53,6 +55,7 @@ impl Compiler {
         Self {
             extension_registry: ExtensionRegistry::with_builtin_extensions(),
             prefixes: RefCell::new(HashMap::new()),
+            schema_version: Cell::new(WixSchemaVersion::V3),
             source_dir: None,
             target_arch: Architecture::X86,
         }
@@ -72,6 +75,7 @@ impl Compiler {
         Self {
             extension_registry: registry,
             prefixes: RefCell::new(HashMap::new()),
+            schema_version: Cell::new(WixSchemaVersion::V3),
             source_dir: None,
             target_arch: Architecture::X86,
         }
@@ -142,10 +146,12 @@ impl Compiler {
     pub fn compile(&self, root: &XmlNode) -> Result<WixObject> {
         let mut obj = WixObject::new();
         self.prefixes.borrow_mut().clear();
+        self.schema_version.set(WixSchemaVersion::V3);
 
         for (k, v) in &root.attributes {
             if k == "xmlns" {
-                let _schema = WixSchemaVersion::from_uri(v)?;
+                let schema = WixSchemaVersion::from_uri(v)?;
+                self.schema_version.set(schema);
             } else if let Some(prefix) = k.strip_prefix("xmlns:") {
                 self.prefixes
                     .borrow_mut()
@@ -196,7 +202,14 @@ impl Compiler {
         section_arch: Architecture,
     ) -> Result<()> {
         for child in &node.children {
-            if self.dispatch_structural_element(child, parent_id, section, tables, section_arch)? {
+            if self.dispatch_structural_element(
+                node,
+                child,
+                parent_id,
+                section,
+                tables,
+                section_arch,
+            )? {
                 continue;
             }
             if self.dispatch_payload_or_registry_element(
@@ -218,6 +231,7 @@ impl Compiler {
     ///
     /// # Arguments
     ///
+    /// * `node` - Enclosing parent [`XmlNode`].
     /// * `child` - Current child [`XmlNode`].
     /// * `parent_id` - Enclosing element identifier, if any.
     /// * `section` - Active [`IntermediateSection`].
@@ -233,6 +247,7 @@ impl Compiler {
     /// Returns [`crate::error::MsiError`] if the matched element is invalid.
     fn dispatch_structural_element(
         &self,
+        node: &XmlNode,
         child: &XmlNode,
         parent_id: Option<&str>,
         section: &mut IntermediateSection,
@@ -269,10 +284,15 @@ impl Compiler {
                 )?;
             }
             "Component" => {
+                let comp_parent_dir = if node.tag == "Feature" || node.tag == "FeatureRef" {
+                    node.attribute("ConfigurableDirectory")
+                } else {
+                    parent_id
+                };
                 directory_component::compile_component(
                     self,
                     child,
-                    parent_id,
+                    comp_parent_dir,
                     section,
                     tables,
                     section_arch,
@@ -303,8 +323,20 @@ impl Compiler {
             "SymbolicLink" | "Hardlink" => {
                 directory_component::compile_symlink(child, parent_id, section, tables)?;
             }
+            "ODBCDataSource" => {
+                directory_component::compile_odbc_data_source(child, parent_id, section, tables)?;
+            }
+            "UI" => {
+                if let Some(uid) = child.attribute("Id") {
+                    section.add_symbol(Symbol::new("UI", uid));
+                }
+                self.compile_element_tree(child, parent_id, section, tables, section_arch)?;
+            }
+            "WixUI" => ui_controls::compile_wix_ui_element(child, section, tables),
+            "UIRef" => ui_controls::compile_ui_ref(child, section),
             _ => {
                 return self.dispatch_feature_and_product_element(
+                    node,
                     child,
                     parent_id,
                     section,
@@ -320,6 +352,7 @@ impl Compiler {
     ///
     /// # Arguments
     ///
+    /// * `node` - Enclosing parent [`XmlNode`].
     /// * `child` - Current child [`XmlNode`].
     /// * `parent_id` - Enclosing element identifier, if any.
     /// * `section` - Active [`IntermediateSection`].
@@ -335,6 +368,7 @@ impl Compiler {
     /// Returns [`crate::error::MsiError`] if the matched element is invalid.
     fn dispatch_feature_and_product_element(
         &self,
+        node: &XmlNode,
         child: &XmlNode,
         parent_id: Option<&str>,
         section: &mut IntermediateSection,
@@ -390,11 +424,17 @@ impl Compiler {
                     section_arch,
                 )?;
             }
+            "SummaryInformation" => product::compile_summary_information(child, tables),
             "Property" => product::compile_property(self, child, section, tables, section_arch)?,
             "WixVariable" => product::compile_wix_variable(child, section, tables)?,
             "SetProperty" => product::compile_set_property(child, section, tables)?,
             "SetDirectory" => product::compile_set_directory(child, section, tables)?,
-            "Launch" | "Condition" => product::compile_launch_condition(child, tables),
+            "Launch" => product::compile_launch_condition(child, tables),
+            "Condition" => {
+                if matches!(node.tag.as_str(), "Product" | "Package" | "Fragment") {
+                    product::compile_launch_condition(child, tables);
+                }
+            }
             _ => return Ok(false),
         }
         Ok(true)
@@ -529,6 +569,16 @@ impl Compiler {
             "ServiceInstall" => {
                 custom_action_seq::compile_service_install(child, parent_id, section, tables);
             }
+            "ServiceConfig" => {
+                let comp = parent_id.unwrap_or("DefaultComp");
+                custom_action_seq::compile_service_config_element(child, None, comp, tables);
+            }
+            "ServiceConfigFailureActions" => {
+                let comp = parent_id.unwrap_or("DefaultComp");
+                custom_action_seq::compile_service_config_failure_actions(
+                    child, None, comp, tables,
+                );
+            }
             "ServiceControl" => {
                 custom_action_seq::compile_service_control(child, parent_id, section, tables);
             }
@@ -591,6 +641,21 @@ impl Compiler {
             "ComponentSearch" => {
                 upgrade_patch::compile_component_search(child, parent_id, section, tables);
             }
+            _ => self.dispatch_ui_or_extension(child, parent_id, section, tables, section_arch)?,
+        }
+        Ok(())
+    }
+
+    /// Dispatches dialog/UI control elements or delegates to [`Self::dispatch_extension_or_container`].
+    fn dispatch_ui_or_extension(
+        &self,
+        child: &XmlNode,
+        parent_id: Option<&str>,
+        section: &mut IntermediateSection,
+        tables: &mut HashMap<String, IntermediateTable>,
+        section_arch: Architecture,
+    ) -> Result<()> {
+        match child.tag.as_str() {
             "Dialog" => {
                 ui_controls::compile_dialog(child, section, tables)?;
                 self.compile_element_tree(
@@ -603,7 +668,6 @@ impl Compiler {
             }
             "Control" => ui_controls::compile_control(self, child, parent_id, section, tables)?,
             "TextStyle" => ui_controls::compile_text_style(child, section, tables),
-            "UIRef" => ui_controls::compile_ui_ref(child, section),
             "ControlEvent" | "Publish" => {
                 ui_controls::compile_control_event(child, parent_id, tables);
             }
@@ -650,7 +714,11 @@ impl Compiler {
         tables: &mut HashMap<String, IntermediateTable>,
         section_arch: Architecture,
     ) -> Result<()> {
-        if let Some((prefix, _)) = child.tag.split_once(':') {
+        if let Some((prefix, local_name)) = child.tag.split_once(':') {
+            if local_name == "WixUI" {
+                ui_controls::compile_wix_ui_element(child, section, tables);
+                return Ok(());
+            }
             let ext_opt = self
                 .prefixes
                 .borrow()
@@ -659,8 +727,13 @@ impl Compiler {
             if let Some(ext) = ext_opt {
                 ext.compile_node(child, parent_id, section, tables)?;
             } else {
-                custom_action_seq::compile_extension_element(child, parent_id, section, tables);
-                self.compile_element_tree(child, parent_id, section, tables, section_arch)?;
+                return Err(crate::error::MsiError::WixCompiler {
+                    element: child.tag.clone(),
+                    message: format!(
+                        "unrecognized or unregistered extension element '{}'",
+                        child.tag
+                    ),
+                });
             }
         } else {
             self.compile_element_tree(child, parent_id, section, tables, section_arch)?;

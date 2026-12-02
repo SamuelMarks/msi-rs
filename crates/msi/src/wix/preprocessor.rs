@@ -626,8 +626,8 @@ impl Preprocessor {
         ctx: &mut PreprocessorContext,
         line: usize,
     ) -> Result<String> {
-        let clean_path = raw_path.trim_matches('"').trim();
-        let target_path = Path::new(clean_path);
+        let clean_path = raw_path.trim_matches('"').trim().replace('\\', "/");
+        let target_path = Path::new(&clean_path);
 
         // 1. Direct path relative to source directory or current directory
         let mut candidates = Vec::new();

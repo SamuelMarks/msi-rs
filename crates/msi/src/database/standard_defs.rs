@@ -237,21 +237,21 @@ pub struct StandardActionOrder {
     pub condition: Option<&'static str>,
 }
 
-/// Standard MSI action sequence in `InstallExecuteSequence` table per MSI SDK.
+/// Standard MSI action sequence in `InstallExecuteSequence` table per MSI SDK and `WiX`.
 pub const STANDARD_INSTALL_EXECUTE_ACTIONS: &[StandardActionOrder] = &[
     StandardActionOrder {
-        name: "AppSearch",
-        sequence: 400,
+        name: "FindRelatedProducts",
+        sequence: 25,
         condition: None,
     },
     StandardActionOrder {
-        name: "FindRelatedProducts",
-        sequence: 500,
+        name: "AppSearch",
+        sequence: 50,
         condition: None,
     },
     StandardActionOrder {
         name: "LaunchConditions",
-        sequence: 600,
+        sequence: 100,
         condition: None,
     },
     StandardActionOrder {
@@ -275,6 +275,11 @@ pub const STANDARD_INSTALL_EXECUTE_ACTIONS: &[StandardActionOrder] = &[
         condition: None,
     },
     StandardActionOrder {
+        name: "MigrateFeatureStates",
+        sequence: 1200,
+        condition: None,
+    },
+    StandardActionOrder {
         name: "InstallValidate",
         sequence: 1400,
         condition: None,
@@ -292,12 +297,12 @@ pub const STANDARD_INSTALL_EXECUTE_ACTIONS: &[StandardActionOrder] = &[
     StandardActionOrder {
         name: "UnpublishComponents",
         sequence: 1700,
-        condition: Some("Installed"),
+        condition: None,
     },
     StandardActionOrder {
         name: "UnpublishFeatures",
         sequence: 1800,
-        condition: Some("Installed"),
+        condition: None,
     },
     StandardActionOrder {
         name: "StopServices",
@@ -310,8 +315,28 @@ pub const STANDARD_INSTALL_EXECUTE_ACTIONS: &[StandardActionOrder] = &[
         condition: Some("VersionNT"),
     },
     StandardActionOrder {
+        name: "RemoveRegistryValues",
+        sequence: 2600,
+        condition: None,
+    },
+    StandardActionOrder {
+        name: "RemoveIniValues",
+        sequence: 3100,
+        condition: None,
+    },
+    StandardActionOrder {
         name: "RemoveShortcuts",
         sequence: 3200,
+        condition: None,
+    },
+    StandardActionOrder {
+        name: "RemoveEnvironmentStrings",
+        sequence: 3300,
+        condition: None,
+    },
+    StandardActionOrder {
+        name: "RemoveDuplicateFiles",
+        sequence: 3400,
         condition: None,
     },
     StandardActionOrder {
@@ -340,6 +365,11 @@ pub const STANDARD_INSTALL_EXECUTE_ACTIONS: &[StandardActionOrder] = &[
         condition: None,
     },
     StandardActionOrder {
+        name: "DuplicateFiles",
+        sequence: 4210,
+        condition: None,
+    },
+    StandardActionOrder {
         name: "CreateShortcuts",
         sequence: 4500,
         condition: None,
@@ -363,6 +393,11 @@ pub const STANDARD_INSTALL_EXECUTE_ACTIONS: &[StandardActionOrder] = &[
         name: "InstallServices",
         sequence: 5800,
         condition: Some("VersionNT"),
+    },
+    StandardActionOrder {
+        name: "MsiConfigureServices",
+        sequence: 5850,
+        condition: Some("VersionNT >= 600"),
     },
     StandardActionOrder {
         name: "StartServices",
@@ -401,21 +436,21 @@ pub const STANDARD_INSTALL_EXECUTE_ACTIONS: &[StandardActionOrder] = &[
     },
 ];
 
-/// Standard MSI action sequence in `InstallUISequence` table per MSI SDK.
+/// Standard MSI action sequence in `InstallUISequence` table per MSI SDK and `WiX`.
 pub const STANDARD_INSTALL_UI_ACTIONS: &[StandardActionOrder] = &[
     StandardActionOrder {
-        name: "AppSearch",
-        sequence: 400,
+        name: "FindRelatedProducts",
+        sequence: 25,
         condition: None,
     },
     StandardActionOrder {
-        name: "FindRelatedProducts",
-        sequence: 500,
+        name: "AppSearch",
+        sequence: 50,
         condition: None,
     },
     StandardActionOrder {
         name: "LaunchConditions",
-        sequence: 600,
+        sequence: 100,
         condition: None,
     },
     StandardActionOrder {
@@ -439,8 +474,304 @@ pub const STANDARD_INSTALL_UI_ACTIONS: &[StandardActionOrder] = &[
         condition: None,
     },
     StandardActionOrder {
+        name: "MigrateFeatureStates",
+        sequence: 1200,
+        condition: None,
+    },
+    StandardActionOrder {
         name: "ExecuteAction",
         sequence: 1300,
+        condition: None,
+    },
+];
+
+/// Standard MSI action sequence in `AdminExecuteSequence` table.
+pub const STANDARD_ADMIN_EXECUTE_ACTIONS: &[StandardActionOrder] = &[
+    StandardActionOrder {
+        name: "CostInitialize",
+        sequence: 800,
+        condition: None,
+    },
+    StandardActionOrder {
+        name: "FileCost",
+        sequence: 900,
+        condition: None,
+    },
+    StandardActionOrder {
+        name: "CostFinalize",
+        sequence: 1000,
+        condition: None,
+    },
+    StandardActionOrder {
+        name: "InstallValidate",
+        sequence: 1400,
+        condition: None,
+    },
+    StandardActionOrder {
+        name: "InstallInitialize",
+        sequence: 1500,
+        condition: None,
+    },
+    StandardActionOrder {
+        name: "InstallAdminPackage",
+        sequence: 3900,
+        condition: None,
+    },
+    StandardActionOrder {
+        name: "InstallFiles",
+        sequence: 4000,
+        condition: None,
+    },
+    StandardActionOrder {
+        name: "InstallFinalize",
+        sequence: 6600,
+        condition: None,
+    },
+];
+
+/// Standard MSI action sequence in `AdminUISequence` table.
+pub const STANDARD_ADMIN_UI_ACTIONS: &[StandardActionOrder] = &[
+    StandardActionOrder {
+        name: "CostInitialize",
+        sequence: 800,
+        condition: None,
+    },
+    StandardActionOrder {
+        name: "FileCost",
+        sequence: 900,
+        condition: None,
+    },
+    StandardActionOrder {
+        name: "CostFinalize",
+        sequence: 1000,
+        condition: None,
+    },
+    StandardActionOrder {
+        name: "ExecuteAction",
+        sequence: 1300,
+        condition: None,
+    },
+];
+
+/// Standard MSI action sequence in `AdvtExecuteSequence` table.
+pub const STANDARD_ADVT_EXECUTE_ACTIONS: &[StandardActionOrder] = &[
+    StandardActionOrder {
+        name: "CostInitialize",
+        sequence: 800,
+        condition: None,
+    },
+    StandardActionOrder {
+        name: "CostFinalize",
+        sequence: 1000,
+        condition: None,
+    },
+    StandardActionOrder {
+        name: "InstallValidate",
+        sequence: 1400,
+        condition: None,
+    },
+    StandardActionOrder {
+        name: "InstallInitialize",
+        sequence: 1500,
+        condition: None,
+    },
+    StandardActionOrder {
+        name: "PublishFeatures",
+        sequence: 6300,
+        condition: None,
+    },
+    StandardActionOrder {
+        name: "PublishProduct",
+        sequence: 6400,
+        condition: None,
+    },
+    StandardActionOrder {
+        name: "InstallFinalize",
+        sequence: 6600,
+        condition: None,
+    },
+];
+
+/// Additional optional standard MSI actions recognized when explicitly scheduled in `WiX`.
+pub const KNOWN_EXTRA_STANDARD_ACTIONS: &[StandardActionOrder] = &[
+    StandardActionOrder {
+        name: "RemoveExistingProducts",
+        sequence: 1525,
+        condition: None,
+    },
+    StandardActionOrder {
+        name: "InstallExecute",
+        sequence: 6500,
+        condition: None,
+    },
+    StandardActionOrder {
+        name: "InstallExecuteAgain",
+        sequence: 6500,
+        condition: None,
+    },
+    StandardActionOrder {
+        name: "ScheduleReboot",
+        sequence: 6450,
+        condition: None,
+    },
+    StandardActionOrder {
+        name: "ForceReboot",
+        sequence: 6460,
+        condition: None,
+    },
+    StandardActionOrder {
+        name: "ResolveSource",
+        sequence: 950,
+        condition: None,
+    },
+    StandardActionOrder {
+        name: "IsolateComponents",
+        sequence: 990,
+        condition: None,
+    },
+    StandardActionOrder {
+        name: "DisableRollback",
+        sequence: 1510,
+        condition: None,
+    },
+    StandardActionOrder {
+        name: "AllocateRegistrySpace",
+        sequence: 1550,
+        condition: None,
+    },
+    StandardActionOrder {
+        name: "BindImage",
+        sequence: 4300,
+        condition: None,
+    },
+    StandardActionOrder {
+        name: "RegisterFonts",
+        sequence: 5300,
+        condition: None,
+    },
+    StandardActionOrder {
+        name: "UnregisterFonts",
+        sequence: 2500,
+        condition: None,
+    },
+    StandardActionOrder {
+        name: "RegisterClassInfo",
+        sequence: 4600,
+        condition: None,
+    },
+    StandardActionOrder {
+        name: "UnregisterClassInfo",
+        sequence: 2700,
+        condition: None,
+    },
+    StandardActionOrder {
+        name: "RegisterExtensionInfo",
+        sequence: 4700,
+        condition: None,
+    },
+    StandardActionOrder {
+        name: "UnregisterExtensionInfo",
+        sequence: 2800,
+        condition: None,
+    },
+    StandardActionOrder {
+        name: "RegisterProgIdInfo",
+        sequence: 4800,
+        condition: None,
+    },
+    StandardActionOrder {
+        name: "UnregisterProgIdInfo",
+        sequence: 2900,
+        condition: None,
+    },
+    StandardActionOrder {
+        name: "RegisterMIMEInfo",
+        sequence: 4900,
+        condition: None,
+    },
+    StandardActionOrder {
+        name: "UnregisterMIMEInfo",
+        sequence: 3000,
+        condition: None,
+    },
+    StandardActionOrder {
+        name: "RegisterTypeLibraries",
+        sequence: 5500,
+        condition: None,
+    },
+    StandardActionOrder {
+        name: "UnregisterTypeLibraries",
+        sequence: 2300,
+        condition: None,
+    },
+    StandardActionOrder {
+        name: "SelfRegModules",
+        sequence: 5600,
+        condition: None,
+    },
+    StandardActionOrder {
+        name: "SelfUnregModules",
+        sequence: 2200,
+        condition: None,
+    },
+    StandardActionOrder {
+        name: "InstallODBC",
+        sequence: 5400,
+        condition: None,
+    },
+    StandardActionOrder {
+        name: "RemoveODBC",
+        sequence: 2400,
+        condition: None,
+    },
+    StandardActionOrder {
+        name: "SetODBCFolders",
+        sequence: 1100,
+        condition: None,
+    },
+    StandardActionOrder {
+        name: "CCPSearch",
+        sequence: 500,
+        condition: None,
+    },
+    StandardActionOrder {
+        name: "RMCCPSearch",
+        sequence: 600,
+        condition: None,
+    },
+    StandardActionOrder {
+        name: "MsiPublishAssemblies",
+        sequence: 6250,
+        condition: None,
+    },
+    StandardActionOrder {
+        name: "MsiUnpublishAssemblies",
+        sequence: 1750,
+        condition: None,
+    },
+    StandardActionOrder {
+        name: "InstallAdminPackage",
+        sequence: 3900,
+        condition: None,
+    },
+    StandardActionOrder {
+        name: "PatchFiles",
+        sequence: 4090,
+        condition: None,
+    },
+    StandardActionOrder {
+        name: "InstallSFPCatalogFile",
+        sequence: 4250,
+        condition: None,
+    },
+    StandardActionOrder {
+        name: "RegisterComPlus",
+        sequence: 5700,
+        condition: None,
+    },
+    StandardActionOrder {
+        name: "UnregisterComPlus",
+        sequence: 2100,
         condition: None,
     },
 ];

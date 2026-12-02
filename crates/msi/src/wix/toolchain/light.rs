@@ -376,6 +376,9 @@ impl LightOptions {
         for (k, v) in &self.bind_paths {
             linker.add_bind_path(k, v);
         }
+        for (k, v) in &self.defines {
+            linker.set_wix_variable(k, v);
+        }
         if self.suppress_ice {
             linker.set_suppress_ice(true);
         }
@@ -421,12 +424,20 @@ impl LightOptions {
 
         let mut linker = Linker::new();
         for input_path in &self.inputs {
+            if !self.suppress_file_checks {
+                if let Some(parent) = input_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    linker.add_base_dir(parent);
+                }
+            }
             let data = fs::read(input_path)?;
             if let Ok(lib) = WixLibrary::from_bytes(&data) {
                 linker.add_library(lib);
             } else {
                 linker.add_object(WixObject::deserialize(&data)?);
             }
+        }
+        if !self.suppress_file_checks {
+            linker.add_base_dir(".");
         }
 
         self.configure_linker(&mut linker);

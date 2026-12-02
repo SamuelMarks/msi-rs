@@ -351,7 +351,7 @@ fn test_package_table_stream_name_parity() -> Result<()> {
     let fallback_pkg = Package::from_bytes(&writer.build())?;
     crate::check_eq!(fallback_pkg.metadata().product_name(), "Unknown Product");
 
-    // Unaligned table bytes without _Columns stream
+    // Unaligned table bytes with or without _Columns stream return explicit CfbCorrupted
     let mut w_unaligned = CfbWriter::new(CfbVersion::V4);
     let mut utf8_pool = vec![0u8; 4];
     crate::error::slice_copy(utf8_pool.as_mut(), 0..2, &CODEPAGE_UTF8.to_le_bytes());
@@ -360,7 +360,36 @@ fn test_package_table_stream_name_parity() -> Result<()> {
     w_unaligned.add_stream(&encode_msi_stream_name("_StringData", true)?, &[])?;
     w_unaligned.add_stream(&encode_msi_stream_name("_Tables", true)?, &[1, 2, 3])?;
     w_unaligned.add_stream(&col_cat_stream, &[1, 2, 3])?;
-    let pkg_unaligned = Package::from_bytes(&w_unaligned.build())?;
-    crate::check!(pkg_unaligned.database().tables.is_empty());
+    crate::check!(Package::from_bytes(&w_unaligned.build()).is_err());
+
+    let mut w_unaligned_tbl = CfbWriter::new(CfbVersion::V4);
+    w_unaligned_tbl.add_stream(&encode_msi_stream_name("_StringPool", true)?, &utf8_pool)?;
+    w_unaligned_tbl.add_stream(&encode_msi_stream_name("_StringData", true)?, &[])?;
+    w_unaligned_tbl.add_stream(&encode_msi_stream_name("_Tables", true)?, &[1, 2, 3])?;
+    crate::check!(Package::from_bytes(&w_unaligned_tbl.build()).is_err());
+
+    // Empty 0-row tables (ListBox, Signature) round-trip via _Tables + _Columns without !<Table> stream
+    let mut empty_tbl_pkg = Package::default();
+    empty_tbl_pkg
+        .database_mut()
+        .tables
+        .insert("ListBox".to_string(), Vec::new());
+    empty_tbl_pkg
+        .database_mut()
+        .tables
+        .insert("Signature".to_string(), Vec::new());
+    empty_tbl_pkg
+        .database_mut()
+        .tables
+        .insert("UnregisteredEmpty".to_string(), Vec::new());
+    empty_tbl_pkg
+        .database_mut()
+        .tables
+        .insert("_InternalEmpty".to_string(), Vec::new());
+    let rt_empty = Package::from_bytes(&empty_tbl_pkg.to_bytes()?)?;
+    crate::check!(rt_empty.database().tables.contains_key("ListBox"));
+    crate::check_eq!(rt_empty.database().get_records("ListBox").len(), 0);
+    crate::check!(rt_empty.database().tables.contains_key("Signature"));
+    crate::check!(!rt_empty.database().tables.contains_key("UnregisteredEmpty"));
     Ok(())
 }

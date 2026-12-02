@@ -793,7 +793,7 @@ pub fn validate_ice09(db: &LinkedDatabase) -> Option<IceReport> {
         };
         if let Some(FieldValue::String(kp)) = r.get(5) {
             if !kp.is_empty() {
-                let is_reg = (attr & 0x0010) != 0;
+                let is_reg = (attr & 0x0004) != 0;
                 if is_reg {
                     if !reg_keys.contains(kp) {
                         return Some(
@@ -906,7 +906,7 @@ pub fn validate_ice38(db: &LinkedDatabase) -> Option<IceReport> {
                     Some(FieldValue::Short(a)) => *a,
                     _ => 0,
                 };
-                if (attr & 0x0010) != 0 {
+                if (attr & 0x0004) != 0 {
                     if let Some(FieldValue::String(kp)) = r.get(5) {
                         if let Some(&root) = reg_roots.get(kp) {
                             if root != 1 {

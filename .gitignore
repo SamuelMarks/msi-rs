@@ -2,7 +2,10 @@
 *.bak
 lcov.info
 .coverage
+/target
 /target/
+/.vagrant
+/.vagrant/
 **/*.rs.bk
 *.log
 .DS_Store

@@ -99,6 +99,21 @@ fn push_static_property(prop_table: &mut IntermediateTable, key: &'static str, v
     prop_table.push_record(row.to_record());
 }
 
+/// Generates a unique braced uppercase RFC-4122 v4 `ProductCode` GUID per compilation invocation.
+fn generate_unique_product_code(
+    _name: &str,
+    _mfg: &str,
+    _ver: &str,
+    _arch: Architecture,
+) -> String {
+    ComponentGuid::generate_v4().to_string()
+}
+
+/// Normalizes a GUID string to canonical `{UPPERCASE}` format if it parses as a valid GUID.
+pub(super) fn canonicalize_guid_str(raw: &str) -> String {
+    ComponentGuid::parse(raw).map_or_else(|_| raw.to_string(), |g| g.to_string())
+}
+
 /// Extracts `<Product>` or `WiX` v4 `<Package>` root attributes into `Property` table rows.
 ///
 /// # Arguments
@@ -125,7 +140,6 @@ fn populate_product_properties(
         ("Version", "ProductVersion"),
         ("Name", "ProductName"),
         ("Manufacturer", "Manufacturer"),
-        ("UpgradeCode", "UpgradeCode"),
         ("InstallerVersion", "InstallerVersion"),
         ("Compressed", "ProductCompressed"),
         ("Description", "ProductDescription"),
@@ -136,29 +150,39 @@ fn populate_product_properties(
             push_static_property(prop_table, prop_key, val);
         }
     }
-
-    if let Some(code) = node
-        .attribute("ProductCode")
-        .or_else(|| node.attribute("Id"))
-    {
-        let effective_code = if code == "*" || code == "?" {
-            let name_seed = node.attribute("Name").unwrap_or("Product");
-            let mfg_seed = node.attribute("Manufacturer").unwrap_or("Manufacturer");
-            let ver_seed = node.attribute("Version").unwrap_or("1.0.0");
-            let seed = format!("{name_seed}_{mfg_seed}_{ver_seed}");
-            ComponentGuid::generate_deterministic("ProductCode", &seed).to_string()
-        } else {
-            code.to_string()
-        };
-        push_static_property(prop_table, "ProductCode", &effective_code);
+    if let Some(upg) = node.attribute("UpgradeCode") {
+        push_static_property(prop_table, "UpgradeCode", &canonicalize_guid_str(upg));
     }
 
-    if let Some(lang) = node
+    let name_seed = node.attribute("Name").unwrap_or("Product");
+    let mfg_seed = node.attribute("Manufacturer").unwrap_or("Manufacturer");
+    let ver_seed = node.attribute("Version").unwrap_or("1.0.0");
+    let raw_code = node
+        .attribute("ProductCode")
+        .or_else(|| node.attribute("Id"));
+    let effective_code = match raw_code {
+        None | Some("*" | "?") => {
+            generate_unique_product_code(name_seed, mfg_seed, ver_seed, section_arch)
+        }
+        Some(explicit) => canonicalize_guid_str(explicit),
+    };
+    push_static_property(prop_table, "ProductCode", &effective_code);
+
+    if node.tag == "Package" {
+        let scope = node.attribute("Scope").unwrap_or("perMachine");
+        if scope.eq_ignore_ascii_case("perMachine") {
+            push_static_property(prop_table, "ALLUSERS", "1");
+        } else if scope.eq_ignore_ascii_case("perUserOrMachine") {
+            push_static_property(prop_table, "ALLUSERS", "2");
+            push_static_property(prop_table, "MSIINSTALLPERUSER", "1");
+        }
+    }
+
+    let lang = node
         .attribute("Language")
         .or_else(|| node.attribute("Languages"))
-    {
-        push_static_property(prop_table, "ProductLanguage", lang);
-    }
+        .unwrap_or("1033");
+    push_static_property(prop_table, "ProductLanguage", lang);
     if let Some(cp) = node
         .attribute("Codepage")
         .or_else(|| node.attribute("SummaryCodepage"))
@@ -367,12 +391,41 @@ pub(super) fn compile_package_element(
     if let Some(scope) = child.attribute("InstallScope") {
         if scope.eq_ignore_ascii_case("perMachine") {
             push_static_property(prop_table, "ALLUSERS", "1");
+        } else if scope.eq_ignore_ascii_case("perUserOrMachine") {
+            push_static_property(prop_table, "ALLUSERS", "2");
+            push_static_property(prop_table, "MSIINSTALLPERUSER", "1");
         } else if scope.eq_ignore_ascii_case("perUser") {
             push_static_property(prop_table, "MSIINSTALLPERUSER", "1");
         }
     }
 
     compiler.compile_element_tree(child, parent_id, section, tables, section_arch)
+}
+
+/// Compiles a `WiX` v4 `<SummaryInformation>` metadata element.
+///
+/// # Arguments
+///
+/// * `child` - `<SummaryInformation>` [`XmlNode`].
+/// * `tables` - Mutable intermediate table map receiving summary metadata properties.
+pub(super) fn compile_summary_information(
+    child: &XmlNode,
+    tables: &mut HashMap<String, IntermediateTable>,
+) {
+    let prop_table = tables
+        .entry("Property".to_string())
+        .or_insert_with(|| IntermediateTable::new("Property"));
+    for (attr, prop_key) in [
+        ("Description", "ProductDescription"),
+        ("Comments", "ProductComments"),
+        ("Keywords", "ProductKeywords"),
+        ("Manufacturer", "Manufacturer"),
+        ("Codepage", "ProductCodepage"),
+    ] {
+        if let Some(val) = child.attribute(attr) {
+            push_static_property(prop_table, prop_key, val);
+        }
+    }
 }
 
 /// Compiles a `<Property>` element and any nested `AppSearch` locator children.
@@ -403,25 +456,41 @@ pub(super) fn compile_property(
         element: "Property".to_string(),
         message: "missing required 'Id' attribute".to_string(),
     })?;
-    let prop_val = child.attribute("Value").unwrap_or("");
+    let prop_val = child
+        .attribute("Value")
+        .filter(|v| !v.is_empty())
+        .or_else(|| (!child.text.is_empty()).then_some(child.text.as_str()));
     let prop_name = PropertyName::new(prop_id_str)?;
     section.add_symbol(Symbol::new("Property", prop_id_str));
 
-    let has_search_children = child.children.iter().any(|c| {
-        matches!(
-            c.tag.as_str(),
-            "RegistrySearch"
-                | "DirectorySearch"
-                | "FileSearch"
-                | "IniFileSearch"
-                | "ComponentSearch"
-        )
-    });
+    if child
+        .attribute("Secure")
+        .is_some_and(|v| v.eq_ignore_ascii_case("yes"))
+    {
+        tables
+            .entry("_WixSecureProperty".to_string())
+            .or_insert_with(|| IntermediateTable::new("_WixSecureProperty"))
+            .push_record(Record::with_fields(vec![FieldValue::String(
+                prop_id_str.to_string(),
+            )]));
+    }
 
-    if !prop_val.is_empty() || !has_search_children {
+    if child
+        .attribute("Hidden")
+        .is_some_and(|v| v.eq_ignore_ascii_case("yes"))
+    {
+        tables
+            .entry("_WixHiddenProperty".to_string())
+            .or_insert_with(|| IntermediateTable::new("_WixHiddenProperty"))
+            .push_record(Record::with_fields(vec![FieldValue::String(
+                prop_id_str.to_string(),
+            )]));
+    }
+
+    if let Some(val) = prop_val {
         let row = PropertyRow {
             property: prop_name,
-            value: prop_val.to_string(),
+            value: val.to_string(),
         };
         tables
             .entry("Property".to_string())
@@ -506,7 +575,80 @@ pub(super) fn compile_launch_condition(
         .push_record(rec);
 }
 
-/// Compiles a `<SetProperty>` syntactic-sugar element into Type 51 `CustomAction` + `InstallExecuteSequence`.
+/// Schedules a synthesized `SetProperty` or `SetDirectory` action into `InstallExecuteSequence` and/or `InstallUISequence`.
+fn schedule_synthesized_set_action(
+    child: &XmlNode,
+    element_name: &str,
+    action_name: &str,
+    default_rel: (&str, &str),
+    tables: &mut HashMap<String, IntermediateTable>,
+) -> Result<bool> {
+    let cond = child
+        .children
+        .iter()
+        .find(|c| c.tag == "Condition")
+        .map(|c| c.text.trim().to_string())
+        .or_else(|| child.attribute("Condition").map(ToString::to_string))
+        .or_else(|| {
+            let trimmed = child.text.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        })
+        .filter(|s| !s.is_empty());
+
+    let raw_seq = child.attribute("Sequence").unwrap_or("both");
+    let explicit_num: Option<i16> = raw_seq.parse().ok();
+    let mut first_seq_flag = false;
+
+    let target_tables: &[&str] = if explicit_num.is_some()
+        || raw_seq.eq_ignore_ascii_case("execute")
+    {
+        &["InstallExecuteSequence"]
+    } else if raw_seq.eq_ignore_ascii_case("ui") {
+        &["InstallUISequence"]
+    } else if raw_seq.eq_ignore_ascii_case("first") {
+        first_seq_flag = true;
+        &["InstallUISequence", "InstallExecuteSequence"]
+    } else if raw_seq.eq_ignore_ascii_case("both") {
+        &["InstallUISequence", "InstallExecuteSequence"]
+    } else {
+        return Err(MsiError::WixCompiler {
+                element: element_name.to_string(),
+                message: format!(
+                    "invalid Sequence='{raw_seq}' on <{element_name}>; expected 'execute', 'ui', 'both', 'first', or integer"
+                ),
+            });
+    };
+
+    for &seq_tbl in target_tables {
+        let seq_row = SequenceRow::new(action_name, cond.clone(), explicit_num)?;
+        tables
+            .entry(seq_tbl.to_string())
+            .or_insert_with(|| IntermediateTable::new(seq_tbl))
+            .push_record(seq_row.to_record());
+
+        if explicit_num.is_none() {
+            let (pos, anchor) = child
+                .attribute("After")
+                .map(|after| ("After", after))
+                .or_else(|| child.attribute("Before").map(|before| ("Before", before)))
+                .unwrap_or(default_rel);
+            tables
+                .entry("_WixSequenceRelative".to_string())
+                .or_insert_with(|| IntermediateTable::new("_WixSequenceRelative"))
+                .push_record(Record::with_fields(vec![
+                    FieldValue::String(seq_tbl.to_string()),
+                    FieldValue::String(action_name.to_string()),
+                    FieldValue::String(anchor.to_string()),
+                    FieldValue::String(pos.to_string()),
+                    cond.clone().map_or(FieldValue::Null, FieldValue::String),
+                ]));
+        }
+    }
+
+    Ok(first_seq_flag)
+}
+
+/// Compiles a `<SetProperty>` syntactic-sugar element into Type 51 `CustomAction` + sequence rows.
 ///
 /// # Arguments
 ///
@@ -516,7 +658,7 @@ pub(super) fn compile_launch_condition(
 ///
 /// # Returns
 ///
-/// `Ok(())` when `CustomAction` and `InstallExecuteSequence` rows are emitted.
+/// `Ok(())` when `CustomAction` and sequence rows are emitted.
 ///
 /// # Errors
 ///
@@ -533,13 +675,22 @@ pub(super) fn compile_set_property(
     let val = child.attribute("Value").unwrap_or("");
     let action_name = child
         .attribute("Action")
-        .map_or_else(|| format!("Set_{prop}"), ToString::to_string);
+        .map_or_else(|| format!("Set{prop}"), ToString::to_string);
+
+    let first_seq = schedule_synthesized_set_action(
+        child,
+        "SetProperty",
+        &action_name,
+        ("Before", "AppSearch"),
+        tables,
+    )?;
+    let ca_type: i16 = if first_seq { 0x0033 | 0x0100 } else { 51 };
 
     section.add_symbol(Symbol::new("CustomAction", &action_name));
 
     let ca_rec = Record::with_fields(vec![
-        FieldValue::String(action_name.clone()),
-        FieldValue::Short(51),
+        FieldValue::String(action_name),
+        FieldValue::Short(ca_type),
         FieldValue::String(prop.to_string()),
         FieldValue::String(val.to_string()),
         FieldValue::Null,
@@ -548,23 +699,10 @@ pub(super) fn compile_set_property(
         .entry("CustomAction".to_string())
         .or_insert_with(|| IntermediateTable::new("CustomAction"))
         .push_record(ca_rec);
-
-    let seq_num = child.attribute("Sequence").and_then(|s| s.parse().ok());
-    let cond = child
-        .children
-        .iter()
-        .find(|c| c.tag == "Condition")
-        .map(|c| c.text.clone())
-        .or_else(|| child.attribute("Condition").map(ToString::to_string));
-    let seq_row = SequenceRow::new(&action_name, cond, seq_num)?;
-    tables
-        .entry("InstallExecuteSequence".to_string())
-        .or_insert_with(|| IntermediateTable::new("InstallExecuteSequence"))
-        .push_record(seq_row.to_record());
     Ok(())
 }
 
-/// Compiles a `<SetDirectory>` syntactic-sugar element into Type 35 `CustomAction` + `InstallExecuteSequence`.
+/// Compiles a `<SetDirectory>` syntactic-sugar element into Type 35 `CustomAction` + sequence rows.
 ///
 /// # Arguments
 ///
@@ -574,7 +712,7 @@ pub(super) fn compile_set_property(
 ///
 /// # Returns
 ///
-/// `Ok(())` when `CustomAction` and `InstallExecuteSequence` rows are emitted.
+/// `Ok(())` when `CustomAction` and sequence rows are emitted.
 ///
 /// # Errors
 ///
@@ -591,14 +729,23 @@ pub(super) fn compile_set_directory(
     let value = child.attribute("Value").unwrap_or("");
     let action_name = child
         .attribute("Action")
-        .map_or_else(|| format!("SetDirectory_{dir_id_str}"), ToString::to_string);
+        .map_or_else(|| format!("Set{dir_id_str}"), ToString::to_string);
+
+    let first_seq = schedule_synthesized_set_action(
+        child,
+        "SetDirectory",
+        &action_name,
+        ("After", "CostFinalize"),
+        tables,
+    )?;
+    let ca_type: i16 = if first_seq { 0x0023 | 0x0100 } else { 35 };
 
     section.add_symbol(Symbol::new("CustomAction", &action_name));
     section.add_reference(Reference::new("Directory", dir_id_str));
 
     let rec = Record::with_fields(vec![
-        FieldValue::String(action_name.clone()),
-        FieldValue::Short(35),
+        FieldValue::String(action_name),
+        FieldValue::Short(ca_type),
         FieldValue::String(dir_id_str.to_string()),
         FieldValue::String(value.to_string()),
         FieldValue::Null,
@@ -607,18 +754,5 @@ pub(super) fn compile_set_directory(
         .entry("CustomAction".to_string())
         .or_insert_with(|| IntermediateTable::new("CustomAction"))
         .push_record(rec);
-
-    let seq_num: Option<i16> = child.attribute("Sequence").and_then(|s| s.parse().ok());
-    let cond = child
-        .children
-        .iter()
-        .find(|c| c.tag == "Condition")
-        .map(|c| c.text.clone())
-        .or_else(|| child.attribute("Condition").map(ToString::to_string));
-    let seq_row = SequenceRow::new(&action_name, cond, seq_num)?;
-    tables
-        .entry("InstallExecuteSequence".to_string())
-        .or_insert_with(|| IntermediateTable::new("InstallExecuteSequence"))
-        .push_record(seq_row.to_record());
     Ok(())
 }

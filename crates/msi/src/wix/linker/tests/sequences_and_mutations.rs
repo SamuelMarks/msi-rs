@@ -629,6 +629,86 @@ fn populate_onexit_and_collision_ui_rows(db: &mut LinkedDatabase) {
     }
 }
 
+/// Populates `_WixSequenceRelative` constraints across UI, Admin, and Advt sequence tables.
+///
+/// # Arguments
+///
+/// * `db` - Mutable [`LinkedDatabase`].
+fn populate_relative_sequence_constraints(db: &mut LinkedDatabase) {
+    for (tbl, act, anchor, pos, cond) in [
+        (
+            "InstallUISequence",
+            "ActionA",
+            "ActionB",
+            "After",
+            Some("COND_MATCH_A"),
+        ),
+        ("InstallUISequence", "ActionC", "ActionA", "After", None),
+        ("InstallUISequence", "ActionC", "ActionB", "After", None),
+        (
+            "InstallUISequence",
+            "ActionD",
+            "ActionE",
+            "Before",
+            Some("COND_MATCH_D"),
+        ),
+        ("InstallUISequence", "ActionF", "ActionD", "Before", None),
+        (
+            "AdminUISequence",
+            "CustomAdminAction",
+            "CostInitialize",
+            "After",
+            None,
+        ),
+        (
+            "AdminExecuteSequence",
+            "CustomAdminExec",
+            "InstallAdminPackage",
+            "After",
+            None,
+        ),
+        (
+            "AdvtExecuteSequence",
+            "CustomAdvtExec",
+            "PublishProduct",
+            "Before",
+            None,
+        ),
+    ] {
+        let mut fields = vec![
+            FieldValue::String(tbl.to_string()),
+            FieldValue::String(act.to_string()),
+            FieldValue::String(anchor.to_string()),
+            FieldValue::String(pos.to_string()),
+        ];
+        if let Some(c) = cond {
+            fields.push(FieldValue::String(c.to_string()));
+        }
+        db.add_record("_WixSequenceRelative", Record::with_fields(fields));
+    }
+    db.add_record(
+        "InstallUISequence",
+        Record::with_fields(vec![FieldValue::Null, FieldValue::Null, FieldValue::Null]),
+    );
+    db.add_record(
+        "InstallUISequence",
+        Record::with_fields(vec![
+            FieldValue::String("CostFinalize".to_string()),
+            FieldValue::Null,
+            FieldValue::Null,
+        ]),
+    );
+    db.add_record(
+        "_WixSequenceRelative",
+        Record::with_fields(vec![
+            FieldValue::Null,
+            FieldValue::Null,
+            FieldValue::Null,
+            FieldValue::Null,
+        ]),
+    );
+}
+
 /// Verifies `OnExit` anchor codes, multi-condition disambiguation, and collision offsets.
 ///
 /// # Errors
@@ -656,53 +736,7 @@ fn test_solve_relative_sequences_onexit_and_collision_offsets() -> Result<()> {
     }
 
     populate_onexit_and_collision_ui_rows(&mut db);
-
-    for (tbl, act, anchor, pos, cond) in [
-        (
-            "InstallUISequence",
-            "ActionA",
-            "ActionB",
-            "After",
-            Some("COND_MATCH_A"),
-        ),
-        ("InstallUISequence", "ActionC", "ActionA", "After", None),
-        ("InstallUISequence", "ActionC", "ActionB", "After", None),
-        (
-            "InstallUISequence",
-            "ActionD",
-            "ActionE",
-            "Before",
-            Some("COND_MATCH_D"),
-        ),
-        ("InstallUISequence", "ActionF", "ActionD", "Before", None),
-        (
-            "AdminUISequence",
-            "CustomAdminAction",
-            "CostInitialize",
-            "After",
-            None,
-        ),
-    ] {
-        let mut fields = vec![
-            FieldValue::String(tbl.to_string()),
-            FieldValue::String(act.to_string()),
-            FieldValue::String(anchor.to_string()),
-            FieldValue::String(pos.to_string()),
-        ];
-        if let Some(c) = cond {
-            fields.push(FieldValue::String(c.to_string()));
-        }
-        db.add_record("_WixSequenceRelative", Record::with_fields(fields));
-    }
-    db.add_record(
-        "_WixSequenceRelative",
-        Record::with_fields(vec![
-            FieldValue::Null,
-            FieldValue::Null,
-            FieldValue::Null,
-            FieldValue::Null,
-        ]),
-    );
+    populate_relative_sequence_constraints(&mut db);
 
     Linker::solve_relative_sequences(&mut db)?;
     let ui_seq = db.get_records("InstallUISequence");
@@ -785,7 +819,7 @@ fn test_solve_relative_sequences_cycle_and_deferred_anchor() -> Result<()> {
         Record::with_fields(vec![
             FieldValue::String("PostFinalizeAction".to_string()),
             FieldValue::Null,
-            FieldValue::Short(0),
+            FieldValue::Null,
         ]),
     );
     deferred_db.add_record(
@@ -793,7 +827,16 @@ fn test_solve_relative_sequences_cycle_and_deferred_anchor() -> Result<()> {
         Record::with_fields(vec![
             FieldValue::String("DeferredAction".to_string()),
             FieldValue::Null,
-            FieldValue::Short(0),
+            FieldValue::Null,
+        ]),
+    );
+    deferred_db.add_record(
+        "_WixSequenceRelative",
+        Record::with_fields(vec![
+            FieldValue::String("InstallExecuteSequence".to_string()),
+            FieldValue::String("DeferredAction".to_string()),
+            FieldValue::String("PostFinalizeAction".to_string()),
+            FieldValue::String("Before".to_string()),
         ]),
     );
     deferred_db.add_record(
@@ -805,15 +848,6 @@ fn test_solve_relative_sequences_cycle_and_deferred_anchor() -> Result<()> {
             FieldValue::String("After".to_string()),
         ]),
     );
-    deferred_db.add_record(
-        "_WixSequenceRelative",
-        Record::with_fields(vec![
-            FieldValue::String("InstallExecuteSequence".to_string()),
-            FieldValue::String("DeferredAction".to_string()),
-            FieldValue::String("UnknownAnchor".to_string()),
-            FieldValue::String("Before".to_string()),
-        ]),
-    );
 
     Linker::solve_relative_sequences(&mut deferred_db)?;
     let ies = deferred_db.get_records("InstallExecuteSequence");
@@ -823,7 +857,22 @@ fn test_solve_relative_sequences_cycle_and_deferred_anchor() -> Result<()> {
     }));
     crate::check!(ies.iter().any(|r| {
         r.get(0) == Some(&FieldValue::String("DeferredAction".to_string()))
-            && r.get(2) == Some(&FieldValue::Short(975))
+            && r.get(2) == Some(&FieldValue::Short(6576))
     }));
+
+    let mut bad_anchor_db = LinkedDatabase::default();
+    bad_anchor_db.add_record(
+        "_WixSequenceRelative",
+        Record::with_fields(vec![
+            FieldValue::String("InstallExecuteSequence".to_string()),
+            FieldValue::String("OrphanAction".to_string()),
+            FieldValue::String("UnknownNonStandardAnchor".to_string()),
+            FieldValue::String("Before".to_string()),
+        ]),
+    );
+    crate::check!(matches!(
+        Linker::solve_relative_sequences(&mut bad_anchor_db),
+        Err(MsiError::WixLinker { ref message }) if message.contains("unresolved sequence anchor")
+    ));
     Ok(())
 }

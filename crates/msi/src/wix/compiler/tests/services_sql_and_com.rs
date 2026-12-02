@@ -326,7 +326,9 @@ fn test_compiler_service_install_and_control_full_fidelity() -> Result<()> {
                         LoadOrderGroup="BaseGroup"
                         Dependencies="Tcpip"
                         Description="MySQL Relational Database Service"
-                    />
+                    >
+                        <ServiceConfig Id="InstallMySQL_Config" DelayedAutoStart="yes" OnInstall="yes" OnReinstall="yes" />
+                    </ServiceInstall>
                     <ServiceControl Id="ControlMySQL1" Name="LibScript_MySQL" Start="both" Stop="both" Remove="both" Wait="yes" Arguments="--console" />
                     <ServiceControl Id="ControlMySQL2" Name="LibScript_MySQL" Start="install" Stop="install" Remove="install" Wait="no" />
                     <ServiceControl Id="ControlMySQL3" Name="LibScript_MySQL" Start="uninstall" Stop="uninstall" Remove="uninstall" />
@@ -345,6 +347,12 @@ fn test_compiler_service_install_and_control_full_fidelity() -> Result<()> {
     crate::check_eq!(s_rec.get(3), Some(&FieldValue::Long(16)));
     crate::check_eq!(s_rec.get(4), Some(&FieldValue::Long(2)));
     crate::check_eq!(s_rec.get(5), Some(&FieldValue::Long(1)));
+    crate::check_eq!(
+        s_rec.get(12),
+        Some(&FieldValue::String(
+            "MySQL Relational Database Service".to_string()
+        ))
+    );
     crate::check_eq!(
         crate::error::slice_get(&get_table(sec, "MsiServiceConfig").records, 0)?.get(0),
         Some(&FieldValue::String("InstallMySQL_Config".to_string()))

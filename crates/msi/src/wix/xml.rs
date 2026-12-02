@@ -428,6 +428,8 @@ impl XmlParser {
     ) -> Result<()> {
         let mut tag_content = String::new();
         let mut self_closing = false;
+        let mut closed_tag = false;
+        let mut in_quote: Option<char> = None;
 
         while let Some(&(_, c)) = chars.peek() {
             chars.next();
@@ -436,7 +438,20 @@ impl XmlParser {
                 *line = (*line).saturating_add(1);
                 *col = 1;
             }
+            if let Some(q) = in_quote {
+                if c == q {
+                    in_quote = None;
+                }
+                tag_content.push(c);
+                continue;
+            }
+            if c == '"' || c == '\'' {
+                in_quote = Some(c);
+                tag_content.push(c);
+                continue;
+            }
             if c == '>' {
+                closed_tag = true;
                 if tag_content.ends_with('/') {
                     self_closing = true;
                     tag_content.pop();
@@ -444,6 +459,21 @@ impl XmlParser {
                 break;
             }
             tag_content.push(c);
+        }
+
+        if let Some(q) = in_quote {
+            return Err(MsiError::XmlParse {
+                line: start_line,
+                column: start_col,
+                message: format!("unterminated attribute quote ({q})"),
+            });
+        }
+        if !closed_tag {
+            return Err(MsiError::XmlParse {
+                line: start_line,
+                column: start_col,
+                message: "unclosed opening tag".to_string(),
+            });
         }
 
         let (tag_name, attributes) = self.parse_tag_content(&tag_content)?;
@@ -537,21 +567,17 @@ impl XmlParser {
         let bytes = trimmed.as_bytes();
 
         while cursor < bytes.len() {
-            // Skip whitespace
-            while cursor < bytes.len()
-                && crate::error::slice_get(bytes, cursor)?.is_ascii_whitespace()
-            {
+            while bytes.get(cursor).is_some_and(u8::is_ascii_whitespace) {
                 cursor = cursor.saturating_add(1);
             }
             if cursor >= bytes.len() {
                 break;
             }
 
-            // Find attribute key up to '='
             let key_start = cursor;
-            while cursor < bytes.len()
-                && bytes.get(cursor).copied().unwrap_or_default() != b'='
-                && !crate::error::slice_get(bytes, cursor)?.is_ascii_whitespace()
+            while bytes
+                .get(cursor)
+                .is_some_and(|&b| b != b'=' && !b.is_ascii_whitespace())
             {
                 cursor = cursor.saturating_add(1);
             }
@@ -562,41 +588,31 @@ impl XmlParser {
                 break;
             }
 
-            // Skip whitespace up to '='
-            while cursor < bytes.len()
-                && crate::error::slice_get(bytes, cursor)?.is_ascii_whitespace()
-            {
+            while bytes.get(cursor).is_some_and(u8::is_ascii_whitespace) {
                 cursor = cursor.saturating_add(1);
             }
-            if cursor < bytes.len() && bytes.get(cursor).copied().unwrap_or_default() == b'=' {
+            if bytes.get(cursor) == Some(&b'=') {
                 cursor = cursor.saturating_add(1);
             }
 
-            // Skip whitespace up to quote
-            while cursor < bytes.len()
-                && crate::error::slice_get(bytes, cursor)?.is_ascii_whitespace()
-            {
+            while bytes.get(cursor).is_some_and(u8::is_ascii_whitespace) {
                 cursor = cursor.saturating_add(1);
             }
 
-            if cursor < bytes.len()
-                && (bytes.get(cursor).copied().unwrap_or_default() == b'"'
-                    || bytes.get(cursor).copied().unwrap_or_default() == b'\'')
-            {
-                let quote = bytes.get(cursor).copied().unwrap_or_default();
+            if let Some(&quote @ (b'"' | b'\'')) = bytes.get(cursor) {
                 cursor = cursor.saturating_add(1);
                 let val_start = cursor;
-                while cursor < bytes.len()
-                    && bytes.get(cursor).copied().unwrap_or_default() != quote
-                {
-                    cursor = cursor.saturating_add(1);
-                }
-                let val = std::str::from_utf8(bytes.get(val_start..cursor).unwrap_or_default())
+                let val_len = bytes
+                    .get(val_start..)
+                    .unwrap_or_default()
+                    .iter()
+                    .position(|&b| b == quote)
+                    .unwrap_or(0);
+                let val_end = val_start.saturating_add(val_len);
+                let val = std::str::from_utf8(bytes.get(val_start..val_end).unwrap_or_default())
                     .unwrap_or("");
                 attributes.insert(key.to_string(), self.unescape_xml(val));
-                if cursor < bytes.len() {
-                    cursor = cursor.saturating_add(1);
-                }
+                cursor = val_end.saturating_add(1);
             }
         }
 
@@ -755,6 +771,23 @@ Outside text after root
         assert!(res_entities.is_ok());
         let ent_node = res_entities.unwrap_or_default();
         assert_eq!(ent_node.attribute("text"), Some("'single' \"double\" & <>"));
+
+        // Literal '>' and '/>' inside single-quoted and double-quoted attributes (#1)
+        let gt_xml = r#"<Root><SetProperty Id="P1" Value="a >> b" After="CostFinalize" Sequence="execute" /><SetProperty Id="P2" Value='x > y &amp; z' /><SetProperty Id="P3" Value="a /> b" /></Root>"#;
+        let gt_root = parser.parse(gt_xml).unwrap_or_default();
+        assert_eq!(gt_root.children.len(), 3);
+        assert_eq!(
+            gt_root.children.first().and_then(|n| n.attribute("Value")),
+            Some("a >> b")
+        );
+        assert_eq!(
+            gt_root.children.get(1).and_then(|n| n.attribute("Value")),
+            Some("x > y & z")
+        );
+        assert_eq!(
+            gt_root.children.get(2).and_then(|n| n.attribute("Value")),
+            Some("a /> b")
+        );
     }
 
     /// Tests syntax error branches: empty document, missing tag name, unclosed tags,
@@ -780,9 +813,13 @@ Outside text after root
         assert!(parser.parse("<Wix></Other>").is_err());
         assert!(parser.parse("<Wix></Wix").is_err());
 
-        // Unterminated attribute quotes
+        // Unterminated attribute quotes and unclosed opening tags
         assert!(parser.parse("<Doc attr=\"unterminated>").is_err());
         assert!(parser.parse("<Doc attr='unterminated>").is_err());
+        assert!(parser
+            .parse("<Root><Child attr=\"unclosed /></Root>")
+            .is_err());
+        assert!(parser.parse("<Doc attr=unclosed").is_err());
 
         // Trailing key without value or reaching EOF
         assert!(parser.parse("<Doc key ").is_err());

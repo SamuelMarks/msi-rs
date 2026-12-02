@@ -256,24 +256,24 @@ fn test_ice38_user_profile_keypaths() {
         (
             "COk",
             Some("LocalAppDataFolder"),
-            Some(0x0010),
+            Some(0x0004),
             Some("RegHkcu"),
         ),
         ("CNoRegFlag", Some("AppDataFolder"), None, Some("RegHklm")),
-        ("CNullKp", Some("AppDataFolder"), Some(0x0010), None),
+        ("CNullKp", Some("AppDataFolder"), Some(0x0004), None),
         (
             "CMissingReg",
             Some("AppDataFolder"),
-            Some(0x0010),
+            Some(0x0004),
             Some("UnkReg"),
         ),
         (
             "COtherDir",
             Some("TARGETDIR"),
-            Some(0x0010),
+            Some(0x0004),
             Some("RegHklm"),
         ),
-        ("CNullDir", None, Some(0x0010), Some("RegHklm")),
+        ("CNullDir", None, Some(0x0004), Some("RegHklm")),
     ] {
         db38.add_record(
             "Component",
@@ -295,7 +295,7 @@ fn test_ice38_user_profile_keypaths() {
             FieldValue::String("CBad".to_string()),
             FieldValue::Null,
             FieldValue::String("AppDataFolder".to_string()),
-            FieldValue::Short(0x0010),
+            FieldValue::Short(0x0004),
             FieldValue::Null,
             FieldValue::String("RegHklm".to_string()),
         ]),

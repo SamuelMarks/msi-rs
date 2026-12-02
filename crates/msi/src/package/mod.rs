@@ -81,10 +81,31 @@ impl Package {
     /// Constructed [`Package`] with synthesized metadata and summary stream.
     #[must_use]
     pub fn from_database(
-        database: LinkedDatabase,
+        mut database: LinkedDatabase,
         embedded_cabinets: HashMap<String, Vec<u8>>,
     ) -> Self {
         let (metadata, summary_info) = synthesize_from_database(&database, &embedded_cabinets);
+        if let Some(prop_rows) = database.tables.get_mut("Property") {
+            prop_rows.retain(|rec| {
+                !matches!(
+                    rec.get(0),
+                    Some(crate::database::FieldValue::String(k))
+                        if matches!(
+                            k.as_str(),
+                            "ProductPlatform"
+                                | "InstallerVersion"
+                                | "ProductCompressed"
+                                | "ProductDescription"
+                                | "ProductComments"
+                                | "ProductKeywords"
+                                | "ProductCodepage"
+                                | "SummaryTemplate"
+                                | "SummaryCodepage"
+                                | "InstallPrivileges"
+                        )
+                )
+            });
+        }
         Self::new(metadata, database, summary_info, embedded_cabinets)
     }
 

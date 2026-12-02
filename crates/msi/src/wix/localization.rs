@@ -149,6 +149,200 @@ impl WixLocalization {
     }
 }
 
+/// Standard built-in English (`en-US`) `WixUIExtension` localization dictionary (`#26`).
+const BUILTIN_WIXUI_EN_US_STRINGS: &[(&str, &str)] = &[
+    ("WixUIBack", "&Back"),
+    ("WixUINext", "&Next"),
+    ("WixUICancel", "Cancel"),
+    ("WixUIFinish", "&Finish"),
+    ("WixUIRetry", "&Retry"),
+    ("WixUIIgnore", "&Ignore"),
+    ("WixUIAbort", "&Abort"),
+    ("WixUIYes", "&Yes"),
+    ("WixUINo", "&No"),
+    ("WixUIOK", "OK"),
+    ("WixUIPrint", "&Print"),
+    ("WixUIInstall", "&Install"),
+    ("WixUIChange", "&Change..."),
+    ("WixUIRepair", "&Repair"),
+    ("WixUIRemove", "&Remove"),
+    ("WixUIHelp", "&Help"),
+    ("WixUIExit", "E&xit"),
+    ("WixUIReturn", "&Return"),
+    ("WixUI_Font_Normal", r"{\WixUI_Font_Normal}"),
+    ("WixUI_Font_Bigger", r"{\WixUI_Font_Bigger}"),
+    ("WixUI_Font_Title", r"{\WixUI_Font_Title}"),
+    ("WixUI_Font_Bold", r"{\WixUI_Font_Bold}"),
+    ("WixUI_Font_Emphasized", r"{\WixUI_Font_Bold}"),
+    ("WixUI_Bmp_Banner", "WixUI_Bmp_Banner"),
+    ("CustomizeDlgBannerBitmap", "WixUI_Bmp_Banner"),
+    ("InstallDirDlgBannerBitmap", "WixUI_Bmp_Banner"),
+    ("InstallScopeDlgBannerBitmap", "WixUI_Bmp_Banner"),
+    ("LicenseAgreementDlgBannerBitmap", "WixUI_Bmp_Banner"),
+    ("MaintenanceTypeDlgBannerBitmap", "WixUI_Bmp_Banner"),
+    ("OutOfDiskDlgBannerBitmap", "WixUI_Bmp_Banner"),
+    ("OutOfRbDiskDlgBannerBitmap", "WixUI_Bmp_Banner"),
+    ("ProgressDlgBannerBitmap", "WixUI_Bmp_Banner"),
+    ("SetupTypeDlgBannerBitmap", "WixUI_Bmp_Banner"),
+    ("VerifyReadyDlgBannerBitmap", "WixUI_Bmp_Banner"),
+    ("BrowseDlgBannerBitmap", "WixUI_Bmp_Banner"),
+    ("DiskCostDlgBannerBitmap", "WixUI_Bmp_Banner"),
+    ("FilesInUseBannerBitmap", "WixUI_Bmp_Banner"),
+    ("MsiRMFilesInUseBannerBitmap", "WixUI_Bmp_Banner"),
+    ("WixUI_Bmp_Dialog", "WixUI_Bmp_Dialog"),
+    ("WelcomeDlgBitmap", "WixUI_Bmp_Dialog"),
+    ("WelcomeEulaDlgBitmap", "WixUI_Bmp_Dialog"),
+    ("ExitDialogBitmap", "WixUI_Bmp_Dialog"),
+    ("MaintenanceWelcomeDlgBitmap", "WixUI_Bmp_Dialog"),
+    ("PrepareDlgBitmap", "WixUI_Bmp_Dialog"),
+    ("ResumeDlgBitmap", "WixUI_Bmp_Dialog"),
+    ("FatalErrorBitmap", "WixUI_Bmp_Dialog"),
+    ("UserExitBitmap", "WixUI_Bmp_Dialog"),
+    ("WixUI_Ico_Info", "WixUI_Ico_Info"),
+    ("CancelDlgIcon", "WixUI_Ico_Info"),
+    ("ErrorDlgErrorIcon", "WixUI_Ico_Info"),
+    ("WaitForCostingDlgIcon", "WixUI_Ico_Info"),
+    ("WixUI_Ico_Exclam", "WixUI_Ico_Exclam"),
+    ("WixUI_Bmp_Up", "WixUI_Bmp_Up"),
+    ("BrowseDlgUpIcon", "WixUI_Bmp_Up"),
+    ("BrowseDlgWixUI_Bmp_Up", "WixUI_Bmp_Up"),
+    ("WixUI_Bmp_New", "WixUI_Bmp_New"),
+    ("BrowseDlgNewFolderIcon", "WixUI_Bmp_New"),
+    ("BrowseDlgNewFolder", "WixUI_Bmp_New"),
+    (
+        "WelcomeDlgTitle",
+        r"{\WixUI_Font_Bigger}Welcome to the [ProductName] Setup Wizard",
+    ),
+    (
+        "WelcomeDlgDescription",
+        "The Setup Wizard will install [ProductName] on your computer. Click Next to continue or Cancel to exit the Setup Wizard.",
+    ),
+    (
+        "LicenseAgreementDlgTitle",
+        r"{\WixUI_Font_Title}End-User License Agreement",
+    ),
+    (
+        "LicenseAgreementDlgDescription",
+        "Please read the following license agreement carefully",
+    ),
+    (
+        "LicenseAgreementDlgAccept",
+        "I &accept the terms in the License Agreement",
+    ),
+    (
+        "LicenseAgreementDlgDecline",
+        "I &do not accept the terms in the License Agreement",
+    ),
+    (
+        "LicenseAgreementDlgLicenseAcceptedCheckBox",
+        "I &accept the terms in the License Agreement",
+    ),
+    ("LicenseAgreementDlgPrint", "&Print"),
+    (
+        "InstallDirDlgTitle",
+        r"{\WixUI_Font_Title}Destination Folder",
+    ),
+    (
+        "InstallDirDlgDescription",
+        "Click Next to install to the default folder or click Change to choose another.",
+    ),
+    ("InstallDirDlgFolderLabel", "Install [ProductName] to:"),
+    ("InstallDirDlgChange", "C&hange..."),
+    ("CustomizeDlgTitle", r"{\WixUI_Font_Title}Custom Setup"),
+    (
+        "CustomizeDlgDescription",
+        "Select the way you want features to be installed.",
+    ),
+    ("CustomizeDlgTree", "Tree of selections"),
+    ("CustomizeDlgBrowse", "&Browse..."),
+    ("CustomizeDlgReset", "Re&set"),
+    ("CustomizeDlgDiskCost", "Disk &Usage"),
+    ("CustomizeDlgLocationLabel", "Location:"),
+    ("BrowseDlgTitle", r"{\WixUI_Font_Title}Change destination folder"),
+    ("BrowseDlgDescription", "Browse to the destination folder"),
+    ("BrowseDlgComboLabel", "&Look in:"),
+    ("BrowseDlgPathLabel", "&Folder name:"),
+    (
+        "VerifyReadyDlgInstallTitle",
+        r"{\WixUI_Font_Title}Ready to install [ProductName]",
+    ),
+    (
+        "VerifyReadyDlgInstallText",
+        "Click Install to begin the installation. Click Back to review or change any of your installation settings. Click Cancel to exit the wizard.",
+    ),
+    ("VerifyReadyDlgInstall", "&Install"),
+    (
+        "VerifyReadyDlgChangeTitle",
+        r"{\WixUI_Font_Title}Ready to change [ProductName]",
+    ),
+    ("VerifyReadyDlgChange", "&Change"),
+    (
+        "VerifyReadyDlgRepairTitle",
+        r"{\WixUI_Font_Title}Ready to repair [ProductName]",
+    ),
+    ("VerifyReadyDlgRepair", "&Repair"),
+    (
+        "VerifyReadyDlgRemoveTitle",
+        r"{\WixUI_Font_Title}Ready to remove [ProductName]",
+    ),
+    ("VerifyReadyDlgRemove", "&Remove"),
+    (
+        "ExitDialogTitle",
+        r"{\WixUI_Font_Bigger}Completed the [ProductName] Setup Wizard",
+    ),
+    (
+        "ExitDialogDescription",
+        "Click the Finish button to exit the Setup Wizard.",
+    ),
+    (
+        "CancelDlgText",
+        "Are you sure you want to cancel [ProductName] installation?",
+    ),
+    ("CancelDlgTitle", "[ProductName] Setup"),
+    ("ErrorDlgTitle", "[ProductName] Setup"),
+    (
+        "PrepareDlgTitle",
+        r"{\WixUI_Font_Bigger}Welcome to the [ProductName] Setup Wizard",
+    ),
+    (
+        "PrepareDlgDescription",
+        "Please wait while the Setup Wizard prepares to guide you through the installation.",
+    ),
+    (
+        "ProgressDlgTitleInstalling",
+        r"{\WixUI_Font_Title}Installing [ProductName]",
+    ),
+    ("ProgressDlgStatusLabel", "Status:"),
+    (
+        "MaintenanceWelcomeDlgTitle",
+        r"{\WixUI_Font_Bigger}Welcome to the [ProductName] Setup Wizard",
+    ),
+    (
+        "MaintenanceTypeDlgTitle",
+        r"{\WixUI_Font_Title}Change, repair, or remove installation",
+    ),
+    (
+        "ResumeDlgTitle",
+        r"{\WixUI_Font_Bigger}Resuming the [ProductName] Setup Wizard",
+    ),
+    (
+        "UserExitTitle",
+        r"{\WixUI_Font_Bigger}[ProductName] Setup Wizard was interrupted",
+    ),
+    (
+        "FatalErrorTitle",
+        r"{\WixUI_Font_Bigger}[ProductName] Setup Wizard ended prematurely",
+    ),
+];
+
+/// Built-in English (`en-US`) fallback lookup for standard `WixUIExtension` `!(loc.*)` identifiers.
+fn builtin_wixui_en_us_string(id: &str) -> Option<&'static str> {
+    BUILTIN_WIXUI_EN_US_STRINGS
+        .iter()
+        .find(|&&(k, _)| k == id)
+        .map(|&(_, v)| v)
+}
+
 /// Catalog aggregating multiple localization files across cultures with fallback resolution.
 #[derive(Debug, Clone, Default)]
 pub struct LocalizationCatalog {
@@ -210,7 +404,7 @@ impl LocalizationCatalog {
             }
         }
 
-        None
+        builtin_wixui_en_us_string(id).map(str::to_string)
     }
 
     /// Expands all `!(loc.StringId)` tokens in the given text.
@@ -512,5 +706,57 @@ mod tests {
         cat_no_cp.add_document(doc_no_cp);
         assert_eq!(cat_no_cp.get_primary_codepage(&["en-us".to_string()]), None);
         assert_eq!(cat_no_cp.get_primary_codepage(&["de-de".to_string()]), None);
+    }
+
+    #[test]
+    fn test_builtin_wixui_localization_keys() {
+        let catalog = LocalizationCatalog::new();
+        let cult_en = vec!["en-us".to_string()];
+        for key in [
+            "WixUIBack",
+            "WixUINext",
+            "WixUICancel",
+            "WixUIFinish",
+            "WixUIRetry",
+            "WixUIIgnore",
+            "WixUIYes",
+            "WixUINo",
+            "WixUIOK",
+            "WixUIPrint",
+            "WixUIInstall",
+            "WixUIChange",
+            "WixUIRepair",
+            "WixUIRemove",
+            "WixUI_Bmp_Banner",
+            "WixUI_Bmp_Dialog",
+            "WixUI_Ico_Info",
+            "WixUI_Ico_Exclam",
+            "WixUI_Bmp_Up",
+            "WixUI_Bmp_New",
+            "WelcomeDlgTitle",
+            "WelcomeDlgDescription",
+            "LicenseAgreementDlgTitle",
+            "LicenseAgreementDlgDescription",
+            "LicenseAgreementDlgAccept",
+            "LicenseAgreementDlgDecline",
+            "InstallDirDlgTitle",
+            "InstallDirDlgDescription",
+            "InstallDirDlgFolderLabel",
+            "InstallDirDlgChange",
+            "CustomizeDlgTitle",
+            "CustomizeDlgDescription",
+            "CustomizeDlgTree",
+            "CustomizeDlgBrowse",
+            "CustomizeDlgReset",
+            "CustomizeDlgDiskCost",
+            "VerifyReadyDlgInstallTitle",
+            "VerifyReadyDlgInstallText",
+            "ExitDialogTitle",
+            "ExitDialogDescription",
+            "CancelDlgText",
+            "ErrorDlgTitle",
+        ] {
+            assert!(catalog.resolve_string(key, &cult_en).is_some());
+        }
     }
 }

@@ -120,6 +120,37 @@ fn emit_msi_assembly_rows(
     ]));
 }
 
+/// Resolves a `<File>` identifier from explicit `Id`, or derives a valid MSI identifier from `Name`/`Source`.
+pub(super) fn resolve_file_id(child: &XmlNode) -> Result<String> {
+    if let Some(id) = child.attribute("Id") {
+        return Ok(id.to_string());
+    }
+    let raw_name = child
+        .attribute("Name")
+        .or_else(|| {
+            child
+                .attribute("Source")
+                .map(|src| src.rsplit(['/', '\\']).next().unwrap_or(src))
+        })
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| MsiError::WixCompiler {
+            element: "File".to_string(),
+            message: "missing required 'Id' attribute".to_string(),
+        })?;
+    let mut sanitized = String::with_capacity(raw_name.len());
+    for ch in raw_name.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '.' {
+            sanitized.push(ch);
+        } else {
+            sanitized.push('_');
+        }
+    }
+    if sanitized.starts_with(|c: char| c.is_ascii_digit() || c == '.') {
+        sanitized.insert_str(0, "fil_");
+    }
+    Ok(sanitized)
+}
+
 /// Compiles a `<File>` element and any nested `<Font>` or `<Shortcut>` children.
 ///
 /// # Arguments
@@ -144,10 +175,8 @@ pub(super) fn compile_file(
     tables: &mut HashMap<String, IntermediateTable>,
     section_arch: Architecture,
 ) -> Result<()> {
-    let file_id_str = child.attribute("Id").ok_or_else(|| MsiError::WixCompiler {
-        element: "File".to_string(),
-        message: "missing required 'Id' attribute".to_string(),
-    })?;
+    let resolved_id = resolve_file_id(child)?;
+    let file_id_str = resolved_id.as_str();
     let file_name = child
         .attribute("Name")
         .or_else(|| {
@@ -355,12 +384,29 @@ pub(super) fn compile_media_template(
     child: &XmlNode,
     tables: &mut HashMap<String, IntermediateTable>,
 ) {
-    let cab_template = child.attribute("CabinetTemplate").unwrap_or("cab1.cab");
+    let cab_template = child
+        .attribute("CabinetTemplate")
+        .or_else(|| child.attribute("CabTemplate"))
+        .unwrap_or("cab{0}.cab");
+    let embed = child
+        .attribute("EmbedCab")
+        .is_some_and(|v| v.eq_ignore_ascii_case("yes"));
+    let first_cab_raw = cab_template.replace("{0}", "1");
+    let first_cab = if embed {
+        if first_cab_raw.starts_with('#') {
+            first_cab_raw
+        } else {
+            format!("#{first_cab_raw}")
+        }
+    } else {
+        first_cab_raw.trim_start_matches('#').to_string()
+    };
+
     let row = MediaRow {
         disk_id: 1,
         last_sequence: 1,
         disk_prompt: child.attribute("DiskPrompt").map(ToString::to_string),
-        cabinet: Some(cab_template.replace("{0}", "1")),
+        cabinet: Some(first_cab),
         volume_label: None,
         source: None,
     };
@@ -368,6 +414,34 @@ pub(super) fn compile_media_template(
         .entry("Media".to_string())
         .or_insert_with(|| IntermediateTable::new("Media"))
         .push_record(row.to_record());
+
+    if !embed {
+        tables
+            .entry("WixExternalMedia".to_string())
+            .or_insert_with(|| IntermediateTable::new("WixExternalMedia"))
+            .push_record(Record::with_fields(vec![FieldValue::Short(1)]));
+    }
+    if let Some(comp_lvl) = child.attribute("CompressionLevel") {
+        tables
+            .entry("WixMediaCompression".to_string())
+            .or_insert_with(|| IntermediateTable::new("WixMediaCompression"))
+            .push_record(Record::with_fields(vec![
+                FieldValue::Short(1),
+                FieldValue::String(comp_lvl.to_string()),
+            ]));
+    }
+    let limit_mb = child
+        .attribute("MaximumUncompressedMediaSize")
+        .and_then(|s| s.parse::<i32>().ok().filter(|&m| m > 0))
+        .unwrap_or(200);
+    tables
+        .entry("_WixMediaTemplateSplit".to_string())
+        .or_insert_with(|| IntermediateTable::new("_WixMediaTemplateSplit"))
+        .push_record(Record::with_fields(vec![
+            FieldValue::Long(limit_mb),
+            FieldValue::String(cab_template.to_string()),
+            FieldValue::Short(i16::from(embed)),
+        ]));
 }
 
 /// Compiles a `<Binary>` element into `Binary` and `WixBinary` staging tables.

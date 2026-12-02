@@ -971,8 +971,8 @@ fn test_cfb_storage_authenticode_signing() -> Result<()> {
         "storage.msi"
     )?);
 
-    // Craft directory edges (storage self-cycle + Unknown child node) to exercise cycle & Unknown arms
-    let mut cyclic_cfb = cfb_with_storage;
+    // 1. Verify cyclic directory pointers are rejected by CfbReader::new / sign_cfb_authenticode
+    let mut cyclic_cfb = cfb_with_storage.clone();
     let first_dir_sec = crate::error::read_u32_le(&cyclic_cfb, 48) as usize;
     let dir_base = 512 + first_dir_sec * 512;
     let mut sub_storage_id = 0u32;
@@ -1000,28 +1000,36 @@ fn test_cfb_storage_authenticode_signing() -> Result<()> {
             && cyclic_cfb.get(off + 2).copied().unwrap_or_default() == b'e'
             && cyclic_cfb.get(off + 66).copied().unwrap_or_default() == 1
         {
-            // Point NestedTransform.child -> SubStorage (cycle guard), left_sibling -> 0 (Root),
-            // and right_sibling -> unused Unknown entry to exercise all ObjectType arms
-            crate::error::slice_copy(cyclic_cfb.as_mut(), off + 68..off + 72, &0u32.to_le_bytes());
             crate::error::slice_copy(
                 cyclic_cfb.as_mut(),
                 off + 76..off + 80,
                 &sub_storage_id.to_le_bytes(),
             );
+        }
+    }
+    crate::check!(CfbReader::new(&cyclic_cfb).is_err());
+
+    // 2. Acyclic link to an unused Unknown slot exercises ObjectType::Unknown arm cleanly
+    let mut unk_cfb = cfb_with_storage;
+    for off in (dir_base..=unk_cfb.len().saturating_sub(128)).step_by(128) {
+        if unk_cfb.get(off).copied().unwrap_or_default() == b'N'
+            && unk_cfb.get(off + 2).copied().unwrap_or_default() == b'e'
+            && unk_cfb.get(off + 66).copied().unwrap_or_default() == 1
+        {
             if let Some(unk_id) = unknown_slot_id {
                 crate::error::slice_copy(
-                    cyclic_cfb.as_mut(),
+                    unk_cfb.as_mut(),
                     off + 72..off + 76,
                     &unk_id.to_le_bytes(),
                 );
             }
         }
     }
-    let cyclic_reader = CfbReader::new(&cyclic_cfb)?;
-    let cyclic_digest = compute_cfb_authenticode_digest(&cyclic_reader, DigestAlgorithm::Sha256)?;
-    crate::check_eq!(cyclic_digest.len(), 32);
-    let rebuilt_cyclic = sign_cfb_authenticode(
-        &cyclic_cfb,
+    let unk_reader = CfbReader::new(&unk_cfb)?;
+    let unk_digest = compute_cfb_authenticode_digest(&unk_reader, DigestAlgorithm::Sha256)?;
+    crate::check_eq!(unk_digest.len(), 32);
+    let rebuilt_unk = sign_cfb_authenticode(
+        &unk_cfb,
         DigestAlgorithm::Sha256,
         &cert_der,
         &[2],
@@ -1029,6 +1037,6 @@ fn test_cfb_storage_authenticode_signing() -> Result<()> {
         "CA",
         &key,
     )?;
-    crate::check_ne!(rebuilt_cyclic.len(), 0);
+    crate::check_ne!(rebuilt_unk.len(), 0);
     Ok(())
 }

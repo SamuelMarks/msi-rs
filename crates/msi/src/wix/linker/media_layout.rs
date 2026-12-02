@@ -46,25 +46,24 @@ pub(super) fn parse_media_compression_level(lvl: &str) -> CompressionType {
 ///
 /// `Some(PathBuf)` pointing to an existing file on disk; `None` if unresolved.
 pub(super) fn resolve_source_path(linker: &Linker, src_path: &str) -> Option<PathBuf> {
-    const BACKSLASH: char = 92 as char;
-
-    let p = Path::new(src_path);
+    let normalized = src_path.replace('\\', "/");
+    let p = Path::new(&normalized);
     if p.is_absolute() && p.exists() {
         return Some(p.to_path_buf());
     }
 
     for (id, bind_dir) in &linker.bind_paths {
         let prefix_bracket = format!("[{id}]");
-        if src_path.starts_with(&prefix_bracket) {
-            let rest = src_path[prefix_bracket.len()..].trim_start_matches(['/', BACKSLASH]);
+        if normalized.starts_with(&prefix_bracket) {
+            let rest = normalized[prefix_bracket.len()..].trim_start_matches('/');
             let cand = bind_dir.join(rest);
             if cand.exists() {
                 return Some(cand);
             }
         }
         let prefix_wix = format!("!(bindpath.{id})");
-        if src_path.starts_with(&prefix_wix) {
-            let rest = src_path[prefix_wix.len()..].trim_start_matches(['/', BACKSLASH]);
+        if normalized.starts_with(&prefix_wix) {
+            let rest = normalized[prefix_wix.len()..].trim_start_matches('/');
             let cand = bind_dir.join(rest);
             if cand.exists() {
                 return Some(cand);

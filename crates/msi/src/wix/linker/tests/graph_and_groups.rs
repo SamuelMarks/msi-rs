@@ -553,64 +553,37 @@ fn test_solve_symbol_graph_and_special_reference_namespaces() -> Result<()> {
     test_syms.insert(Symbol::new("Dialog", "MyDialog"), vec![0]);
     test_syms.insert(Symbol::new("CustomAction", "MyCA"), vec![1]);
 
-    crate::check!(is_special_reference(
-        &Reference::new("Directory", "TARGETDIR"),
-        &test_syms
-    ));
+    let linker = Linker::new();
+    let empty_ext_linker =
+        Linker::with_extensions(crate::wix::extensions::ExtensionRegistry::new());
+    for (ns, id, expected) in [
+        ("Directory", "TARGETDIR", true),
+        ("Directory", "NonStandardDir", false),
+        ("Action", "CostInitialize", true),
+        ("Action", "ExecuteAction", true),
+        ("Action", "RemoveExistingProducts", true),
+        ("Action", "MyDialog", true),
+        ("Action", "MyCA", true),
+        ("Action", "UnknownAction", false),
+        ("Binary", "Wix4UtilCA_X64", true),
+        ("Binary", "UnregisteredBinary", false),
+        ("UI", "WixUI_InstallDir", true),
+        ("UI", "WixUI", true),
+        ("UI", "CustomUI", false),
+        ("Property", "WIXUI_INSTALLDIR", true),
+        ("Property", "ARPNOREPAIR", true),
+        ("Property", "ALLUSERS", true),
+        ("Property", "CUSTOM_PROPERTY", false),
+        ("Component", "MyComp", false),
+    ] {
+        crate::check_eq!(
+            is_special_reference(&linker, &Reference::new(ns, id), &test_syms),
+            expected
+        );
+    }
     crate::check!(!is_special_reference(
-        &Reference::new("Directory", "NonStandardDir"),
-        &test_syms
-    ));
-    crate::check!(is_special_reference(
-        &Reference::new("Action", "CostInitialize"),
-        &test_syms
-    ));
-    crate::check!(is_special_reference(
-        &Reference::new("Action", "ExecuteAction"),
-        &test_syms
-    ));
-    crate::check!(is_special_reference(
-        &Reference::new("Action", "MyDialog"),
-        &test_syms
-    ));
-    crate::check!(is_special_reference(
-        &Reference::new("Action", "MyCA"),
-        &test_syms
-    ));
-    crate::check!(!is_special_reference(
-        &Reference::new("Action", "UnknownAction"),
-        &test_syms
-    ));
-    crate::check!(is_special_reference(
-        &Reference::new("UI", "WixUI_InstallDir"),
-        &test_syms
-    ));
-    crate::check!(is_special_reference(
-        &Reference::new("UI", "WixUI"),
-        &test_syms
-    ));
-    crate::check!(!is_special_reference(
-        &Reference::new("UI", "CustomUI"),
-        &test_syms
-    ));
-    crate::check!(is_special_reference(
-        &Reference::new("Property", "WIXUI_INSTALLDIR"),
-        &test_syms
-    ));
-    crate::check!(is_special_reference(
-        &Reference::new("Property", "ARPNOREPAIR"),
-        &test_syms
-    ));
-    crate::check!(is_special_reference(
-        &Reference::new("Property", "ALLUSERS"),
-        &test_syms
-    ));
-    crate::check!(!is_special_reference(
-        &Reference::new("Property", "CUSTOM_PROPERTY"),
-        &test_syms
-    ));
-    crate::check!(!is_special_reference(
-        &Reference::new("Component", "MyComp"),
+        &empty_ext_linker,
+        &Reference::new("Binary", "Wix4UtilCA_X64"),
         &test_syms
     ));
 

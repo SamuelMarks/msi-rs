@@ -229,6 +229,9 @@ impl WixBuildOptions {
         for dir in &self.base_dirs {
             linker.add_base_dir(dir);
         }
+        for (k, v) in &self.defines {
+            linker.set_wix_variable(k, v);
+        }
         if self.suppress_ice {
             linker.set_suppress_ice(true);
         }
@@ -298,11 +301,18 @@ impl WixBuildOptions {
             linker.add_library(WixLibrary::from_bytes(&fs::read(lib_path)?)?);
         }
         for obj_path in &obj_files {
+            if let Some(parent) = obj_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                linker.add_base_dir(parent);
+            }
             linker.add_object(WixObject::deserialize(&fs::read(obj_path)?)?);
         }
         for src in &wxs_sources {
+            if let Some(parent) = src.parent().filter(|p| !p.as_os_str().is_empty()) {
+                linker.add_base_dir(parent);
+            }
             linker.add_object(self.compile_wxs_file(src)?);
         }
+        linker.add_base_dir(".");
 
         self.configure_linker(&mut linker);
 

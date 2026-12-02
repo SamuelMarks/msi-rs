@@ -84,8 +84,11 @@ fn test_resolve_wix_variables_exclamation_ico_and_inline_rtf() -> Result<()> {
         "Control",
         make_scrollable_control("NonStringText", FieldValue::Short(1)),
     );
-    linker.resolve_wix_variables(&mut db_raw);
+    linker.resolve_wix_variables(&mut db_raw)?;
     crate::check!(linker
+        .embedded_cabinets()
+        .contains_key("Binary.WixUI_Ico_Exclam"));
+    crate::check!(!linker
         .embedded_cabinets()
         .contains_key("WixUIExclamationIco"));
     crate::check_eq!(
@@ -124,7 +127,7 @@ fn test_resolve_wix_variables_exclamation_ico_and_inline_rtf() -> Result<()> {
             FieldValue::String("PushButton".to_string()),
         ]),
     );
-    linker.resolve_wix_variables(&mut db_rtf_file);
+    linker.resolve_wix_variables(&mut db_rtf_file)?;
     crate::check_eq!(
         crate::error::slice_get(db_rtf_file.get_records("Control"), 0)?.get(9),
         Some(&FieldValue::String(
@@ -219,15 +222,15 @@ fn test_resolve_wix_variables_banners_icons_and_txt_eula() -> Result<()> {
     );
 
     linker.expand_localization_tokens(&mut var_db)?;
-    linker.resolve_wix_variables(&mut var_db);
+    linker.resolve_wix_variables(&mut var_db)?;
 
     let binaries = var_db.get_records("Binary");
     crate::check!(binaries
         .iter()
-        .any(|r| r.get(0) == Some(&FieldValue::String("WixUIBannerBmp".to_string()))));
+        .any(|r| r.get(0) == Some(&FieldValue::String("WixUI_Bmp_Banner".to_string()))));
     crate::check!(binaries
         .iter()
-        .any(|r| r.get(0) == Some(&FieldValue::String("WixUIDialogBmp".to_string()))));
+        .any(|r| r.get(0) == Some(&FieldValue::String("WixUI_Bmp_Dialog".to_string()))));
     crate::check_eq!(
         crate::error::slice_get(var_db.get_records("Property"), 1)?.get(1),
         Some(&FieldValue::String("Resolved Loc String".to_string()))
@@ -238,7 +241,7 @@ fn test_resolve_wix_variables_banners_icons_and_txt_eula() -> Result<()> {
     )
     .contains("Plain text license agreement."));
 
-    verify_inline_wix_ui_license_txt(&mut linker);
+    verify_inline_wix_ui_license_txt(&mut linker)?;
     drop(std::fs::remove_dir_all(&temp_dir));
     Ok(())
 }
@@ -248,7 +251,7 @@ fn test_resolve_wix_variables_banners_icons_and_txt_eula() -> Result<()> {
 /// # Arguments
 ///
 /// * `linker` - Mutable [`Linker`] instance.
-fn verify_inline_wix_ui_license_txt(linker: &mut Linker) {
+fn verify_inline_wix_ui_license_txt(linker: &mut Linker) -> Result<()> {
     let mut txt_var_db = LinkedDatabase::default();
     txt_var_db.add_record(
         "WixVariable",
@@ -264,8 +267,8 @@ fn verify_inline_wix_ui_license_txt(linker: &mut Linker) {
             FieldValue::String("!(wix.WixUILicenseTxt)".to_string()),
         ),
     );
-    linker.resolve_wix_variables(&mut txt_var_db);
-    assert!(format!(
+    linker.resolve_wix_variables(&mut txt_var_db)?;
+    crate::check!(format!(
         "{:?}",
         txt_var_db
             .get_records("Control")
@@ -275,13 +278,14 @@ fn verify_inline_wix_ui_license_txt(linker: &mut Linker) {
             .get(9)
     )
     .contains("Inline Plain Text License"));
+    Ok(())
 }
 
-/// Verifies `resolve_wix_variables` gracefully handles missing or directory-backed bitmap, icon, and license paths.
+/// Verifies `resolve_wix_variables` rejects missing or directory-backed bitmap/icon/license paths when `base_directories` is configured, and falls back in base-less mode.
 ///
 /// # Returns
 ///
-/// `Ok(())` when unreadable/missing variable paths fall back without panicking.
+/// `Ok(())` when error and base-less fallback branches behave as expected.
 ///
 /// # Errors
 ///
@@ -296,79 +300,65 @@ fn test_resolve_wix_variables_unreadable_and_missing_assets() -> Result<()> {
     linker.add_base_dir(&temp_dir);
 
     let mut empty_var_db = LinkedDatabase::default();
-    linker.resolve_wix_variables(&mut empty_var_db);
+    linker.resolve_wix_variables(&mut empty_var_db)?;
 
-    let mut no_ctrl_db = LinkedDatabase::default();
-    no_ctrl_db.add_record(
+    let mut missing_rtf_db = LinkedDatabase::default();
+    missing_rtf_db.add_record(
         "WixVariable",
         Record::with_fields(vec![
             FieldValue::String("WixUILicenseRtf".to_string()),
             FieldValue::String("missing_eula_12345.rtf".to_string()),
         ]),
     );
-    linker.resolve_wix_variables(&mut no_ctrl_db);
+    crate::check!(linker.resolve_wix_variables(&mut missing_rtf_db).is_err());
 
-    let mut unresolved_db = LinkedDatabase::default();
-    unresolved_db.add_record(
-        "WixVariable",
-        Record::with_fields(vec![
-            FieldValue::String("WixUILicenseRtf".to_string()),
-            FieldValue::String("missing_eula_12345.rtf".to_string()),
-        ]),
-    );
-    unresolved_db.add_record(
+    let mut missing_bmp_db = LinkedDatabase::default();
+    missing_bmp_db.add_record(
         "WixVariable",
         Record::with_fields(vec![
             FieldValue::String("WixUIBannerBmp".to_string()),
             FieldValue::String("missing_banner_12345.bmp".to_string()),
         ]),
     );
-    unresolved_db.add_record(
-        "Control",
-        make_scrollable_control("AgreementText", FieldValue::String(String::new())),
-    );
-    linker.resolve_wix_variables(&mut unresolved_db);
-    crate::check_eq!(
-        crate::error::slice_get(unresolved_db.get_records("Control"), 0)?.get(9),
-        Some(&FieldValue::String("missing_eula_12345.rtf".to_string()))
-    );
+    crate::check!(linker.resolve_wix_variables(&mut missing_bmp_db).is_err());
 
     let mut dir_err_db = LinkedDatabase::default();
-    for var_name in [
-        "WixUIBannerBmp",
-        "WixUIDialogBmp",
-        "WixUILicenseRtf",
-        "WixUIInfoIco",
-    ] {
-        dir_err_db.add_record(
-            "WixVariable",
-            Record::with_fields(vec![
-                FieldValue::String(var_name.to_string()),
-                FieldValue::String(unreadable_dir.to_string_lossy().to_string()),
-            ]),
-        );
-    }
     dir_err_db.add_record(
         "WixVariable",
         Record::with_fields(vec![
-            FieldValue::String("WixUIExclamationIco".to_string()),
-            FieldValue::String("missing_ico_12345.ico".to_string()),
+            FieldValue::String("WixUIBannerBmp".to_string()),
+            FieldValue::String(unreadable_dir.to_string_lossy().to_string()),
         ]),
     );
-    dir_err_db.add_record(
+    crate::check!(linker.resolve_wix_variables(&mut dir_err_db).is_err());
+
+    // Base-less in-memory mode treats inline non-file values as plain text converted to RTF
+    let mut nobase_linker = Linker::new();
+    let mut nobase_db = LinkedDatabase::default();
+    nobase_db.add_record(
+        "WixVariable",
+        Record::with_fields(vec![
+            FieldValue::String("WixUILicenseRtf".to_string()),
+            FieldValue::String("Inline License Text".to_string()),
+        ]),
+    );
+    nobase_db.add_record(
+        "WixVariable",
+        Record::with_fields(vec![
+            FieldValue::String("WixUIBannerBmp".to_string()),
+            FieldValue::String("no_disk_banner.bmp".to_string()),
+        ]),
+    );
+    nobase_db.add_record(
         "Control",
-        make_scrollable_control(
-            "AgreementText",
-            FieldValue::String("Plain Override".to_string()),
-        ),
+        make_scrollable_control("LicenseText", FieldValue::String(String::new())),
     );
-    linker.resolve_wix_variables(&mut dir_err_db);
-    crate::check_eq!(
-        crate::error::slice_get(dir_err_db.get_records("Control"), 0)?.get(9),
-        Some(&FieldValue::String(
-            unreadable_dir.to_string_lossy().to_string()
-        ))
-    );
+    nobase_linker.resolve_wix_variables(&mut nobase_db)?;
+    crate::check!(format!(
+        "{:?}",
+        crate::error::slice_get(nobase_db.get_records("Control"), 0)?.get(9)
+    )
+    .contains("Inline License Text"));
 
     drop(std::fs::remove_dir_all(&temp_dir));
     Ok(())

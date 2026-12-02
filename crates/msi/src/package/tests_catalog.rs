@@ -375,3 +375,71 @@ fn test_canonical_package_and_sql_streams_store() -> Result<()> {
     );
     Ok(())
 }
+
+/// Verifies reader primary-key fallback when `_Columns` omits the PK bit, empty `_Tables` entries, and corrupt stream length errors.
+#[test]
+fn test_reader_fallback_primary_keys_and_corrupt_stream_length() -> Result<()> {
+    // Exercise reader fallback_pks (when _Columns lacks PK bit), empty Binary PK, empty _Tables row, and corrupt table row length
+    let mut pool = StringPool::new(CODEPAGE_ANSI_1252);
+    let p_prop = u16::try_from(pool.add_string("Property")).unwrap_or(0);
+    let p_val = u16::try_from(pool.add_string("Value")).unwrap_or(0);
+    let p_bin = u16::try_from(pool.add_string("Binary")).unwrap_or(0);
+    let p_name = u16::try_from(pool.add_string("Name")).unwrap_or(0);
+    let p_data = u16::try_from(pool.add_string("Data")).unwrap_or(0);
+    let (pool_bytes, data_bytes) = pool.serialize();
+
+    let tables_stream_name = encode_msi_stream_name("_Tables", true)?;
+    let cols_stream_name = encode_msi_stream_name("_Columns", true)?;
+    let prop_stream_name = encode_msi_stream_name("Property", true)?;
+    let bin_stream_name = encode_msi_stream_name("Binary", true)?;
+    let pool_stream_name = encode_msi_stream_name("_StringPool", true)?;
+    let data_stream_name = encode_msi_stream_name("_StringData", true)?;
+
+    // _Tables: [Property, "", Binary]
+    let mut tbl_bytes = Vec::new();
+    for id in [p_prop, 0_u16, p_bin] {
+        tbl_bytes.extend_from_slice(&id.to_le_bytes());
+    }
+    // _Columns: column-major 4 rows (Property.Property, Property.Value, Binary.Name, Binary.Data) with NO 0x2000 PK bit
+    let mut col_bytes = Vec::new();
+    for tbl_id in [p_prop, p_prop, p_bin, p_bin] {
+        col_bytes.extend_from_slice(&tbl_id.to_le_bytes());
+    }
+    for num in [1_u16, 2_u16, 1_u16, 2_u16] {
+        col_bytes.extend_from_slice(&(num ^ 0x8000).to_le_bytes());
+    }
+    for nm_id in [p_prop, p_val, p_name, p_data] {
+        col_bytes.extend_from_slice(&nm_id.to_le_bytes());
+    }
+    for ty in [0x0D48_u16, 0x1D00_u16, 0x0D48_u16, 0x1900_u16] {
+        col_bytes.extend_from_slice(&(ty ^ 0x8000).to_le_bytes());
+    }
+
+    let mut w_ok = CfbWriter::new(CfbVersion::V3);
+    w_ok.add_stream(&pool_stream_name, &pool_bytes)?;
+    w_ok.add_stream(&data_stream_name, &data_bytes)?;
+    w_ok.add_stream(&tables_stream_name, &tbl_bytes)?;
+    w_ok.add_stream(&cols_stream_name, &col_bytes)?;
+    // Binary row with empty PK (pool id 0) + null stream (0)
+    w_ok.add_stream(&bin_stream_name, &[0, 0, 0, 0])?;
+    let fallback_pkg = Package::from_bytes(&w_ok.build())?;
+    crate::check_eq!(
+        fallback_pkg
+            .database()
+            .catalog
+            .get_table("Property")
+            .map(TableSchema::primary_keys),
+        Some(vec!["Property"])
+    );
+
+    // Corrupt Property stream length (3 bytes is not a multiple of 4-byte record size)
+    let mut w_bad = CfbWriter::new(CfbVersion::V3);
+    w_bad.add_stream(&pool_stream_name, &pool_bytes)?;
+    w_bad.add_stream(&data_stream_name, &data_bytes)?;
+    w_bad.add_stream(&tables_stream_name, &tbl_bytes)?;
+    w_bad.add_stream(&cols_stream_name, &col_bytes)?;
+    w_bad.add_stream(&prop_stream_name, &[1, 2, 3])?;
+    crate::check!(Package::from_bytes(&w_bad.build()).is_err());
+
+    Ok(())
+}

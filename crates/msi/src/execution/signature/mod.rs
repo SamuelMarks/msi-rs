@@ -95,9 +95,7 @@ pub fn compute_cfb_authenticode_digest(
 ) -> Result<Vec<u8>> {
     let root = crate::error::slice_get(reader.entries(), 0)?;
     let mut hash_input = Vec::new();
-    let mut visited_storages = HashSet::new();
-    visited_storages.insert(0u32);
-    append_storage_authenticode_bytes(reader, root, &mut visited_storages, &mut hash_input)?;
+    append_storage_authenticode_bytes(reader, root, &mut hash_input)?;
     Ok(alg.compute(&hash_input))
 }
 
@@ -105,9 +103,8 @@ pub fn compute_cfb_authenticode_digest(
 ///
 /// # Arguments
 ///
-/// * `reader` - Opened [`CfbReader`].
+/// * `reader` - Opened [`CfbReader`] (validated acyclic at open time).
 /// * `storage` - Parent `Root` or `Storage` [`DirectoryEntry`].
-/// * `visited_storages` - Cycle guard set of visited directory entry indices.
 /// * `out` - Accumulator receiving canonical stream data and `CLSID` bytes.
 ///
 /// # Errors
@@ -116,7 +113,6 @@ pub fn compute_cfb_authenticode_digest(
 fn append_storage_authenticode_bytes(
     reader: &CfbReader,
     storage: &DirectoryEntry,
-    visited_storages: &mut HashSet<u32>,
     out: &mut Vec<u8>,
 ) -> Result<()> {
     let entries = reader.entries();
@@ -130,22 +126,16 @@ fn append_storage_authenticode_bytes(
     );
     children.sort_by(|&(_, lhs), &(_, rhs)| compare_cfb_names(lhs.name(), rhs.name()));
 
-    for (entry_id, entry) in children {
+    for (_, entry) in children {
         let name = entry.name();
         if name == DIGITAL_SIGNATURE_STREAM || name == MSI_DIGITAL_SIGNATURE_EX_STREAM {
             continue;
         }
-        match entry.object_type() {
-            ObjectType::Stream => {
-                let data = reader.read_stream_from_entry(entry)?;
-                out.extend_from_slice(&data);
-            }
-            ObjectType::Storage => {
-                if visited_storages.insert(entry_id) {
-                    append_storage_authenticode_bytes(reader, entry, visited_storages, out)?;
-                }
-            }
-            ObjectType::Unknown | ObjectType::Root => {}
+        if entry.object_type() == ObjectType::Stream {
+            let data = reader.read_stream_from_entry(entry)?;
+            out.extend_from_slice(&data);
+        } else {
+            append_storage_authenticode_bytes(reader, entry, out)?;
         }
     }
     out.extend_from_slice(storage.clsid());
@@ -740,11 +730,7 @@ struct RebuiltChildren {
 /// # Errors
 ///
 /// Returns [`MsiError`] if reading a stream fails or duplicate sibling names are encountered.
-fn collect_rebuilt_children(
-    reader: &CfbReader,
-    first_child: StreamId,
-    visited_storages: &mut HashSet<u32>,
-) -> Result<RebuiltChildren> {
+fn collect_rebuilt_children(reader: &CfbReader, first_child: StreamId) -> Result<RebuiltChildren> {
     let mut children = Vec::new();
     let mut sibling_visited = HashSet::new();
     collect_rb_siblings(
@@ -755,30 +741,23 @@ fn collect_rebuilt_children(
     );
     let mut streams = Vec::new();
     let mut storages = Vec::new();
-    for (child_id, child_entry) in children {
-        match child_entry.object_type() {
-            ObjectType::Stream => {
-                if child_entry.name() != DIGITAL_SIGNATURE_STREAM {
-                    let payload = reader.read_stream_from_entry(child_entry)?;
-                    streams.push((child_entry.name().to_string(), payload));
-                }
+    for (_, child_entry) in children {
+        if child_entry.object_type() == ObjectType::Stream {
+            if child_entry.name() != DIGITAL_SIGNATURE_STREAM {
+                let payload = reader.read_stream_from_entry(child_entry)?;
+                streams.push((child_entry.name().to_string(), payload));
             }
-            ObjectType::Storage => {
-                if visited_storages.insert(child_id) {
-                    let mut nested =
-                        CfbStorage::new(child_entry.name()).with_clsid(child_entry.storage_clsid());
-                    let sub_children =
-                        collect_rebuilt_children(reader, child_entry.child(), visited_storages)?;
-                    for (name, data) in sub_children.streams {
-                        nested.add_stream(&name, &data)?;
-                    }
-                    for sub in sub_children.storages {
-                        nested.add_storage(sub)?;
-                    }
-                    storages.push(nested);
-                }
+        } else {
+            let mut nested =
+                CfbStorage::new(child_entry.name()).with_clsid(child_entry.storage_clsid());
+            let sub_children = collect_rebuilt_children(reader, child_entry.child())?;
+            for (name, data) in sub_children.streams {
+                nested.add_stream(&name, &data)?;
             }
-            ObjectType::Unknown | ObjectType::Root => {}
+            for sub in sub_children.storages {
+                nested.add_storage(sub)?;
+            }
+            storages.push(nested);
         }
     }
     Ok(RebuiltChildren { streams, storages })
@@ -820,9 +799,7 @@ pub fn sign_cfb_authenticode(
     let mut writer = CfbWriter::new(reader.header().version());
     let root = crate::error::slice_get(reader.entries(), 0)?;
     writer.set_root_clsid(root.storage_clsid());
-    let mut visited_storages = HashSet::new();
-    visited_storages.insert(0u32);
-    let rebuilt = collect_rebuilt_children(&reader, root.child(), &mut visited_storages)?;
+    let rebuilt = collect_rebuilt_children(&reader, root.child())?;
     for (name, payload) in rebuilt.streams {
         writer.add_stream(&name, &payload)?;
     }

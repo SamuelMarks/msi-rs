@@ -179,7 +179,8 @@ impl DarkOptions {
                         return Err(e);
                     }
                     Err(_) => {
-                        let safe_cab = msi::SafeRelativePath::parse(cab_name)?;
+                        let safe_cab =
+                            msi::SafeRelativePath::parse(cab_name.trim_start_matches('#'))?;
                         drop(safe_cab.write_under(extract_path, cab_data)?);
                     }
                 }

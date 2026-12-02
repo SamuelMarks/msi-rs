@@ -371,10 +371,16 @@ pub fn service_install_schema() -> TableSchema {
         .with_column(ColumnDef::new("Dependencies", DataType::String { max_len: 255 }).nullable())
         .with_column(ColumnDef::new("StartName", DataType::String { max_len: 255 }).nullable())
         .with_column(ColumnDef::new("Password", DataType::String { max_len: 255 }).nullable())
+        .with_column(ColumnDef::new("Arguments", DataType::String { max_len: 255 }).nullable())
         .with_column(ColumnDef::new(
             "Component_",
             DataType::String { max_len: 72 },
         ))
+        .with_column(
+            ColumnDef::new("Description", DataType::String { max_len: 255 })
+                .nullable()
+                .localizable(),
+        )
 }
 
 /// Creates official schema for `ServiceControl` table.

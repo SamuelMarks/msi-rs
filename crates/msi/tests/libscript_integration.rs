@@ -632,22 +632,21 @@ fn test_wix_ui_extension_branding_and_font_presets() -> Result<()> {
     let pkg = Package::open(&out_msi)?;
     let db = pkg.database();
 
-    // 1. Verify WixVariable table emission
-    let wix_vars = db.get_records("WixVariable");
+    // 1. Verify WixVariable resolution bound branding bitmaps and removed build-only WixVariable table
     msi::check!(
-        !wix_vars.is_empty(),
-        "WixVariable records should be present"
+        db.get_records("WixVariable").is_empty(),
+        "Build-only WixVariable staging table must not leak into output MSI"
     );
-    let var_names: Vec<String> = wix_vars
+    let bound_bin_names: Vec<String> = db
+        .get_records("Binary")
         .iter()
         .filter_map(|r| match r.get(0) {
             Some(FieldValue::String(s)) => Some(s.clone()),
             _ => None,
         })
         .collect();
-    msi::check!(var_names.contains(&"WixUIBannerBmp".to_string()));
-    msi::check!(var_names.contains(&"WixUIDialogBmp".to_string()));
-    msi::check!(var_names.contains(&"WixUILicenseRtf".to_string()));
+    msi::check!(bound_bin_names.contains(&"WixUI_Bmp_Banner".to_string()));
+    msi::check!(bound_bin_names.contains(&"WixUI_Bmp_Dialog".to_string()));
 
     // 2. Verify TextStyle table contains built-in font presets
     let text_styles = db.get_records("TextStyle");
@@ -675,12 +674,16 @@ fn test_wix_ui_extension_branding_and_font_presets() -> Result<()> {
             _ => None,
         })
         .collect();
-    msi::check!(bin_names.contains(&"WixUIBannerBmp".to_string()));
-    msi::check!(bin_names.contains(&"WixUIDialogBmp".to_string()));
+    msi::check!(bin_names.contains(&"WixUI_Bmp_Banner".to_string()));
+    msi::check!(bin_names.contains(&"WixUI_Bmp_Dialog".to_string()));
 
     // 4. Verify embedded stream payloads exist in package
-    msi::check!(pkg.embedded_cabinets().contains_key("WixUIBannerBmp"));
-    msi::check!(pkg.embedded_cabinets().contains_key("WixUIDialogBmp"));
+    msi::check!(pkg
+        .embedded_cabinets()
+        .contains_key("Binary.WixUI_Bmp_Banner"));
+    msi::check!(pkg
+        .embedded_cabinets()
+        .contains_key("Binary.WixUI_Bmp_Dialog"));
 
     // 5. Verify standard UI dialogs from WixUI_InstallDir were injected
     let dialogs = db.get_records("Dialog");

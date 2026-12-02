@@ -638,9 +638,7 @@ fn test_linker_add_or_merge_and_bind_binaries_edge_cases() -> Result<()> {
     let mut bin_db = LinkedDatabase::default();
     for (tbl, id, src) in [
         ("WixBinary", "HelperDll", "helper.dll"),
-        ("WixBinary", "MissingBin", "missing_bin.dll"),
         ("WixIcon", "AppIcon.ico", "app.ico"),
-        ("WixIcon", "MissingIcon", "missing_ico.ico"),
     ] {
         bin_db.add_record(
             tbl,
@@ -663,7 +661,43 @@ fn test_linker_add_or_merge_and_bind_binaries_edge_cases() -> Result<()> {
     linker.add_base_dir(&temp_dir);
     linker.bind_binaries(&mut bin_db)?;
     crate::check!(linker.embedded_cabinets().contains_key("Binary.HelperDll"));
+    crate::check!(!linker.embedded_cabinets().contains_key("HelperDll"));
     crate::check!(linker.embedded_cabinets().contains_key("Icon.AppIcon.ico"));
+    crate::check!(!linker.embedded_cabinets().contains_key("AppIcon.ico"));
+
+    for (tbl, id, src) in [
+        ("WixBinary", "MissingBin", "missing_bin.dll"),
+        ("WixIcon", "MissingIcon", "missing_ico.ico"),
+    ] {
+        let mut miss_db = LinkedDatabase::default();
+        miss_db.add_record(
+            tbl,
+            Record::with_fields(vec![
+                FieldValue::String(id.to_string()),
+                FieldValue::String(src.to_string()),
+            ]),
+        );
+        crate::check!(matches!(
+            linker.bind_binaries(&mut miss_db),
+            Err(MsiError::WixLinker { .. })
+        ));
+    }
+
+    let mut nobase_db = LinkedDatabase::default();
+    for (tbl, id, src) in [
+        ("WixBinary", "MissingBin", "missing_bin.dll"),
+        ("WixIcon", "MissingIcon", "missing_ico.ico"),
+    ] {
+        nobase_db.add_record(
+            tbl,
+            Record::with_fields(vec![
+                FieldValue::String(id.to_string()),
+                FieldValue::String(src.to_string()),
+            ]),
+        );
+    }
+    let mut nobase_linker = Linker::new();
+    nobase_linker.bind_binaries(&mut nobase_db)?;
 
     drop(std::fs::remove_dir_all(&temp_dir));
     Ok(())

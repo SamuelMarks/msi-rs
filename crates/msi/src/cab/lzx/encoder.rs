@@ -1,9 +1,10 @@
-//! Microsoft LZX block compression and 16-bit word-aligned bitstream writer.
+//! Microsoft LZX block compression and MSB-first 16-bit word-aligned bitstream writer.
 
 use super::huffman::{compute_huffman_lengths, HuffmanTree};
 use super::{
-    e8_translate, num_position_slots, slot_base_offset, slot_extra_bits, LzxState, LZX_HASH_SIZE,
-    LZX_MAX_MATCH, LZX_MIN_MATCH, LZX_NUM_SECONDARY_LENGTHS, LZX_PRE_TREE_NUM_SYMBOLS,
+    e8_translate_with_size, num_position_slots, slot_base_offset, slot_extra_bits, LzxState,
+    E8_DEFAULT_FILE_SIZE, LZX_HASH_SIZE, LZX_MAX_MATCH, LZX_MIN_MATCH, LZX_NUM_SECONDARY_LENGTHS,
+    LZX_PRE_TREE_NUM_SYMBOLS,
 };
 use crate::cab::folder::CompressionType;
 use crate::error::{CodecDirection, MsiError, Result};
@@ -15,21 +16,32 @@ enum LzToken {
     Literal(u8),
     /// Backward match `(offset, length)`.
     Match {
-        /// Lookback match offset.
+        /// Lookback match offset (`1..=window_size`).
         offset: usize,
-        /// Match length.
+        /// Match length (`2..=257`).
         length: usize,
     },
 }
 
-/// 16-bit word-aligned little-endian bitstream writer for LZX.
+/// Pre-tree run-length / mod-17 delta command used when serializing LZX Huffman length tables.
+#[derive(Debug, Clone, Copy)]
+enum PreTreeOp {
+    /// Direct mod-17 delta symbol (`0..=16`).
+    Delta(u8),
+    /// Short zero run (`4..=19` zeros, symbol `17`).
+    ZeroShort(u8),
+    /// Long zero run (`20..=51` zeros, symbol `18`).
+    ZeroLong(u8),
+}
+
+/// MSB-first 16-bit little-endian word-aligned bitstream writer for Microsoft LZX (`[MS-PATCH]`).
 #[derive(Debug, Default)]
 pub struct LzxBitWriter {
-    /// Output buffer of emitted bytes.
+    /// Output buffer of emitted little-endian 16-bit words.
     bytes: Vec<u8>,
-    /// Bit accumulator.
-    bit_buffer: u32,
-    /// Number of valid bits in accumulator.
+    /// Left-justified 64-bit bit accumulator.
+    bit_buffer: u64,
+    /// Number of valid bits currently queued in `bit_buffer` (`0..=15`).
     bits_count: u8,
 }
 
@@ -44,45 +56,57 @@ impl LzxBitWriter {
         Self::default()
     }
 
-    /// Writes `n` bits to the word-aligned stream (LSB first).
+    /// Writes `n` low-order bits (`0..=24`) of `val` MSB-first into the 16-bit LE word stream.
     ///
     /// # Arguments
     ///
-    /// * `val` - 16-bit value containing the bits to write.
-    /// * `n` - Number of low-order bits from `val` to emit.
-    pub fn write_bits(&mut self, val: u16, n: u8) {
-        self.bit_buffer |= u32::from(val) << self.bits_count;
+    /// * `val` - Unsigned integer containing the `n` low-order bits to emit.
+    /// * `n` - Number of bits to write (`0..=24`).
+    pub fn write_bits(&mut self, val: u32, n: u8) {
+        if n == 0 {
+            return;
+        }
+        let mask = (1_u64 << n).saturating_sub(1);
+        let shift = 64_u8.saturating_sub(self.bits_count.saturating_add(n));
+        self.bit_buffer |= (u64::from(val) & mask) << shift;
         self.bits_count = self.bits_count.saturating_add(n);
 
         while self.bits_count >= 16 {
-            let word = u16::try_from(self.bit_buffer & 0xFFFF).unwrap_or(0);
+            let word = u16::try_from(self.bit_buffer >> 48).unwrap_or(0);
             self.bytes.extend_from_slice(&word.to_le_bytes());
-            self.bit_buffer >>= 16;
+            self.bit_buffer <<= 16;
             self.bits_count = self.bits_count.saturating_sub(16);
         }
     }
 
-    /// Writes a Huffman code MSB-first into the bitstream.
+    /// Writes a canonical Huffman code word MSB-first into the bitstream.
     ///
     /// # Arguments
     ///
     /// * `val` - Canonical Huffman code word.
     /// * `n` - Bit length of the Huffman code word.
     pub fn write_bits_msb(&mut self, val: u16, n: u8) {
-        for bit_idx in (0..n).rev() {
-            let b = (val >> bit_idx) & 1;
-            self.write_bits(b, 1);
-        }
+        self.write_bits(u32::from(val), n);
     }
 
-    /// Flushes remaining bits and aligns to next 16-bit word boundary.
+    /// Flushes any remaining `1..=15` bits (zero-padded in low bits) to the next 16-bit word boundary.
     pub fn align_to_16(&mut self) {
         if self.bits_count > 0 {
-            let word = u16::try_from(self.bit_buffer & 0xFFFF).unwrap_or(0);
+            let word = u16::try_from(self.bit_buffer >> 48).unwrap_or(0);
             self.bytes.extend_from_slice(&word.to_le_bytes());
             self.bit_buffer = 0;
             self.bits_count = 0;
         }
+    }
+
+    /// Appends raw byte-aligned payload bytes (used for Type 3 uncompressed blocks).
+    ///
+    /// # Arguments
+    ///
+    /// * `raw` - Raw byte slice to append after `align_to_16`.
+    pub fn write_raw_bytes(&mut self, raw: &[u8]) {
+        self.align_to_16();
+        self.bytes.extend_from_slice(raw);
     }
 
     /// Consumes the writer and returns the output bytes aligned to 16 bits.
@@ -94,6 +118,22 @@ impl LzxBitWriter {
     pub fn into_bytes(mut self) -> Vec<u8> {
         self.align_to_16();
         self.bytes
+    }
+}
+
+/// Emits the per-folder 33-bit E8 header on the first compressed block of a folder.
+#[allow(
+    clippy::cast_sign_loss,
+    reason = "Positive E8_DEFAULT_FILE_SIZE i32 bit pattern serialized as two 16-bit words"
+)]
+fn ensure_folder_header_written(state: &mut LzxState, bit_writer: &mut LzxBitWriter) {
+    if !state.header_written {
+        state.intel_filesize = E8_DEFAULT_FILE_SIZE;
+        let size_u32 = state.intel_filesize as u32;
+        bit_writer.write_bits(1, 1);
+        bit_writer.write_bits(size_u32 >> 16, 16);
+        bit_writer.write_bits(size_u32 & 0xFFFF, 16);
+        state.header_written = true;
     }
 }
 
@@ -112,37 +152,34 @@ pub(super) fn compress_uncompressed_block_inner(
         });
     }
 
-    let mut transformed = input.to_vec();
-    e8_translate(&mut transformed, state.total_uncompressed_bytes, false);
-
     let mut bit_writer = LzxBitWriter::new();
-    bit_writer.write_bits(0b011, 3); // Type 3
+    ensure_folder_header_written(state, &mut bit_writer);
+
+    let mut transformed = input.to_vec();
+    if state.intel_filesize != 0 && state.frames_processed < 32_768 && transformed.len() > 10 {
+        e8_translate_with_size(
+            &mut transformed,
+            state.total_uncompressed_bytes,
+            state.intel_filesize,
+            false,
+        );
+    }
 
     let len = u32::try_from(transformed.len()).unwrap_or(0);
-    bit_writer.write_bits(u16::try_from(len & 0xFFFF).unwrap_or(0), 16);
-    bit_writer.write_bits(u16::try_from(len >> 16).unwrap_or(0), 8);
-
-    bit_writer.write_bits(u16::try_from(state.r0 & 0xFFFF).unwrap_or(0), 16);
-    bit_writer.write_bits(u16::try_from(state.r0 >> 16).unwrap_or(0), 16);
-    bit_writer.write_bits(u16::try_from(state.r1 & 0xFFFF).unwrap_or(0), 16);
-    bit_writer.write_bits(u16::try_from(state.r1 >> 16).unwrap_or(0), 16);
-    bit_writer.write_bits(u16::try_from(state.r2 & 0xFFFF).unwrap_or(0), 16);
-    bit_writer.write_bits(u16::try_from(state.r2 >> 16).unwrap_or(0), 16);
-
+    bit_writer.write_bits(0b011, 3);
+    bit_writer.write_bits(len, 24);
     bit_writer.align_to_16();
-    let mut output = bit_writer.into_bytes();
 
-    output.extend_from_slice(&transformed);
-    if output.len() % 2 != 0 {
-        output.push(0);
+    bit_writer.write_raw_bytes(&state.r0.to_le_bytes());
+    bit_writer.write_raw_bytes(&state.r1.to_le_bytes());
+    bit_writer.write_raw_bytes(&state.r2.to_le_bytes());
+    bit_writer.write_raw_bytes(&transformed);
+    if transformed.len() % 2 != 0 {
+        bit_writer.write_raw_bytes(&[0]);
     }
 
     for &b in &transformed {
-        {
-            let idx_v = state.window_pos;
-            let val_v = b;
-            crate::error::slice_set(state.window.as_mut(), idx_v, val_v);
-        }
+        crate::error::slice_set(state.window.as_mut(), state.window_pos, b);
         state.window_pos = state
             .window_pos
             .saturating_add(1)
@@ -152,11 +189,12 @@ pub(super) fn compress_uncompressed_block_inner(
     state.total_uncompressed_bytes = state
         .total_uncompressed_bytes
         .saturating_add(transformed.len());
+    state.frames_processed = state.frames_processed.saturating_add(1);
 
-    Ok(output)
+    Ok(bit_writer.into_bytes())
 }
 
-/// Compresses a block of data into an LZX Block Type 1 (Verbatim) or Type 2 (Aligned) block.
+/// Compresses a block of data into an LZX Block Type 1 (Verbatim) block.
 pub(super) fn compress_verbatim_block_inner(state: &mut LzxState, input: &[u8]) -> Result<Vec<u8>> {
     if input.len() > 32_768 {
         return Err(MsiError::CabinetCodec {
@@ -168,8 +206,18 @@ pub(super) fn compress_verbatim_block_inner(state: &mut LzxState, input: &[u8]) 
         });
     }
 
+    let mut bit_writer = LzxBitWriter::new();
+    ensure_folder_header_written(state, &mut bit_writer);
+
     let mut transformed = input.to_vec();
-    e8_translate(&mut transformed, state.total_uncompressed_bytes, false);
+    if state.intel_filesize != 0 && state.frames_processed < 32_768 && transformed.len() > 10 {
+        e8_translate_with_size(
+            &mut transformed,
+            state.total_uncompressed_bytes,
+            state.intel_filesize,
+            false,
+        );
+    }
 
     let tokens = parse_lz_tokens(state, &transformed);
     let slots = num_position_slots(state.window_bits);
@@ -179,14 +227,22 @@ pub(super) fn compress_verbatim_block_inner(state: &mut LzxState, input: &[u8]) 
     let main_codes = main_tree.canonical_codes();
     let sec_codes = sec_tree.canonical_codes();
 
-    let mut bit_writer = LzxBitWriter::new();
-    bit_writer.write_bits(0b001, 3); // Type 1: Verbatim
-
     let len = u32::try_from(transformed.len()).unwrap_or(0);
-    bit_writer.write_bits(u16::try_from(len & 0xFFFF).unwrap_or(0), 16);
-    bit_writer.write_bits(u16::try_from(len >> 16).unwrap_or(0), 8);
+    bit_writer.write_bits(0b001, 3);
+    bit_writer.write_bits(len, 24);
 
-    write_pre_tree_and_deltas(state, &mut bit_writer, &main_lengths, &sec_lengths)?;
+    write_single_tree_deltas(
+        &mut bit_writer,
+        main_lengths.get(..256).unwrap_or_default(),
+        state.main_tree_lengths.get(..256).unwrap_or_default(),
+    )?;
+    write_single_tree_deltas(
+        &mut bit_writer,
+        main_lengths.get(256..).unwrap_or_default(),
+        state.main_tree_lengths.get(256..).unwrap_or_default(),
+    )?;
+    write_single_tree_deltas(&mut bit_writer, &sec_lengths, &state.secondary_tree_lengths)?;
+
     write_lz_tokens(
         state,
         &mut bit_writer,
@@ -196,18 +252,13 @@ pub(super) fn compress_verbatim_block_inner(state: &mut LzxState, input: &[u8]) 
         &sec_codes,
     );
 
-    bit_writer.align_to_16();
     let output = bit_writer.into_bytes();
 
     state.main_tree_lengths = main_lengths;
     state.secondary_tree_lengths = sec_lengths;
 
     for &b in &transformed {
-        {
-            let idx_v = state.window_pos;
-            let val_v = b;
-            crate::error::slice_set(state.window.as_mut(), idx_v, val_v);
-        }
+        crate::error::slice_set(state.window.as_mut(), state.window_pos, b);
         state.window_pos = state
             .window_pos
             .saturating_add(1)
@@ -217,20 +268,12 @@ pub(super) fn compress_verbatim_block_inner(state: &mut LzxState, input: &[u8]) 
     state.total_uncompressed_bytes = state
         .total_uncompressed_bytes
         .saturating_add(transformed.len());
+    state.frames_processed = state.frames_processed.saturating_add(1);
 
     Ok(output)
 }
 
 /// Computes the 3-byte rolling hash index at `pos` inside `buf`.
-///
-/// # Arguments
-///
-/// * `buf` - Input byte slice.
-/// * `pos` - Byte offset of the 3-byte trigram.
-///
-/// # Returns
-///
-/// Hash bucket index in `0..LZX_HASH_SIZE`.
 fn lzx_hash3(buf: &[u8], pos: usize) -> usize {
     let b0 = usize::from(buf.get(pos).copied().unwrap_or_default());
     let b1 = usize::from(buf.get(pos.saturating_add(1)).copied().unwrap_or_default());
@@ -261,7 +304,6 @@ fn parse_lz_tokens(state: &LzxState, transformed: &[u8]) -> Vec<LzToken> {
 
             let mut steps = 0_usize;
             while cand != usize::MAX && steps < 64 {
-                let off = pos.saturating_sub(cand);
                 let mut match_len = 0;
                 while pos.saturating_add(match_len) < transformed.len()
                     && match_len < LZX_MAX_MATCH
@@ -278,7 +320,7 @@ fn parse_lz_tokens(state: &LzxState, transformed: &[u8]) -> Vec<LzToken> {
                 }
                 if match_len >= LZX_MIN_MATCH && match_len > best_len {
                     best_len = match_len;
-                    best_offset = off;
+                    best_offset = pos.saturating_sub(cand);
                     if match_len >= 128 {
                         break;
                     }
@@ -293,10 +335,7 @@ fn parse_lz_tokens(state: &LzxState, transformed: &[u8]) -> Vec<LzToken> {
                 offset: best_offset,
                 length: best_len,
             });
-            let old_pos = pos;
-            pos = pos.saturating_add(best_len);
-
-            for i in old_pos.saturating_add(1)..pos {
+            for i in pos.saturating_add(1)..pos.saturating_add(best_len) {
                 if i.saturating_add(2) < transformed.len() {
                     let h = lzx_hash3(transformed, i);
                     crate::error::slice_set(
@@ -307,6 +346,7 @@ fn parse_lz_tokens(state: &LzxState, transformed: &[u8]) -> Vec<LzToken> {
                     crate::error::slice_set(head.as_mut(), h, i);
                 }
             }
+            pos = pos.saturating_add(best_len);
 
             let best_off_u32 = u32::try_from(best_offset).unwrap_or(0);
             if best_off_u32 == tok_r1 {
@@ -328,18 +368,22 @@ fn parse_lz_tokens(state: &LzxState, transformed: &[u8]) -> Vec<LzToken> {
     tokens
 }
 
-/// Checks `R0`, `R1`, `R2` repeat offsets for a match at `pos`.
+/// Checks `R0`, `R1`, `R2` repeat offsets for a valid match within available history at `pos`.
 fn find_repeat_match(
     state: &LzxState,
     transformed: &[u8],
     pos: usize,
     reps: [u32; 3],
 ) -> (usize, usize) {
+    let available_history = state
+        .total_uncompressed_bytes
+        .saturating_add(pos)
+        .min(state.window_size);
     let mut best_len = 0;
     let mut best_offset = 0;
     for cand_offset in reps {
         let off = usize::try_from(cand_offset).unwrap_or(0);
-        if off > 0 && off <= state.window_size {
+        if off <= available_history {
             let mut match_len = 0;
             while pos.saturating_add(match_len) < transformed.len() && match_len < LZX_MAX_MATCH {
                 let target_byte = transformed
@@ -422,26 +466,21 @@ fn compute_token_tree_lengths(
                     .saturating_mul(8)
                     .saturating_add(256)
                     .saturating_add(len_hdr);
-                {
-                    let idx_v = sym;
-                    let val_v = main_freqs
-                        .get(sym)
+                let next_main = main_freqs
+                    .get(sym)
+                    .copied()
+                    .unwrap_or_default()
+                    .saturating_add(1);
+                crate::error::slice_set(main_freqs.as_mut(), sym, next_main);
+
+                if *length >= 9 {
+                    let sec_sym = length.saturating_sub(9).min(LZX_NUM_SECONDARY_LENGTHS - 1);
+                    let next_sec = sec_freqs
+                        .get(sec_sym)
                         .copied()
                         .unwrap_or_default()
                         .saturating_add(1);
-                    crate::error::slice_set(main_freqs.as_mut(), idx_v, val_v);
-                }
-                if *length >= 9 {
-                    let sec_sym = length.saturating_sub(9).min(LZX_NUM_SECONDARY_LENGTHS - 1);
-                    {
-                        let idx_v = sec_sym;
-                        let val_v = sec_freqs
-                            .get(sec_sym)
-                            .copied()
-                            .unwrap_or_default()
-                            .saturating_add(1);
-                        crate::error::slice_set(sec_freqs.as_mut(), idx_v, val_v);
-                    }
+                    crate::error::slice_set(sec_freqs.as_mut(), sec_sym, next_sec);
                 }
 
                 if slot == 1 {
@@ -463,53 +502,85 @@ fn compute_token_tree_lengths(
     )
 }
 
-/// Writes the 20-symbol pre-tree lengths and delta-encoded main/secondary lengths.
-fn write_pre_tree_and_deltas(
-    state: &LzxState,
+/// Encodes a single tree-length slice using a 20-symbol 4-bit LZX pre-tree with zero RLE (`17`, `18`).
+fn write_single_tree_deltas(
     bit_writer: &mut LzxBitWriter,
-    main_lengths: &[u8],
-    sec_lengths: &[u8],
+    curr_lengths: &[u8],
+    prev_lengths: &[u8],
 ) -> Result<()> {
-    let mut delta_syms = Vec::new();
-    for (i, &l) in main_lengths.iter().enumerate() {
-        let prev = state.main_tree_lengths.get(i).copied().unwrap_or_default();
-        let delta = prev.saturating_add(17).saturating_sub(l) % 17;
-        delta_syms.push(delta);
-    }
-    for (i, &l) in sec_lengths.iter().enumerate() {
-        let prev = state
-            .secondary_tree_lengths
-            .get(i)
+    let mut ops: Vec<PreTreeOp> = Vec::new();
+    let mut pre_freqs = [0u32; LZX_PRE_TREE_NUM_SYMBOLS];
+
+    let mut i = 0;
+    while i < curr_lengths.len() {
+        let cur = curr_lengths.get(i).copied().unwrap_or_default();
+        if cur == 0 {
+            let mut run = 1usize;
+            while i.saturating_add(run) < curr_lengths.len()
+                && run < 51
+                && curr_lengths
+                    .get(i.saturating_add(run))
+                    .copied()
+                    .unwrap_or(1)
+                    == 0
+            {
+                run = run.saturating_add(1);
+            }
+            if run >= 20 {
+                let extra = u8::try_from(run.saturating_sub(20)).unwrap_or(0);
+                ops.push(PreTreeOp::ZeroLong(extra));
+                pre_freqs[18] = pre_freqs[18].saturating_add(1);
+                i = i.saturating_add(run);
+                continue;
+            } else if run >= 4 {
+                let extra = u8::try_from(run.saturating_sub(4)).unwrap_or(0);
+                ops.push(PreTreeOp::ZeroShort(extra));
+                pre_freqs[17] = pre_freqs[17].saturating_add(1);
+                i = i.saturating_add(run);
+                continue;
+            }
+        }
+
+        let prev = prev_lengths.get(i).copied().unwrap_or_default();
+        let delta = prev.saturating_add(17).saturating_sub(cur) % 17;
+        ops.push(PreTreeOp::Delta(delta));
+        let idx_v = usize::from(delta);
+        let next_v = pre_freqs
+            .get(idx_v)
             .copied()
-            .unwrap_or_default();
-        let delta = prev.saturating_add(17).saturating_sub(l) % 17;
-        delta_syms.push(delta);
+            .unwrap_or_default()
+            .saturating_add(1);
+        crate::error::slice_set(pre_freqs.as_mut(), idx_v, next_v);
+        i = i.saturating_add(1);
     }
 
-    let mut pre_freqs = [0u32; LZX_PRE_TREE_NUM_SYMBOLS];
-    for &ds in &delta_syms {
-        {
-            let idx_v = usize::from(ds);
-            let next_v = pre_freqs
-                .get(idx_v)
-                .copied()
-                .unwrap_or_default()
-                .saturating_add(1);
-            crate::error::slice_set(pre_freqs.as_mut(), idx_v, next_v);
-        }
-    }
-    let pre_lengths = compute_huffman_lengths(&pre_freqs, 7);
-    let pre_tree = HuffmanTree::from_lengths(&pre_lengths)?;
+    let pretree_lens = compute_huffman_lengths(&pre_freqs, 15);
+    let pre_tree = HuffmanTree::from_lengths(&pretree_lens)?;
     let pre_codes = pre_tree.canonical_codes();
 
-    for &pl in &pre_lengths {
-        bit_writer.write_bits(u16::from(pl), 3);
+    for &pl in &pretree_lens {
+        bit_writer.write_bits(u32::from(pl), 4);
     }
 
-    for &ds in &delta_syms {
-        let (c, l) = pre_codes.get(usize::from(ds)).copied().unwrap_or_default();
-        bit_writer.write_bits_msb(c, l);
+    for op in ops {
+        match op {
+            PreTreeOp::Delta(d) => {
+                let (c, l) = pre_codes.get(usize::from(d)).copied().unwrap_or_default();
+                bit_writer.write_bits_msb(c, l);
+            }
+            PreTreeOp::ZeroShort(extra) => {
+                let (c, l) = pre_codes.get(17).copied().unwrap_or_default();
+                bit_writer.write_bits_msb(c, l);
+                bit_writer.write_bits(u32::from(extra), 4);
+            }
+            PreTreeOp::ZeroLong(extra) => {
+                let (c, l) = pre_codes.get(18).copied().unwrap_or_default();
+                bit_writer.write_bits_msb(c, l);
+                bit_writer.write_bits(u32::from(extra), 5);
+            }
+        }
     }
+
     Ok(())
 }
 
@@ -563,7 +634,7 @@ fn write_lz_tokens(
                     if extra_bits > 0 {
                         let base = slot_base_offset(slot);
                         let raw = off_u32.saturating_add(2);
-                        let extra = u16::try_from(raw.saturating_sub(base)).unwrap_or(0);
+                        let extra = raw.saturating_sub(base);
                         bit_writer.write_bits(extra, extra_bits);
                     }
                 }

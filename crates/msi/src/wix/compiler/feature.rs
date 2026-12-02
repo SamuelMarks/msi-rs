@@ -15,34 +15,98 @@ use std::collections::HashMap;
 /// # Arguments
 ///
 /// * `child` - `<Feature>` [`XmlNode`].
+/// * `schema` - Active [`crate::wix::schema::WixSchemaVersion`], where v4/v5 default `AllowAdvertise` to `"no"`.
 ///
 /// # Returns
 ///
 /// Combined `i16` bitmask for `Feature.Attributes`.
-fn parse_feature_attributes(child: &XmlNode) -> i16 {
+fn parse_feature_attributes(child: &XmlNode, schema: crate::wix::schema::WixSchemaVersion) -> i16 {
+    use crate::database::tables::bitflags::FeatureAttributes;
+    use crate::wix::schema::WixSchemaVersion;
+
     let mut feat_attrs: i16 = 0;
+    match child.attribute("AllowAdvertise") {
+        Some(s) if s.eq_ignore_ascii_case("no") => {
+            feat_attrs |= FeatureAttributes::DISALLOWADVERTISE.bits();
+        }
+        Some(s) if s.eq_ignore_ascii_case("system") => {
+            feat_attrs |= FeatureAttributes::NOUNSUPPORTEDADVERTISE.bits();
+        }
+        None if matches!(schema, WixSchemaVersion::V4 | WixSchemaVersion::V5) => {
+            feat_attrs |= FeatureAttributes::DISALLOWADVERTISE.bits();
+        }
+        _ => {}
+    }
     if child
-        .attribute("AllowAdvertise")
+        .attribute("AllowAbsent")
         .is_some_and(|s| s.eq_ignore_ascii_case("no"))
         || child
             .attribute("Absent")
             .is_some_and(|s| s.eq_ignore_ascii_case("disallow"))
     {
-        feat_attrs |= 0x0010;
+        feat_attrs |= FeatureAttributes::UIDISALLOWABSENT.bits();
     }
     match child.attribute("InstallDefault") {
-        Some("local") => feat_attrs |= 0x0001,
-        Some("source") => feat_attrs |= 0x0002,
-        Some("followParent") => feat_attrs |= 0x0004,
+        Some("source") => feat_attrs |= FeatureAttributes::FAVORSOURCE.bits(),
+        Some("followParent") => feat_attrs |= FeatureAttributes::FOLLOWPARENT.bits(),
         _ => {}
     }
     if child
         .attribute("TypicalDefault")
         .is_some_and(|s| s.eq_ignore_ascii_case("advertise"))
     {
-        feat_attrs |= 0x0008;
+        feat_attrs |= FeatureAttributes::FAVORADVERTISE.bits();
     }
     feat_attrs
+}
+
+/// Computes `Feature.Display` per `WiX` ordering rules (`0` = hidden, odd = expanded, even = collapsed).
+///
+/// # Arguments
+///
+/// * `child` - `<Feature>` [`XmlNode`].
+/// * `tables` - Intermediate table map inspected for prior `Feature.Display` values.
+///
+/// # Returns
+///
+/// Computed `Display` integer, or `None` if an invalid custom string was supplied.
+fn compute_feature_display(
+    child: &XmlNode,
+    tables: &HashMap<String, IntermediateTable>,
+) -> Option<i16> {
+    let last_display = tables
+        .get("Feature")
+        .and_then(|t| {
+            t.records
+                .iter()
+                .filter_map(|r| match r.get(4) {
+                    Some(&FieldValue::Short(v)) if v > 0 => Some(v),
+                    _ => None,
+                })
+                .max()
+        })
+        .unwrap_or(0);
+
+    match child.attribute("Display") {
+        Some("hidden") => Some(0),
+        Some("expand") => {
+            let next = if last_display % 2 == 0 {
+                last_display.saturating_add(1)
+            } else {
+                last_display.saturating_add(2)
+            };
+            Some(next)
+        }
+        Some("collapse") | None => {
+            let next = if last_display % 2 == 0 {
+                last_display.saturating_add(2)
+            } else {
+                last_display.saturating_add(1)
+            };
+            Some(next)
+        }
+        Some(s) => s.parse().ok(),
+    }
 }
 
 /// Compiles a `<Feature>` element and its child component/group/condition/merge references.
@@ -79,13 +143,7 @@ pub(super) fn compile_feature(
         .attribute("Level")
         .and_then(|l| l.parse().ok())
         .unwrap_or(1);
-    let display: Option<i16> = match child.attribute("Display") {
-        Some("hidden") => Some(0),
-        Some("collapse") => Some(1),
-        Some("expand") => Some(2),
-        Some(s) => s.parse().ok(),
-        None => None,
-    };
+    let display: Option<i16> = compute_feature_display(child, tables);
 
     let feat_name = FeatureName::new(feat_id_str)?;
     section.add_symbol(Symbol::new("Feature", feat_id_str));
@@ -103,7 +161,7 @@ pub(super) fn compile_feature(
         directory: child
             .attribute("ConfigurableDirectory")
             .and_then(|d| DirectoryId::new(d).ok()),
-        attributes: parse_feature_attributes(child),
+        attributes: parse_feature_attributes(child, compiler.schema_version.get()),
     };
     tables
         .entry("Feature".to_string())
@@ -175,7 +233,10 @@ fn compile_feature_children(
                     .attribute("Level")
                     .and_then(|l| l.parse().ok())
                     .unwrap_or(0);
-                let cond_text = if sub.text.is_empty() { "1" } else { &sub.text };
+                let cond_text = sub
+                    .attribute("Condition")
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(if sub.text.is_empty() { "1" } else { &sub.text });
                 tables
                     .entry("Condition".to_string())
                     .or_insert_with(|| IntermediateTable::new("Condition"))
@@ -184,6 +245,37 @@ fn compile_feature_children(
                         FieldValue::Short(cond_level),
                         FieldValue::String(cond_text.to_string()),
                     ]));
+            }
+            "Level" => {
+                let cond_level: i16 = sub
+                    .attribute("Value")
+                    .or_else(|| sub.attribute("Level"))
+                    .and_then(|l| l.parse().ok())
+                    .unwrap_or(0);
+                let cond_text = sub
+                    .attribute("Condition")
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(if sub.text.is_empty() { "1" } else { &sub.text });
+                tables
+                    .entry("Condition".to_string())
+                    .or_insert_with(|| IntermediateTable::new("Condition"))
+                    .push_record(Record::with_fields(vec![
+                        FieldValue::String(feat_id_str.to_string()),
+                        FieldValue::Short(cond_level),
+                        FieldValue::String(cond_text.to_string()),
+                    ]));
+            }
+            "Component" => {
+                let cid = super::directory_component::resolve_component_id(sub)?;
+                let comp_name = ComponentName::new(&cid)?;
+                let fc_row = FeatureComponentsRow {
+                    feature: feat_name.clone(),
+                    component: comp_name,
+                };
+                tables
+                    .entry("FeatureComponents".to_string())
+                    .or_insert_with(|| IntermediateTable::new("FeatureComponents"))
+                    .push_record(fc_row.to_record());
             }
             "Merge" | "MergeRef" => {
                 if let Some(m_id) = sub.attribute("Id") {
@@ -228,38 +320,7 @@ pub(super) fn compile_feature_ref(
     let feat_span = SourceSpan::new(child.line, child.column);
     section.add_reference(Reference::with_span("Feature", feat_ref_id, feat_span));
 
-    for sub in &child.children {
-        let sub_span = SourceSpan::new(sub.line, sub.column);
-        if sub.tag == "ComponentRef" {
-            if let Some(comp_ref_id) = sub.attribute("Id") {
-                let comp_name = ComponentName::new(comp_ref_id)?;
-                section.add_reference(Reference::with_span(
-                    "Component",
-                    comp_name.as_str(),
-                    sub_span,
-                ));
-                let fc_row = FeatureComponentsRow {
-                    feature: feat_name.clone(),
-                    component: comp_name,
-                };
-                tables
-                    .entry("FeatureComponents".to_string())
-                    .or_insert_with(|| IntermediateTable::new("FeatureComponents"))
-                    .push_record(fc_row.to_record());
-            }
-        } else if sub.tag == "ComponentGroupRef" {
-            let cg_ref_id = sub.attribute("Id").unwrap_or("");
-            section.add_reference(Reference::with_span("ComponentGroup", cg_ref_id, sub_span));
-            tables
-                .entry("_FeatureComponentGroupRef".to_string())
-                .or_insert_with(|| IntermediateTable::new("_FeatureComponentGroupRef"))
-                .push_record(Record::with_fields(vec![
-                    FieldValue::String(feat_ref_id.to_string()),
-                    FieldValue::String(cg_ref_id.to_string()),
-                ]));
-        }
-    }
-
+    compile_feature_children(child, feat_ref_id, &feat_name, section, tables)?;
     compiler.compile_element_tree(child, Some(feat_ref_id), section, tables, section_arch)
 }
 

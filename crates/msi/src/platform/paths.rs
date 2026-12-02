@@ -29,7 +29,7 @@ impl TargetOs {
     ///
     /// # Returns
     ///
-    /// A newly constructed instance of `Self`.
+    /// The active host [`TargetOs`] variant.
     #[must_use]
     pub const fn host() -> Self {
         #[cfg(target_os = "macos")]
@@ -133,7 +133,7 @@ impl StandardDirectoryId {
     ///
     /// # Returns
     ///
-    /// Computed `&'static str` value.
+    /// The canonical Windows Installer directory identifier string.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -206,15 +206,15 @@ impl PathResolver {
         }
     }
 
-    /// Sets whether this is a per-machine installation.
+    /// Sets whether this is a per-machine installation (`ALLUSERS=1`).
     ///
     /// # Arguments
     ///
-    /// * `per_machine` - The per machine value.
+    /// * `per_machine` - `true` for machine-wide installation, or `false` for per-user installation.
     ///
     /// # Returns
     ///
-    /// A newly constructed instance of `Self`.
+    /// Updated [`PathResolver`] configured with the requested installation scope.
     #[must_use]
     pub const fn per_machine(mut self, per_machine: bool) -> Self {
         self.per_machine = per_machine;
@@ -229,7 +229,7 @@ impl PathResolver {
     ///
     /// # Returns
     ///
-    /// A newly constructed instance of `Self`.
+    /// Updated [`PathResolver`] with the vendor directory configured.
     #[must_use]
     pub fn vendor(mut self, vendor: impl Into<String>) -> Self {
         self.vendor = Some(vendor.into());
@@ -244,7 +244,7 @@ impl PathResolver {
     ///
     /// # Returns
     ///
-    /// A newly constructed instance of `Self`.
+    /// Updated [`PathResolver`] with the custom home directory path.
     #[must_use]
     pub fn home_dir(mut self, home: impl Into<PathBuf>) -> Self {
         self.home_dir = home.into();
@@ -255,11 +255,11 @@ impl PathResolver {
     ///
     /// # Arguments
     ///
-    /// * `prefix` - String or namespace prefix.
+    /// * `prefix` - Filesystem root prefix used when resolving `TARGETDIR`.
     ///
     /// # Returns
     ///
-    /// A newly constructed instance of `Self`.
+    /// Updated [`PathResolver`] with the custom root prefix path.
     #[must_use]
     pub fn root_prefix(mut self, prefix: impl Into<PathBuf>) -> Self {
         self.root_prefix = prefix.into();
@@ -421,13 +421,14 @@ impl PathResolver {
             (TargetOs::Windows, StandardDirectoryId::AppDataFolder) => {
                 self.home_dir.join(r"AppData\Roaming").join(&self.product)
             }
-            (TargetOs::Windows | TargetOs::MacOs, StandardDirectoryId::DesktopFolder) => {
-                if self.per_machine && self.target_os == TargetOs::Windows {
+            (TargetOs::Windows, StandardDirectoryId::DesktopFolder) => {
+                if self.per_machine {
                     PathBuf::from(r"C:\Users\Public\Desktop")
                 } else {
                     self.home_dir.join("Desktop")
                 }
             }
+            (TargetOs::MacOs, StandardDirectoryId::DesktopFolder) => self.home_dir.join("Desktop"),
             (TargetOs::Windows, StandardDirectoryId::ProgramMenuFolder) => {
                 if self.per_machine {
                     PathBuf::from(r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs")
@@ -661,20 +662,18 @@ impl PathResolver {
 
 #[cfg(test)]
 mod tests {
+    //! Unit tests for cross-platform MSI directory resolution, XDG/TMPDIR overrides,
+    //! offline sysroot path mapping, sysroot traversal sanitization, and `SysWOW64` reflection.
+
     use super::*;
 
+    /// Tests Windows live and offline sysroot `DesktopFolder` and `ProgramMenuFolder` resolution in per-machine mode.
     #[test]
     fn test_windows_desktop_and_program_menu_per_machine() {
-        let resolver = PathResolver {
-            product: "MyApp".to_string(),
-            per_machine: true,
-            home_dir: PathBuf::from(r"C:\Users\User"),
-            target_os: TargetOs::Windows,
-            vendor: None,
-            root_prefix: PathBuf::new(),
-            sysroot: None,
-            env_vars: HashMap::default(),
-        };
+        let resolver = PathResolver::new(TargetOs::Windows, "MyApp")
+            .home_dir(r"C:\Users\User")
+            .per_machine(true);
+        assert_eq!(resolver.get_sysroot(), None);
         let desktop = resolver.resolve(StandardDirectoryId::DesktopFolder);
         assert_eq!(desktop, PathBuf::from(r"C:\Users\Public\Desktop"));
         let menu = resolver.resolve(StandardDirectoryId::ProgramMenuFolder);
@@ -683,17 +682,11 @@ mod tests {
             PathBuf::from(r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs")
         );
 
-        let offline_resolver = PathResolver {
-            product: "MyApp".to_string(),
-            per_machine: true,
-            target_os: TargetOs::Windows,
-            home_dir: PathBuf::from(r"C:\Users\User"),
-            vendor: None,
-            root_prefix: PathBuf::new(),
-            sysroot: Some(PathBuf::from(r"C:\offline")),
-            env_vars: HashMap::default(),
-        };
-        let sysroot = Path::new("C:\\offline");
+        let sysroot = Path::new(r"C:\offline");
+        let offline_resolver = PathResolver::new(TargetOs::Windows, "MyApp")
+            .home_dir(r"C:\Users\User")
+            .per_machine(true)
+            .sysroot(sysroot);
         let off_desktop = offline_resolver.resolve(StandardDirectoryId::DesktopFolder);
         assert_eq!(
             off_desktop,
@@ -854,6 +847,18 @@ mod tests {
         );
         assert_eq!(
             resolver.resolve(StandardDirectoryId::ProgramMenuFolder),
+            PathBuf::from("/Users/bob/Applications")
+        );
+
+        let per_machine_mac = PathResolver::new(TargetOs::MacOs, "SuperApp")
+            .home_dir("/Users/bob")
+            .per_machine(true);
+        assert_eq!(
+            per_machine_mac.resolve(StandardDirectoryId::DesktopFolder),
+            PathBuf::from("/Users/bob/Desktop")
+        );
+        assert_eq!(
+            per_machine_mac.resolve(StandardDirectoryId::ProgramMenuFolder),
             PathBuf::from("/Users/bob/Applications")
         );
     }
@@ -1175,6 +1180,7 @@ mod tests {
         );
     }
 
+    /// Tests Windows `SysWOW64` file system reflection across OS and component bitness combinations.
     #[test]
     fn test_apply_wow64_file_reflection() {
         let p1 = Path::new(r"C:\Windows\System32\drivers\etc\hosts");

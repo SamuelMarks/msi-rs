@@ -22,10 +22,11 @@ pub(super) fn compile_upgrade(
     section: &mut IntermediateSection,
     tables: &mut HashMap<String, IntermediateTable>,
 ) {
-    let upg_id = child
+    let raw_upg_id = child
         .attribute("Id")
         .unwrap_or("{00000000-0000-0000-0000-000000000000}");
-    section.add_symbol(Symbol::new("Upgrade", upg_id));
+    let upg_id = super::product::canonicalize_guid_str(raw_upg_id);
+    section.add_symbol(Symbol::new("Upgrade", &upg_id));
 
     for sub in &child.children {
         if sub.tag == "UpgradeVersion" {
@@ -50,11 +51,22 @@ pub(super) fn compile_upgrade(
                 }
             }
 
+            let action_prop = sub
+                .attribute("Property")
+                .unwrap_or("NEWPRODUCTFOUND")
+                .to_string();
+            tables
+                .entry("_WixSecureProperty".to_string())
+                .or_insert_with(|| IntermediateTable::new("_WixSecureProperty"))
+                .push_record(Record::with_fields(vec![FieldValue::String(
+                    action_prop.clone(),
+                )]));
+
             tables
                 .entry("Upgrade".to_string())
                 .or_insert_with(|| IntermediateTable::new("Upgrade"))
                 .push_record(Record::with_fields(vec![
-                    FieldValue::String(upg_id.to_string()),
+                    FieldValue::String(upg_id.clone()),
                     sub.attribute("Minimum")
                         .map_or(FieldValue::Null, |s| FieldValue::String(s.to_string())),
                     sub.attribute("Maximum")
@@ -62,14 +74,34 @@ pub(super) fn compile_upgrade(
                     FieldValue::Null,
                     FieldValue::Long(attrs),
                     FieldValue::Null,
-                    FieldValue::String(
-                        sub.attribute("Property")
-                            .unwrap_or("NEWPRODUCTFOUND")
-                            .to_string(),
-                    ),
+                    FieldValue::String(action_prop),
                 ]));
         }
     }
+}
+
+/// Looks up a non-empty static `Property` value in `tables`.
+///
+/// # Arguments
+///
+/// * `tables` - Intermediate table map containing optional `Property` rows.
+/// * `name` - Property identifier to search.
+///
+/// # Returns
+///
+/// `Some(value)` if found and non-empty, else `None`.
+fn lookup_intermediate_property(
+    tables: &HashMap<String, IntermediateTable>,
+    name: &str,
+) -> Option<String> {
+    tables
+        .get("Property")?
+        .records
+        .iter()
+        .find(|r| r.get_str(0) == Some(name))
+        .and_then(|r| r.get_str(1))
+        .filter(|v| !v.is_empty())
+        .map(str::to_string)
 }
 
 /// Compiles a `<MajorUpgrade>` syntactic macro into `Upgrade`, `LaunchCondition`, `Property`, and `InstallExecuteSequence` rows.
@@ -88,28 +120,56 @@ pub(super) fn compile_major_upgrade(
     let allow_same = child
         .attribute("AllowSameVersionUpgrades")
         .is_some_and(|s| s.eq_ignore_ascii_case("yes"));
+    let allow_downgrades = child
+        .attribute("AllowDowngrades")
+        .is_some_and(|s| s.eq_ignore_ascii_case("yes"));
 
-    let older_attrs: i32 = if allow_same { 256 | 1 } else { 256 };
+    let upgrade_code = lookup_intermediate_property(tables, "UpgradeCode")
+        .unwrap_or_else(|| "{00000000-0000-0000-0000-000000000000}".to_string());
+    let product_ver_field = lookup_intermediate_property(tables, "ProductVersion")
+        .map_or(FieldValue::Null, FieldValue::String);
+
+    let mut older_attrs = i32::from(
+        !child
+            .attribute("MigrateFeatures")
+            .is_some_and(|s| s.eq_ignore_ascii_case("no")),
+    );
+    if allow_same {
+        older_attrs |= 0x0200;
+    }
+    if child
+        .attribute("IgnoreRemoveFailure")
+        .is_some_and(|s| s.eq_ignore_ascii_case("yes"))
+    {
+        older_attrs |= 0x0004;
+    }
+
     let mut upg_records = vec![Record::with_fields(vec![
-        FieldValue::String("{00000000-0000-0000-0000-000000000000}".to_string()),
+        FieldValue::String(upgrade_code.clone()),
         FieldValue::Null,
-        FieldValue::Null,
+        product_ver_field.clone(),
         FieldValue::Null,
         FieldValue::Long(older_attrs),
         FieldValue::Null,
         FieldValue::String("WIX_UPGRADE_DETECTED".to_string()),
     ])];
 
-    if let Some(err_msg) = child.attribute("DowngradeErrorMessage") {
+    let mut sec_props = vec!["WIX_UPGRADE_DETECTED"];
+
+    if !allow_downgrades {
+        let err_msg = child
+            .attribute("DowngradeErrorMessage")
+            .unwrap_or("A newer version of [ProductName] is already installed.");
         upg_records.push(Record::with_fields(vec![
-            FieldValue::String("{00000000-0000-0000-0000-000000000000}".to_string()),
-            FieldValue::Null,
+            FieldValue::String(upgrade_code),
+            product_ver_field,
             FieldValue::Null,
             FieldValue::Null,
             FieldValue::Long(2),
             FieldValue::Null,
             FieldValue::String("WIX_DOWNGRADE_DETECTED".to_string()),
         ]));
+        sec_props.push("WIX_DOWNGRADE_DETECTED");
         tables
             .entry("LaunchCondition".to_string())
             .or_insert_with(|| IntermediateTable::new("LaunchCondition"))
@@ -126,19 +186,27 @@ pub(super) fn compile_major_upgrade(
         upg_tbl.push_record(r);
     }
 
+    let sec_tbl = tables
+        .entry("_WixSecureProperty".to_string())
+        .or_insert_with(|| IntermediateTable::new("_WixSecureProperty"));
+    for &sp in &sec_props {
+        sec_tbl.push_record(Record::with_fields(vec![FieldValue::String(
+            sp.to_string(),
+        )]));
+    }
     tables
         .entry("Property".to_string())
         .or_insert_with(|| IntermediateTable::new("Property"))
         .push_record(Record::with_fields(vec![
             FieldValue::String("SecureCustomProperties".to_string()),
-            FieldValue::String("WIX_UPGRADE_DETECTED;WIX_DOWNGRADE_DETECTED".to_string()),
+            FieldValue::String(sec_props.join(";")),
         ]));
 
     let rep_seq: i16 = match schedule {
-        "afterInstallValidate" => 1400,
-        "afterInstallExecute" => 6550,
+        "afterInstallValidate" => 1450,
+        "afterInstallExecute" | "afterInstallExecuteAgain" => 6550,
         "afterInstallFinalize" => 6601,
-        _ => 1501,
+        _ => 1525,
     };
     let ies_tbl = tables
         .entry("InstallExecuteSequence".to_string())
@@ -147,11 +215,6 @@ pub(super) fn compile_major_upgrade(
         FieldValue::String("RemoveExistingProducts".to_string()),
         FieldValue::Null,
         FieldValue::Short(rep_seq),
-    ]));
-    ies_tbl.push_record(Record::with_fields(vec![
-        FieldValue::String("FindRelatedProducts".to_string()),
-        FieldValue::Null,
-        FieldValue::Short(200),
     ]));
 }
 

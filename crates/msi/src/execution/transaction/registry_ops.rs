@@ -42,6 +42,36 @@ pub(super) fn prepare_registry_action(
     }
 }
 
+/// Decodes a formatted MSI `Registry.Value` string (`#%`, `#x`, `#`, `##`, `[~]`) into its runtime value representation.
+///
+/// # Arguments
+///
+/// * `raw` - Property-expanded MSI `Registry.Value` string.
+///
+/// # Returns
+///
+/// Decoded string representation stored by `WriteRegistry`.
+#[must_use]
+fn decode_msi_registry_value(raw: &str) -> String {
+    if let Some(escaped_hash) = raw.strip_prefix("##") {
+        return format!("#{escaped_hash}");
+    }
+    if let Some(expand_val) = raw.strip_prefix("#%") {
+        return expand_val.to_string();
+    }
+    if let Some(hex_val) = raw.strip_prefix("#x").or_else(|| raw.strip_prefix("#X")) {
+        return hex_val.to_ascii_uppercase();
+    }
+    if let Some(int_val) = raw.strip_prefix('#') {
+        return int_val.to_string();
+    }
+    if raw.contains("[~]") {
+        let items: Vec<&str> = raw.split("[~]").filter(|s| !s.is_empty()).collect();
+        return items.join("\0");
+    }
+    raw.to_string()
+}
+
 /// Prepares `WriteRegistryValues` operations.
 fn prepare_write_registry_values(
     database: &LinkedDatabase,
@@ -65,15 +95,20 @@ fn prepare_write_registry_values(
             _ => 2,
         };
         let key = match r.get(2) {
-            Some(FieldValue::String(k)) => k.clone(),
+            Some(FieldValue::String(k)) => context.format_string(k).unwrap_or_else(|_| k.clone()),
             _ => r"Software\App".to_string(),
         };
         let name = match r.get(3) {
-            Some(FieldValue::String(n)) => Some(n.clone()),
+            Some(FieldValue::String(n)) => {
+                Some(context.format_string(n).unwrap_or_else(|_| n.clone()))
+            }
             _ => None,
         };
         let val = match r.get(4) {
-            Some(FieldValue::String(v)) => Some(v.clone()),
+            Some(FieldValue::String(v)) => {
+                let formatted = context.format_string(v).unwrap_or_else(|_| v.clone());
+                Some(decode_msi_registry_value(&formatted))
+            }
             _ => None,
         };
 

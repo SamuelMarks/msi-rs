@@ -6,7 +6,7 @@
 
 use crate::cfb::directory::ObjectType;
 use crate::cfb::{decode_msi_stream_name, CfbReader, SUMMARY_INFORMATION_STREAM};
-use crate::database::catalogs::{TableSchema, COLUMN_CATALOG_NAME};
+use crate::database::catalogs::{TableSchema, COLUMN_CATALOG_NAME, TABLE_CATALOG_NAME};
 use crate::database::column::{ColumnDef, DataType};
 use crate::database::physical::{LogicalIndex, PhysicalIndex};
 use crate::database::string_pool::{StringPool, CODEPAGE_ANSI_1252};
@@ -85,7 +85,58 @@ fn classify_cfb_entries(reader: &CfbReader) -> Result<ClassifiedCfbStreams> {
     })
 }
 
-/// Parses the `_Columns` system catalog stream and registers custom schemas in `database`.
+/// Collects the column-major `_Columns` row record at `row_idx`.
+///
+/// # Arguments
+///
+/// * `col_data` - Raw `!\x40_Columns` stream bytes.
+/// * `row_idx` - Zero-based row index.
+/// * `num_rows` - Total number of rows in `_Columns`.
+/// * `sref_size` - String pool reference width (`2` or `3` bytes).
+///
+/// # Returns
+///
+/// Assembled row buffer of length `2 * sref_size + 4`.
+fn gather_columns_row_bytes(
+    col_data: &[u8],
+    row_idx: usize,
+    num_rows: usize,
+    sref_size: usize,
+) -> Vec<u8> {
+    let widths = [sref_size, 2_usize, sref_size, 2_usize];
+    let mut row_buf = Vec::with_capacity(sref_size.saturating_mul(2).saturating_add(4));
+    let mut col_start = 0_usize;
+    for width in widths {
+        let src_off = col_start.saturating_add(row_idx.saturating_mul(width));
+        for b_idx in 0..width {
+            row_buf.push(
+                col_data
+                    .get(src_off.saturating_add(b_idx))
+                    .copied()
+                    .unwrap_or(0),
+            );
+        }
+        col_start = col_start.saturating_add(num_rows.saturating_mul(width));
+    }
+    row_buf
+}
+
+/// Parses the `_Columns` system catalog stream and upserts dynamic table schemas in `database`.
+///
+/// # Arguments
+///
+/// * `reader` - Open [`CfbReader`].
+/// * `columns_stream_name` - Encoded `_Columns` stream name.
+/// * `pool` - Decoded [`StringPool`].
+/// * `database` - Mutable [`Database`] whose catalog is populated.
+///
+/// # Returns
+///
+/// `Ok(())` when `_Columns` has been decoded.
+///
+/// # Errors
+///
+/// Returns [`MsiError`] if reading `_Columns` fails or a row is malformed.
 #[allow(
     clippy::cast_sign_loss,
     reason = "Bitwise representation or verified non-negative value intentionally reinterpreted as unsigned"
@@ -96,6 +147,7 @@ fn populate_schemas_from_columns_catalog(
     pool: &StringPool,
     database: &mut Database,
 ) -> Result<()> {
+    let sref_size = pool.string_ref_size();
     let col_data = reader.read_stream(columns_stream_name)?;
     let columns_schema = TableSchema::new(COLUMN_CATALOG_NAME)
         .with_column(ColumnDef::new("Table", DataType::String { max_len: 64 }).primary_key())
@@ -103,55 +155,24 @@ fn populate_schemas_from_columns_catalog(
         .with_column(ColumnDef::new("Name", DataType::String { max_len: 64 }).nullable())
         .with_column(ColumnDef::new("Type", DataType::Short));
 
-    let rec_size = columns_schema.row_record_size(2);
+    let rec_size = columns_schema.row_record_size(sref_size);
     let layout = columns_schema.physical_layout().unwrap_or_default();
     if col_data.len().checked_rem(rec_size).unwrap_or(0) != 0 {
-        return Ok(());
+        return Err(MsiError::CfbCorrupted {
+            offset: 0,
+            reason: format!(
+                "Table '_Columns' stream length ({}) is not a multiple of record size ({rec_size})",
+                col_data.len()
+            ),
+        });
     }
 
     let mut grouped_columns: HashMap<String, Vec<(i16, ColumnDef)>> = HashMap::new();
     let num_rows = col_data.len().checked_div(rec_size).unwrap_or(0);
-    let col_stride = num_rows.saturating_mul(2);
     for row_idx in 0..num_rows {
-        let base = row_idx.saturating_mul(2);
-        let mut row_buf = [0u8; 8];
-        row_buf[0..2].copy_from_slice(
-            col_data
-                .get(base..base.saturating_add(2))
-                .unwrap_or_default(),
-        );
-        row_buf[2..4].copy_from_slice(
-            col_data
-                .get(
-                    col_stride.saturating_add(base)
-                        ..col_stride.saturating_add(base).saturating_add(2),
-                )
-                .unwrap_or_default(),
-        );
-        row_buf[4..6].copy_from_slice(
-            col_data
-                .get(
-                    col_stride.saturating_mul(2).saturating_add(base)
-                        ..col_stride
-                            .saturating_mul(2)
-                            .saturating_add(base)
-                            .saturating_add(2),
-                )
-                .unwrap_or_default(),
-        );
-        row_buf[6..8].copy_from_slice(
-            col_data
-                .get(
-                    col_stride.saturating_mul(3).saturating_add(base)
-                        ..col_stride
-                            .saturating_mul(3)
-                            .saturating_add(base)
-                            .saturating_add(2),
-                )
-                .unwrap_or_default(),
-        );
+        let row_buf = gather_columns_row_bytes(&col_data, row_idx, num_rows, sref_size);
 
-        let Ok(rec) = Record::deserialize(&row_buf, &layout, pool, 2) else {
+        let Ok(rec) = Record::deserialize(&row_buf, &layout, pool, sref_size) else {
             continue;
         };
 
@@ -178,14 +199,60 @@ fn populate_schemas_from_columns_catalog(
 
     for (tbl, mut cols) in grouped_columns {
         cols.sort_by_key(|(num, _)| *num);
+        let has_pk = cols.iter().any(|(_, c)| c.primary_key);
+        let fallback_pks: Vec<String> = if has_pk {
+            Vec::new()
+        } else {
+            database
+                .catalog
+                .get_table(&tbl)
+                .map(|existing| {
+                    existing
+                        .primary_keys()
+                        .into_iter()
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
         let mut schema = TableSchema::new(&tbl);
-        for (_, col_def) in cols {
+        let default_first_pk = !has_pk && fallback_pks.is_empty();
+        for (col_idx, (_, mut col_def)) in cols.into_iter().enumerate() {
+            if !has_pk
+                && ((default_first_pk && col_idx == 0)
+                    || fallback_pks.iter().any(|pk| pk == &col_def.name))
+            {
+                col_def.primary_key = true;
+            }
             schema = schema.with_column(col_def);
         }
-        drop(database.catalog.add_table(schema));
+        database.catalog.upsert_table(schema);
     }
 
     Ok(())
+}
+
+/// Attaches binary stream payloads (`Binary.<pk>` / `Icon.<pk>`) to `DataType::Stream` columns on `rec`.
+fn attach_record_streams(
+    table_name: &str,
+    schema: &TableSchema,
+    embedded_cabinets: &HashMap<String, Vec<u8>>,
+    rec: &mut Record,
+) {
+    let Some(pk) = rec.get_str(0).filter(|s| !s.is_empty()).map(str::to_string) else {
+        return;
+    };
+    for (col_idx, col) in schema.columns.iter().enumerate() {
+        if col.data_type == DataType::Stream {
+            let qualified = format!("{table_name}.{pk}");
+            if let Some(bytes) = embedded_cabinets
+                .get(&qualified)
+                .or_else(|| embedded_cabinets.get(&pk))
+            {
+                rec.set_stream_bytes(col_idx, bytes.clone());
+            }
+        }
+    }
 }
 
 /// Deserializes all column-major MSI table streams into `database`.
@@ -195,15 +262,22 @@ fn deserialize_table_streams(
     pool: &StringPool,
     database: &mut Database,
 ) -> Result<()> {
+    let sref_size = pool.string_ref_size();
     for (table_name, stream_name) in table_streams {
         let Some(schema) = database.catalog.get_table(table_name).cloned() else {
             continue;
         };
         let layout = schema.physical_layout().unwrap_or_default();
-        let row_size = schema.row_record_size(2);
+        let row_size = schema.row_record_size(sref_size);
         let table_bytes = reader.read_stream(stream_name)?;
-        if table_bytes.len().checked_rem(row_size).unwrap_or(0) != 0 {
-            continue;
+        if table_bytes.len().checked_rem(row_size) != Some(0) {
+            return Err(MsiError::CfbCorrupted {
+                offset: 0,
+                reason: format!(
+                    "Table '{table_name}' stream length ({}) is not a multiple of record size ({row_size})",
+                    table_bytes.len()
+                ),
+            });
         }
 
         let num_records = table_bytes.len().checked_div(row_size).unwrap_or(0);
@@ -217,20 +291,29 @@ fn deserialize_table_streams(
                 .unwrap_or(LogicalIndex(0))
                 .0;
             let col = crate::error::slice_get(&schema.columns, logical_idx)?;
-            let field_size = col.data_type.record_field_size(2);
+            let field_size = col.data_type.record_field_size(sref_size);
 
             for rec in records.iter_mut().take(num_records) {
                 let chunk = table_bytes
                     .get(offset..offset.saturating_add(field_size))
                     .unwrap_or_default();
-                if let Ok(val) = Record::deserialize_field(chunk, col, pool, 2) {
+                if let Ok(val) = Record::deserialize_field(chunk, col, pool, sref_size) {
                     crate::error::slice_set(rec.fields_mut(), logical_idx, val);
                 }
                 offset = offset.saturating_add(field_size);
             }
         }
 
-        for rec in records {
+        if table_name == TABLE_CATALOG_NAME {
+            for rec in &records {
+                if let Some(FieldValue::String(listed_tbl)) = rec.get(0) {
+                    database.tables.entry(listed_tbl.clone()).or_default();
+                }
+            }
+        }
+
+        for mut rec in records {
+            attach_record_streams(table_name, &schema, &database.embedded_cabinets, &mut rec);
             database.add_record(table_name, rec);
         }
     }

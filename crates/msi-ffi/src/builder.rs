@@ -930,7 +930,7 @@ pub unsafe extern "C" fn msi_package_builder_pack_files_from_disk(
                 };
 
                 (*builder).inner = std::mem::take(&mut (*builder).inner)
-                    .add_record("FileHash", hash_row.to_record())
+                    .add_record("MsiFileHash", hash_row.to_record())
                     .add_file(file_row);
 
                 cab_writer.add_file(file_id, &data)?;

@@ -123,6 +123,7 @@ pub fn all_standard_schemas() -> Vec<TableSchema> {
         bb_control_schema(),
         action_text_schema(),
         error_schema(),
+        ui_text_schema(),
         // POSIX Cross-Platform Extensions
         posix_file_schema(),
         posix_symlink_schema(),
@@ -166,8 +167,8 @@ mod tests {
     #[test]
     fn test_all_standard_schemas_count() {
         let schemas = all_standard_schemas();
-        // 18 Core + 6 Seq + 19 Config + 6 FileMgmt + 8 COM + 16 UI + 5 POSIX + 1 Chainer + 3 SQL = 83 tables!
-        assert_eq!(schemas.len(), 83);
+        // 18 Core + 6 Seq + 19 Config + 6 FileMgmt + 8 COM + 17 UI + 5 POSIX + 1 Chainer + 3 SQL = 84 tables!
+        assert_eq!(schemas.len(), 84);
 
         let mut catalog = DatabaseCatalog::new();
         assert!(populate_standard_tables(&mut catalog).is_ok());

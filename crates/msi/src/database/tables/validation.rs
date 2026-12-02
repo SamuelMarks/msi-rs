@@ -27,7 +27,7 @@ pub fn validation_schema() -> TableSchema {
         )
         .with_column(ColumnDef::new(
             "Nullable",
-            crate::database::column::DataType::String { max_len: 255 },
+            crate::database::column::DataType::String { max_len: 4 },
         ))
         .with_column(ColumnDef::new("MinValue", crate::database::column::DataType::Long).nullable())
         .with_column(ColumnDef::new("MaxValue", crate::database::column::DataType::Long).nullable())
@@ -39,7 +39,7 @@ pub fn validation_schema() -> TableSchema {
             .nullable(),
         )
         .with_column(
-            ColumnDef::new("KeyColumn", crate::database::column::DataType::Long).nullable(),
+            ColumnDef::new("KeyColumn", crate::database::column::DataType::Short).nullable(),
         )
         .with_column(
             ColumnDef::new(

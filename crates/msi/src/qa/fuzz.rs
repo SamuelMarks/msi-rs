@@ -279,7 +279,7 @@ mod tests {
         crate::check!(!fuzz_cab_quantum(&[3]));
         crate::check!(!fuzz_cab_quantum(&[15, 8]));
 
-        let qcomp = QuantumCompressor::new(10)?;
+        let mut qcomp = QuantumCompressor::new(10)?;
         let qblock = qcomp.compress(b"QuantumFuzzData!");
         let mut valid_q_fuzz = vec![10u8, 16u8];
         valid_q_fuzz.extend_from_slice(&qblock);

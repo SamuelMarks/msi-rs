@@ -70,6 +70,8 @@ pub struct MsiInfoOptions {
     pub msi_path: PathBuf,
     /// Target table name for `schema` or `export`.
     pub table: Option<String>,
+    /// Whether `export -s` should extract binary stream columns to `<Table>/<Key>.ibd`.
+    pub export_streams: bool,
     /// Target stream name for `extract`.
     pub stream: Option<String>,
     /// Target output file for `extract`.
@@ -186,13 +188,28 @@ impl MsiInfoOptions {
                 }
             }
             "export" => {
-                let Some(tbl) = tail.first() else {
+                let mut tbl_opt = None;
+                let mut i = 0_usize;
+                while let Some(tok) = tail.get(i) {
+                    if tok == "-s" {
+                        opts.export_streams = true;
+                    } else if tok == "-d" {
+                        i = i.saturating_add(1);
+                        if let Some(dir) = tail.get(i) {
+                            opts.out_file = Some(PathBuf::from(dir));
+                        }
+                    } else if tbl_opt.is_none() {
+                        tbl_opt = Some(tok.clone());
+                    }
+                    i = i.saturating_add(1);
+                }
+                let Some(tbl) = tbl_opt else {
                     return Err(MsiError::CliUsage {
                         tool: "msiinfo",
                         reason: "missing table name for 'export' command".to_string(),
                     });
                 };
-                opts.table = Some(tbl.clone());
+                opts.table = Some(tbl);
             }
             "extract" => {
                 let Some(stm) = tail.first() else {
@@ -234,17 +251,30 @@ impl MsiInfoOptions {
         };
 
         if Self::is_subcommand(first) {
-            let Some(second) = args.get(1) else {
+            let mut export_streams = false;
+            let mut rest: Vec<String> = Vec::new();
+            for tok in args.get(1..).unwrap_or_default() {
+                if first == "export" && tok == "-s" {
+                    export_streams = true;
+                } else {
+                    rest.push(tok.clone());
+                }
+            }
+            let Some(msi_arg) = rest.first() else {
                 return Err(MsiError::CliUsage {
                     tool: "msiinfo",
                     reason: format!("missing package path for '{first}' command"),
                 });
             };
-            return Self::build_subcommand_options(
+            let mut opts = Self::build_subcommand_options(
                 first,
-                PathBuf::from(second),
-                args.get(2..).unwrap_or_default(),
-            );
+                PathBuf::from(msi_arg),
+                rest.get(1..).unwrap_or_default(),
+            )?;
+            if export_streams {
+                opts.export_streams = true;
+            }
+            return Ok(opts);
         }
 
         if first.starts_with('-') {
@@ -327,8 +357,15 @@ impl MsiInfoOptions {
                 format!("Comments: {}", s.comments.as_deref().unwrap_or("")),
                 format!("Template: {}", s.template.as_deref().unwrap_or("")),
                 format!("PackageCode: {}", s.rev_number.as_deref().unwrap_or("")),
+                format!("CreateTime: {}", s.create_time.unwrap_or(0)),
+                format!("LastSaveTime: {}", s.last_save_time.unwrap_or(0)),
                 format!("SchemaVersion: {}", s.page_count.unwrap_or(0)),
                 format!("WordCount: {}", s.word_count.unwrap_or(0)),
+                format!(
+                    "CreatingApplication: {}",
+                    s.app_name.as_deref().unwrap_or("")
+                ),
+                format!("Security: {}", s.security.unwrap_or(0)),
             ] {
                 print_line(&line)?;
             }
@@ -434,7 +471,15 @@ impl MsiInfoOptions {
                     tool: "msiinfo",
                     reason: format!("failed opening MSI '{}': {e}", self.msi_path.display()),
                 })?;
-                for name in pkg.database().catalog.table_names() {
+                let mut names: Vec<&str> = pkg
+                    .database()
+                    .tables
+                    .keys()
+                    .map(String::as_str)
+                    .filter(|n| !matches!(*n, "_Tables" | "_Columns" | "_Streams" | "_Storages"))
+                    .collect();
+                names.sort_unstable();
+                for name in names {
                     print_line(name)?;
                 }
                 Ok(())
@@ -470,14 +515,30 @@ impl MsiInfoOptions {
                         })
                     },
                     |rows| {
+                        let base_dir = self
+                            .out_file
+                            .as_deref()
+                            .unwrap_or_else(|| std::path::Path::new("."));
                         for r in rows {
-                            let line = r
-                                .fields()
-                                .iter()
-                                .map(ToString::to_string)
-                                .collect::<Vec<_>>()
-                                .join("\t");
-                            print_line(&line)?;
+                            let pk = r.get_str(0).unwrap_or("stream");
+                            let mut rendered = Vec::with_capacity(r.fields().len());
+                            for (col_idx, f) in r.fields().iter().enumerate() {
+                                if matches!(f, msi::database::FieldValue::Stream(_)) {
+                                    if self.export_streams {
+                                        let rel = msi::cab::SafeRelativePath::parse(&format!(
+                                            "{table_name}/{pk}.ibd"
+                                        ))?;
+                                        let bytes = r.get_stream_bytes(col_idx).unwrap_or_default();
+                                        rel.write_under(base_dir, bytes)?;
+                                        rendered.push(format!("{pk}.ibd"));
+                                    } else {
+                                        rendered.push("[Binary data]".to_string());
+                                    }
+                                } else {
+                                    rendered.push(f.to_string());
+                                }
+                            }
+                            print_line(&rendered.join("\t"))?;
                         }
                         Ok(())
                     },
@@ -888,7 +949,79 @@ mod tests {
         }));
     }
 
-    /// Tests all branches and error handling of `msiinfo` binary execution.
+    /// Exercises `msiinfo export` and `msiinfo export -s -d <dir>` on `Binary` stream columns.
+    ///
+    /// # Arguments
+    ///
+    /// * `temp_dir` - Temporary working directory for stream output files.
+    /// * `msi_file` - Baseline MSI file to clone and enrich with binary streams.
+    fn run_msiinfo_stream_export_cases(temp_dir: &Path, msi_file: &Path) {
+        let stream_msi = temp_dir.join("with_stream.msi");
+        let mut stream_pkg = Package::open(msi_file).unwrap_or_default();
+        stream_pkg.database_mut().add_record(
+            "Binary",
+            msi::database::Record::with_fields(vec![
+                msi::database::FieldValue::String("Bin1".to_string()),
+                msi::database::FieldValue::Stream(msi::database::tables::types::StringPoolId::new(
+                    1,
+                )),
+            ]),
+        );
+        stream_pkg.database_mut().add_record(
+            "Binary",
+            msi::database::Record::with_fields(vec![
+                msi::database::FieldValue::String("Bin2".to_string()),
+                msi::database::FieldValue::Stream(msi::database::tables::types::StringPoolId::new(
+                    2,
+                )),
+            ]),
+        );
+        stream_pkg
+            .embedded_cabinets_mut()
+            .insert("Binary.Bin1".to_string(), vec![1, 2, 3, 4]);
+        stream_pkg
+            .embedded_cabinets_mut()
+            .insert("Bin2".to_string(), vec![5, 6]);
+        assert!(stream_pkg.save(&stream_msi).is_ok());
+        assert_eq!(
+            run(&[
+                "export".to_string(),
+                stream_msi.to_string_lossy().to_string(),
+                "Binary".to_string(),
+            ]),
+            0
+        );
+        assert_eq!(
+            run(&[
+                "export".to_string(),
+                "-s".to_string(),
+                stream_msi.to_string_lossy().to_string(),
+                "-d".to_string(),
+                temp_dir.to_string_lossy().to_string(),
+                "Binary".to_string(),
+            ]),
+            0
+        );
+        assert_eq!(
+            run(&[
+                "export".to_string(),
+                stream_msi.to_string_lossy().to_string(),
+                "-s".to_string(),
+                "-d".to_string(),
+            ]),
+            1
+        );
+        assert_eq!(
+            fs::read(temp_dir.join("Binary").join("Bin1.ibd")).ok(),
+            Some(vec![1, 2, 3, 4])
+        );
+        assert_eq!(
+            fs::read(temp_dir.join("Binary").join("Bin2.ibd")).ok(),
+            Some(vec![5, 6])
+        );
+    }
+
+    /// Exercises all `msiinfo` subcommands and error paths for full branch coverage.
     #[test]
     fn test_msiinfo_run_all_branches() {
         let temp_dir = std::env::temp_dir().join("msi_cli_test_msiinfo_bin");
@@ -949,6 +1082,19 @@ mod tests {
         run_msiinfo_tables_schema_streams_cases(&temp_dir, &msi_file);
         run_msiinfo_export_cases(&msi_file);
         run_msiinfo_extract_cases(&temp_dir, &msi_file, &out_extract);
+        run_msiinfo_stream_export_cases(&temp_dir, &msi_file);
+        assert_eq!(
+            run(&[
+                msi_file.to_string_lossy().to_string(),
+                "export".to_string(),
+                "-s".to_string(),
+                "-d".to_string(),
+                temp_dir.to_string_lossy().to_string(),
+                "Property".to_string(),
+                "extra_positional".to_string(),
+            ]),
+            0
+        );
 
         assert_eq!(run(&["nonexistent.msi".to_string()]), 1);
 

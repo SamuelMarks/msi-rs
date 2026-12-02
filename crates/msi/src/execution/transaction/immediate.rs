@@ -172,11 +172,25 @@ fn seed_standard_directories(
 /// # Returns
 ///
 /// Map of directory identifier to its resolved absolute [`PathBuf`].
+///
+/// # Errors
+///
+/// Returns [`crate::MsiError::PathTraversal`] if any `Directory.DefaultDir` segment attempts traversal or names a reserved device.
 pub(super) fn resolve_directories(
     database: &LinkedDatabase,
     context: &mut EvaluationContext,
-) -> HashMap<String, PathBuf> {
+) -> Result<HashMap<String, PathBuf>> {
     let dir_records = database.get_records("Directory");
+    for d in dir_records {
+        if let Some(FieldValue::String(raw_spec)) = d.get(2) {
+            for half in raw_spec.split(':') {
+                let seg = half.split('|').next_back().unwrap_or(half);
+                if !seg.is_empty() && seg != "." && seg != "SourceDir" {
+                    drop(crate::cab::SafeRelativePath::parse(seg)?);
+                }
+            }
+        }
+    }
     let mut resolved_dirs = seed_standard_directories(dir_records, context);
 
     let mut entries: Vec<DirEntry> = Vec::new();
@@ -242,7 +256,7 @@ pub(super) fn resolve_directories(
         }
     }
 
-    resolved_dirs
+    Ok(resolved_dirs)
 }
 
 /// Collects positive-sequence `(sequence, action, condition)` tuples sorted by sequence number.
@@ -495,7 +509,7 @@ impl Transaction<Uninitialized> {
     /// Returns [`crate::MsiError`] if condition evaluation, custom action, or disk costing fails.
     pub fn prepare(mut self) -> Result<Transaction<Prepared>> {
         let ordered_actions = collect_ordered_actions(&self.database, &self.sequence_table);
-        let resolved_dirs = resolve_directories(&self.database, &mut self.context);
+        let resolved_dirs = resolve_directories(&self.database, &mut self.context)?;
         let comp_tables = load_component_tables(&self.database);
         let media_disks = load_media_disks(&self.database);
         let custom_actions_map = load_custom_actions(&self.database);

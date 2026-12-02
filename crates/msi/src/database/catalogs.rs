@@ -200,6 +200,19 @@ impl DatabaseCatalog {
         Ok(())
     }
 
+    /// Inserts or replaces a table schema in the catalog.
+    ///
+    /// Used when loading an MSI package's `_Columns` catalog so the package's
+    /// actual column widths (e.g. `i4` vs `i2` for `File.Sequence`) supersede
+    /// built-in default schemas.
+    ///
+    /// # Arguments
+    ///
+    /// * `schema` - Authoritative [`TableSchema`] decoded from the package.
+    pub fn upsert_table(&mut self, schema: TableSchema) {
+        self.tables.insert(schema.name.clone(), schema);
+    }
+
     /// Retrieves a table schema by name.
     ///
     /// # Arguments

@@ -242,6 +242,58 @@ impl Record {
         &self.fields
     }
 
+    /// Returns the string slice at `idx` if that field is [`FieldValue::String`].
+    ///
+    /// # Arguments
+    ///
+    /// * `idx` - 0-based field index.
+    ///
+    /// # Returns
+    ///
+    /// Optional borrowed string slice.
+    #[must_use]
+    pub fn get_str(&self, idx: usize) -> Option<&str> {
+        match self.fields.get(idx) {
+            Some(FieldValue::String(s)) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Returns the 16-bit integer at `idx` if that field is [`FieldValue::Short`].
+    ///
+    /// # Arguments
+    ///
+    /// * `idx` - 0-based field index.
+    ///
+    /// # Returns
+    ///
+    /// Optional 16-bit integer.
+    #[must_use]
+    pub fn get_i16(&self, idx: usize) -> Option<i16> {
+        match self.fields.get(idx) {
+            Some(&FieldValue::Short(v)) => Some(v),
+            _ => None,
+        }
+    }
+
+    /// Returns the 32-bit integer at `idx` if that field is [`FieldValue::Long`] or [`FieldValue::Short`].
+    ///
+    /// # Arguments
+    ///
+    /// * `idx` - 0-based field index.
+    ///
+    /// # Returns
+    ///
+    /// Optional widened 32-bit integer.
+    #[must_use]
+    pub fn get_i32(&self, idx: usize) -> Option<i32> {
+        match self.fields.get(idx) {
+            Some(&FieldValue::Long(v)) => Some(v),
+            Some(&FieldValue::Short(v)) => Some(i32::from(v)),
+            _ => None,
+        }
+    }
+
     /// Returns a mutable slice of the fields in this record.
     ///
     /// # Returns
@@ -1240,6 +1292,21 @@ mod tests {
         stream_rec.clear_data();
         crate::check_eq!(stream_rec.get(0), Some(&FieldValue::Null));
         crate::check_eq!(stream_rec.stream_len(0), None);
+
+        let typed_rec = Record::with_fields(vec![
+            FieldValue::String("hello".to_string()),
+            FieldValue::Short(42),
+            FieldValue::Long(9000),
+            FieldValue::Null,
+        ]);
+        crate::check_eq!(typed_rec.get_str(0), Some("hello"));
+        crate::check_eq!(typed_rec.get_str(1), None);
+        crate::check_eq!(typed_rec.get_str(9), None);
+        crate::check_eq!(typed_rec.get_i16(1), Some(42));
+        crate::check_eq!(typed_rec.get_i16(2), None);
+        crate::check_eq!(typed_rec.get_i32(1), Some(42));
+        crate::check_eq!(typed_rec.get_i32(2), Some(9000));
+        crate::check_eq!(typed_rec.get_i32(3), None);
         Ok(())
     }
 }

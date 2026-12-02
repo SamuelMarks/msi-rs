@@ -15,6 +15,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 ///
 /// # Arguments
 ///
+/// * `linker` - Active [`Linker`] holding registered `WiX` extensions.
 /// * `rf` - Unresolved [`Reference`] from an active intermediate section.
 /// * `defined_symbols` - Map of all explicitly defined symbols across input sections.
 ///
@@ -22,9 +23,12 @@ use std::collections::{HashMap, HashSet, VecDeque};
 ///
 /// `true` if `rf` targets a built-in MSI/`WiX` entity that needs no explicit fragment symbol; `false` otherwise.
 pub(super) fn is_special_reference(
+    linker: &Linker,
     rf: &Reference,
     defined_symbols: &HashMap<Symbol, Vec<usize>>,
 ) -> bool {
+    use crate::database::standard_defs::KNOWN_EXTRA_STANDARD_ACTIONS;
+
     match rf.namespace.as_str() {
         "Directory" => STANDARD_DIRECTORIES.iter().any(|d| d.id == rf.id),
         "Action" => {
@@ -32,8 +36,18 @@ pub(super) fn is_special_reference(
                 .iter()
                 .any(|a| a.name == rf.id)
                 || STANDARD_INSTALL_UI_ACTIONS.iter().any(|a| a.name == rf.id)
+                || KNOWN_EXTRA_STANDARD_ACTIONS.iter().any(|a| a.name == rf.id)
                 || defined_symbols.contains_key(&Symbol::new("Dialog", &rf.id))
                 || defined_symbols.contains_key(&Symbol::new("CustomAction", &rf.id))
+        }
+        "Binary" => {
+            matches!(
+                rf.id.as_str(),
+                "Wix4UtilCA_X86" | "Wix4UtilCA_X64" | "Wix4UtilCA_A64" | "WixCA" | "WixUtilCA"
+            ) && linker
+                .extension_registry
+                .get_by_id("WixUtilExtension")
+                .is_some()
         }
         "UI" => rf.id.starts_with("WixUI_") || rf.id == "WixUI",
         "Property" => {
@@ -55,7 +69,7 @@ pub(super) fn is_special_reference(
 ///
 /// # Errors
 ///
-/// Returns [`MsiError::WixLinker`] if a dependency cycle exists in `Before`/`After` constraints.
+/// Returns [`MsiError::WixLinker`] if a dependency cycle or unknown anchor action exists in `Before`/`After` constraints.
 pub(super) fn solve_relative_sequences(db: &mut LinkedDatabase) -> Result<()> {
     let rel_records = db.tables.remove("_WixSequenceRelative").unwrap_or_default();
     if rel_records.is_empty() {
@@ -67,10 +81,16 @@ pub(super) fn solve_relative_sequences(db: &mut LinkedDatabase) -> Result<()> {
     for (table_name, constraints) in constraints_by_table {
         let existing_records = db.tables.entry(table_name.clone()).or_default();
         apply_onexit_constraints(existing_records, &constraints);
+        ensure_standard_anchor_actions(&table_name, existing_records, &constraints);
 
         let mut action_seqs = build_initial_action_sequences(&table_name, existing_records);
         validate_sequence_dag(&table_name, &constraints)?;
-        assign_relative_sequence_numbers(existing_records, &mut action_seqs, &constraints);
+        assign_relative_sequence_numbers(
+            &table_name,
+            existing_records,
+            &mut action_seqs,
+            &constraints,
+        )?;
 
         existing_records.sort_by(|a, b| {
             let seq_a = match a.get(2) {
@@ -149,6 +169,50 @@ fn apply_onexit_constraints(existing_records: &mut [Record], constraints: &[Sequ
     }
 }
 
+/// Returns the canonical standard action list for `table_name`.
+fn standard_actions_for_table(
+    table_name: &str,
+) -> &'static [crate::wix::standard_defs::StandardActionOrder] {
+    use crate::database::standard_defs::{
+        STANDARD_ADMIN_EXECUTE_ACTIONS, STANDARD_ADMIN_UI_ACTIONS, STANDARD_ADVT_EXECUTE_ACTIONS,
+    };
+
+    match table_name {
+        "InstallUISequence" => STANDARD_INSTALL_UI_ACTIONS,
+        "AdminExecuteSequence" => STANDARD_ADMIN_EXECUTE_ACTIONS,
+        "AdminUISequence" => STANDARD_ADMIN_UI_ACTIONS,
+        "AdvtExecuteSequence" => STANDARD_ADVT_EXECUTE_ACTIONS,
+        _ => STANDARD_INSTALL_EXECUTE_ACTIONS,
+    }
+}
+
+/// Ensures any standard MSI action referenced as a `Before`/`After` anchor exists in `existing_records`.
+fn ensure_standard_anchor_actions(
+    table_name: &str,
+    existing_records: &mut Vec<Record>,
+    constraints: &[SequenceConstraint],
+) {
+    use crate::database::standard_defs::KNOWN_EXTRA_STANDARD_ACTIONS;
+
+    let mut present: HashSet<String> = existing_records
+        .iter()
+        .filter_map(|r| r.get_str(0).map(str::to_string))
+        .collect();
+
+    for (_, anchor, pos, _) in constraints {
+        if (pos == "After" || pos == "Before") && !present.contains(anchor) {
+            let std_opt = standard_actions_for_table(table_name)
+                .iter()
+                .chain(KNOWN_EXTRA_STANDARD_ACTIONS.iter())
+                .find(|a| a.name == anchor);
+            if let Some(std_act) = std_opt {
+                present.insert(anchor.clone());
+                existing_records.push(super::section_merger::std_action_record(std_act));
+            }
+        }
+    }
+}
+
 /// Builds the initial map of action names to sequence numbers.
 ///
 /// # Arguments
@@ -163,23 +227,25 @@ fn build_initial_action_sequences(
     table_name: &str,
     existing_records: &[Record],
 ) -> HashMap<String, i16> {
+    use crate::database::standard_defs::KNOWN_EXTRA_STANDARD_ACTIONS;
+
     let mut action_seqs: HashMap<String, i16> = HashMap::new();
+    let mut unassigned: HashSet<String> = HashSet::new();
     for rec in existing_records {
-        if let (Some(FieldValue::String(act)), Some(FieldValue::Short(s))) =
-            (rec.get(0), rec.get(2))
-        {
-            action_seqs.insert(act.clone(), *s);
+        if let Some(FieldValue::String(act)) = rec.get(0) {
+            if let Some(FieldValue::Short(s)) = rec.get(2) {
+                action_seqs.insert(act.clone(), *s);
+            } else {
+                unassigned.insert(act.clone());
+            }
         }
     }
 
-    if table_name == "InstallUISequence" {
-        for std in STANDARD_INSTALL_UI_ACTIONS {
-            action_seqs
-                .entry(std.name.to_string())
-                .or_insert(std.sequence);
-        }
-    } else if table_name == "InstallExecuteSequence" {
-        for std in STANDARD_INSTALL_EXECUTE_ACTIONS {
+    for std in standard_actions_for_table(table_name)
+        .iter()
+        .chain(KNOWN_EXTRA_STANDARD_ACTIONS.iter())
+    {
+        if !unassigned.contains(std.name) {
             action_seqs
                 .entry(std.name.to_string())
                 .or_insert(std.sequence);
@@ -262,46 +328,61 @@ fn validate_sequence_dag(table_name: &str, constraints: &[SequenceConstraint]) -
 ///
 /// # Arguments
 ///
+/// * `table_name` - Target sequence table name for diagnostic reporting.
 /// * `existing_records` - Mutable sequence records whose column `2` receives assigned sequence numbers.
 /// * `action_seqs` - Mutable map of resolved action sequence numbers used for collision avoidance.
 /// * `constraints` - Relative `After`/`Before` sequence constraints.
+///
+/// # Returns
+///
+/// `Ok(())` when all relative sequence constraints resolve to concrete sequence numbers.
+///
+/// # Errors
+///
+/// Returns [`MsiError::WixLinker`] if an anchor action is neither present nor a standard MSI action.
 fn assign_relative_sequence_numbers(
+    table_name: &str,
     existing_records: &mut [Record],
     action_seqs: &mut HashMap<String, i16>,
     constraints: &[SequenceConstraint],
-) {
+) -> Result<()> {
     let mut remaining: Vec<SequenceConstraint> = constraints
         .iter()
         .filter(|(_, _, pos, _)| pos == "After" || pos == "Before")
         .cloned()
         .collect();
 
-    for pass in 0..=remaining.len() {
-        if remaining.is_empty() {
-            break;
-        }
+    let mut pass = 0_usize;
+    while !remaining.is_empty() {
         let mut deferred: Vec<SequenceConstraint> = Vec::new();
+        let is_last_pass = pass >= remaining.len();
         for (action, anchor, pos, maybe_cond) in remaining {
-            let maybe_base = action_seqs.get(&anchor).copied();
-            let base_seq = if let Some(b) = maybe_base {
-                b
-            } else if pass == 0 {
+            let Some(base_seq) = action_seqs.get(&anchor).copied() else {
+                if is_last_pass {
+                    return Err(MsiError::WixLinker {
+                        message: format!(
+                            "unresolved sequence anchor action '{anchor}' referenced by '{action}' in {table_name}"
+                        ),
+                    });
+                }
                 deferred.push((action, anchor, pos, maybe_cond));
                 continue;
-            } else {
-                1000
             };
             let assigned = if pos == "After" {
                 let step = if base_seq >= 6550 { 1 } else { 25 };
                 let mut cand = base_seq.saturating_add(step);
-                while action_seqs.values().any(|&v| v == cand) {
+                while action_seqs.iter().any(|(k, &v)| k != &action && v == cand) {
                     cand = cand.saturating_add(1);
                 }
                 cand
             } else {
-                let mut cand = base_seq.saturating_sub(25).max(1);
-                while action_seqs.values().any(|&v| v == cand) {
-                    cand = cand.saturating_sub(1).max(1);
+                let step = if base_seq <= 50 { 1 } else { 25 };
+                let mut cand = base_seq.saturating_sub(step).max(1);
+                while cand > 1 && action_seqs.iter().any(|(k, &v)| k != &action && v == cand) {
+                    cand = cand.saturating_sub(1);
+                }
+                while action_seqs.iter().any(|(k, &v)| k != &action && v == cand) {
+                    cand = cand.saturating_add(1);
                 }
                 cand
             };
@@ -316,7 +397,9 @@ fn assign_relative_sequence_numbers(
             }
         }
         remaining = deferred;
+        pass = pass.saturating_add(1);
     }
+    Ok(())
 }
 
 /// Solves the symbol graph: identifies the single entry point (`Product` or `Module`),
@@ -406,7 +489,7 @@ pub(super) fn solve_symbol_graph(linker: &Linker) -> Result<Vec<IntermediateSect
                         queue.push(target_idx);
                     }
                 }
-            } else if !is_special_reference(rf, &defined_symbols) {
+            } else if !is_special_reference(linker, rf, &defined_symbols) {
                 let loc_info = rf.span.map_or_else(String::new, |span| {
                     format!(" at line {}, column {}", span.line, span.column)
                 });

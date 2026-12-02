@@ -15,22 +15,33 @@ use std::path::Path;
 ///
 /// * `linker` - Mutable [`Linker`] receiving embedded bitmap and icon streams.
 /// * `db` - Mutable [`LinkedDatabase`] whose `!(wix.*)` tokens, `Binary` rows, and `ScrollableText` controls are updated.
-pub(super) fn resolve_wix_variables(linker: &mut Linker, db: &mut LinkedDatabase) {
-    let wix_vars = db.tables.get("WixVariable").cloned().unwrap_or_default();
-    if wix_vars.is_empty() {
-        return;
+pub(super) fn resolve_wix_variables(linker: &mut Linker, db: &mut LinkedDatabase) -> Result<()> {
+    let wix_vars = db.tables.remove("WixVariable").unwrap_or_default();
+    if wix_vars.is_empty() && linker.wix_variables.is_empty() {
+        return Ok(());
     }
 
     let mut var_map: HashMap<String, String> = HashMap::new();
+    let mut locked_vars: HashSet<String> = HashSet::new();
     for r in &wix_vars {
         if let (Some(FieldValue::String(k)), Some(FieldValue::String(v))) = (r.get(0), r.get(1)) {
-            var_map.insert(k.clone(), v.clone());
+            let overridable = r.get_i16(2).unwrap_or(0) != 0;
+            if !locked_vars.contains(k) {
+                var_map.insert(k.clone(), v.clone());
+                if !overridable {
+                    locked_vars.insert(k.clone());
+                }
+            }
         }
+    }
+    for (k, v) in &linker.wix_variables {
+        var_map.insert(k.clone(), v.clone());
     }
 
     replace_wix_variable_tokens(db, &var_map);
-    bind_wix_ui_bitmaps_and_icons(linker, db, &var_map);
-    bind_wix_ui_license(linker, db, &var_map);
+    bind_wix_ui_bitmaps_and_icons(linker, db, &var_map)?;
+    bind_wix_ui_license(linker, db, &var_map)?;
+    Ok(())
 }
 
 /// Replaces `!(wix.Var)` tokens across all database tables.
@@ -60,126 +71,94 @@ fn replace_wix_variable_tokens(db: &mut LinkedDatabase, var_map: &HashMap<String
     }
 }
 
-/// Binds `WixUIBannerBmp`, `WixUIDialogBmp`, and standard `WixUI*Ico` variables into `Binary` streams.
-///
-/// # Arguments
-///
-/// * `linker` - Mutable [`Linker`] receiving embedded `Binary.*` stream bytes.
-/// * `db` - Mutable [`LinkedDatabase`] receiving `Binary` table records.
-/// * `var_map` - Map of resolved `WixVariable` identifiers to file paths.
+/// Binds `WixUIBannerBmp`, `WixUIDialogBmp`, and standard `WixUI*Ico` variables into `Binary.*` streams.
 fn bind_wix_ui_bitmaps_and_icons(
     linker: &mut Linker,
     db: &mut LinkedDatabase,
     var_map: &HashMap<String, String>,
-) {
-    for names in [
-        ["WixUIBannerBmp", "WixUI_Bmp_Banner"],
-        ["WixUIDialogBmp", "WixUI_Bmp_Dialog"],
+) -> Result<()> {
+    let enforce = !linker.base_directories.is_empty() || !linker.bind_paths.is_empty();
+    for (var_name, target_bin) in [
+        ("WixUIBannerBmp", "WixUI_Bmp_Banner"),
+        ("WixUIDialogBmp", "WixUI_Bmp_Dialog"),
+        ("WixUIExclamationIco", "WixUI_Ico_Exclam"),
+        ("WixUIInfoIco", "WixUI_Ico_Info"),
+        ("WixUINewIco", "WixUI_Bmp_New"),
+        ("WixUIUpIco", "WixUI_Bmp_Up"),
     ] {
-        let var_name = names[0];
-        if let Some(bmp_path) = var_map.get(var_name) {
-            if let Some(real_path) = resolve_source_path(linker, bmp_path) {
-                if let Ok(data) = std::fs::read(&real_path) {
-                    for name in names {
-                        drop(db.add_or_merge_record(
-                            "Binary",
-                            Record::with_fields(vec![
-                                FieldValue::String(name.to_string()),
-                                FieldValue::Stream(
-                                    crate::database::tables::types::StringPoolId::new(1),
-                                ),
-                            ]),
-                        ));
-                        linker
-                            .embedded_cabinets
-                            .insert(format!("Binary.{name}"), data.clone());
-                        linker
-                            .embedded_cabinets
-                            .insert(name.to_string(), data.clone());
-                    }
-                }
+        if let Some(asset_path) = var_map.get(var_name) {
+            if let Some(real_path) = resolve_source_path(linker, asset_path) {
+                let data = std::fs::read(&real_path)?;
+                drop(db.add_or_merge_record(
+                    "Binary",
+                    Record::with_fields(vec![
+                        FieldValue::String(target_bin.to_string()),
+                        FieldValue::Stream(crate::database::tables::types::StringPoolId::new(1)),
+                    ]),
+                ));
+                db.embedded_cabinets
+                    .insert(format!("Binary.{target_bin}"), data.clone());
+                linker
+                    .embedded_cabinets
+                    .insert(format!("Binary.{target_bin}"), data);
+            } else if enforce {
+                return Err(MsiError::WixLinker {
+                    message: format!(
+                        "Source file '{asset_path}' for WixVariable '{var_name}' not found"
+                    ),
+                });
             }
         }
     }
-
-    for (idx, icon_var) in [
-        "WixUIExclamationIco",
-        "WixUIInfoIco",
-        "WixUINewIco",
-        "WixUIUpIco",
-    ]
-    .iter()
-    .enumerate()
-    {
-        if let Some(ico_path) = var_map.get(*icon_var) {
-            if let Some(real_path) = resolve_source_path(linker, ico_path) {
-                if let Ok(data) = std::fs::read(&real_path) {
-                    db.add_record(
-                        "Binary",
-                        Record::with_fields(vec![
-                            FieldValue::String((*icon_var).to_string()),
-                            FieldValue::Stream(crate::database::tables::types::StringPoolId::new(
-                                u32::try_from(idx.saturating_add(3)).unwrap_or(u32::MAX),
-                            )),
-                        ]),
-                    );
-                    linker
-                        .embedded_cabinets
-                        .insert((*icon_var).to_string(), data);
-                }
-            }
-        }
-    }
+    Ok(())
 }
 
 /// Binds `WixUILicenseRtf` or `WixUILicenseTxt` into `ScrollableText` controls.
-///
-/// # Arguments
-///
-/// * `linker` - Active [`Linker`] used to locate external `.rtf` or `.txt` license files.
-/// * `db` - Mutable [`LinkedDatabase`] whose `ScrollableText` control `Text` columns are populated.
-/// * `var_map` - Map of resolved `WixVariable` values.
 fn bind_wix_ui_license(
     linker: &Linker,
     db: &mut LinkedDatabase,
     var_map: &HashMap<String, String>,
-) {
+) -> Result<()> {
+    let enforce = !linker.base_directories.is_empty() || !linker.bind_paths.is_empty();
     let (is_txt_var, lic_val) = var_map.get("WixUILicenseRtf").map_or_else(
         || (true, var_map.get("WixUILicenseTxt")),
         |v| (false, Some(v)),
     );
 
     if let Some(lic_val) = lic_val {
-        let rtf_content = if lic_val.starts_with("{\x5crtf1") {
+        let rtf_content = if lic_val.trim_start().starts_with("{\x5crtf") {
             lic_val.clone()
         } else if let Some(real_path) = resolve_source_path(linker, lic_val) {
-            std::fs::read_to_string(&real_path).map_or_else(
-                |_| lic_val.clone(),
-                |content| {
-                    if real_path
-                        .extension()
-                        .is_some_and(|e| e.eq_ignore_ascii_case("rtf"))
-                    {
-                        content
-                    } else {
-                        crate::wix::compiler::convert_text_to_rtf(&content)
-                    }
-                },
-            )
-        } else if is_txt_var {
-            crate::wix::compiler::convert_text_to_rtf(lic_val)
+            let content = std::fs::read_to_string(&real_path)?;
+            if real_path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("rtf"))
+            {
+                content
+            } else {
+                crate::wix::compiler::convert_text_to_rtf(&content)
+            }
+        } else if !is_txt_var
+            && enforce
+            && Path::new(lic_val)
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("rtf") || e.eq_ignore_ascii_case("txt"))
+        {
+            return Err(MsiError::WixLinker {
+                message: format!("License file '{lic_val}' for WixUILicenseRtf not found"),
+            });
         } else {
-            lic_val.clone()
+            crate::wix::compiler::convert_text_to_rtf(lic_val)
         };
 
         if let Some(ctrl_records) = db.tables.get_mut("Control") {
             for r in ctrl_records.iter_mut() {
                 if r.get(2) == Some(&FieldValue::String("ScrollableText".to_string())) {
-                    let should_update = match r.get(9) {
-                        None | Some(FieldValue::Null) => true,
-                        Some(FieldValue::String(s)) => !s.trim().starts_with("{\x5crtf"),
-                        _ => false,
-                    };
+                    let is_wixui_lic = r.get_str(0) == Some("LicenseAgreementDlg")
+                        && r.get_str(1) == Some("LicenseText");
+                    let should_update = is_wixui_lic
+                        || matches!(r.get(9), None | Some(FieldValue::Null))
+                        || matches!(r.get(9), Some(FieldValue::String(s)) if !s.trim().starts_with("{\x5crtf"));
                     if should_update {
                         r.set(9, FieldValue::String(rtf_content.clone()));
                     }
@@ -187,6 +166,7 @@ fn bind_wix_ui_license(
             }
         }
     }
+    Ok(())
 }
 
 /// Resolves external `.rtf` or `.txt` source file paths referenced on `ScrollableText` controls.
@@ -273,6 +253,7 @@ pub(super) fn bind_text_sources(linker: &Linker, db: &mut LinkedDatabase) -> Res
 ///
 /// Returns [`MsiError::Io`] if a resolved binary or icon file cannot be read from disk.
 pub(super) fn bind_binaries(linker: &mut Linker, db: &mut LinkedDatabase) -> Result<()> {
+    let enforce_existence = !linker.base_directories.is_empty() || !linker.bind_paths.is_empty();
     let wix_binaries = db.tables.remove("WixBinary").unwrap_or_default();
     for r in &wix_binaries {
         if let (Some(FieldValue::String(bin_id)), Some(FieldValue::String(src))) =
@@ -289,8 +270,11 @@ pub(super) fn bind_binaries(linker: &mut Linker, db: &mut LinkedDatabase) -> Res
                 ));
                 linker
                     .embedded_cabinets
-                    .insert(format!("Binary.{bin_id}"), bytes.clone());
-                linker.embedded_cabinets.insert(bin_id.clone(), bytes);
+                    .insert(format!("Binary.{bin_id}"), bytes);
+            } else if enforce_existence {
+                return Err(MsiError::WixLinker {
+                    message: format!("Source file '{src}' for Binary '{bin_id}' not found"),
+                });
             }
         }
     }
@@ -303,8 +287,11 @@ pub(super) fn bind_binaries(linker: &mut Linker, db: &mut LinkedDatabase) -> Res
                 let bytes = std::fs::read(&path)?;
                 linker
                     .embedded_cabinets
-                    .insert(format!("Icon.{icon_id}"), bytes.clone());
-                linker.embedded_cabinets.insert(icon_id.clone(), bytes);
+                    .insert(format!("Icon.{icon_id}"), bytes);
+            } else if enforce_existence {
+                return Err(MsiError::WixLinker {
+                    message: format!("Source file '{src}' for Icon '{icon_id}' not found"),
+                });
             }
         }
     }

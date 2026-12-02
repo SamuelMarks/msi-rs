@@ -271,11 +271,11 @@ impl CabinetWriter {
     /// Returns [`MsiError::CabinetCodec`] if block compression fails.
     fn compress_all_folders(&self, block_size: usize) -> Result<Vec<Vec<CfData>>> {
         let mut cf_data_blocks_per_folder = Vec::with_capacity(self.folders.len());
-        let quantum_comp = crate::cab::quantum::QuantumCompressor::default();
 
         for folder in &self.folders {
             let mut cf_data_blocks = Vec::new();
             let mut mszip = MszipCompressor::new();
+            let mut quantum_comp = crate::cab::quantum::QuantumCompressor::default();
             let mut lzx_state = match self.compression_type {
                 CompressionType::Lzx { window_bits } => LzxState::new(window_bits).ok(),
                 CompressionType::None | CompressionType::Mszip | CompressionType::Quantum => None,

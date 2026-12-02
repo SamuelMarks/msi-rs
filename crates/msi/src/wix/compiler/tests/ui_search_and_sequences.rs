@@ -59,7 +59,7 @@ const EXTENDED_PRODUCT_WXS: &str = r#"
         <IniFileSearch Id="IniSearch1" Name="boot.ini" Section="boot loader" Key="timeout" />
         <ComponentSearch Id="CompSearch1" Guid="{55555555-5555-5555-5555-555555555555}" />
         <InstallExecuteSequence>
-            <Custom Action="Set_CONFIG_DIR" Before="CostInitialize" Sequence="800">NOT Installed</Custom>
+            <Custom Action="SetCONFIG_DIR" Before="CostInitialize" Sequence="700">NOT Installed</Custom>
         </InstallExecuteSequence>
         <CustomActionRef Id="CA_Ext" />
         <PatchCreation Id="PC1" />
@@ -177,13 +177,13 @@ fn test_compiler_custom_actions_all_branches() -> Result<()> {
 <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
     <Product Id="{11111111-1111-1111-1111-111111111111}" Name="App" Version="1.0.0" Manufacturer="Acme">
         <CustomAction Id="CA1" BinaryKey="Bin" ExeCommand="--init" Execute="deferred" Return="ignore" Impersonate="no" />
-        <CustomAction Id="CA2" BinaryKey="Bin" Execute="rollback" Return="asyncWait" />
+        <CustomAction Id="CA2" BinaryKey="Bin" DllEntry="RollbackFn" Execute="rollback" Return="asyncWait" />
         <CustomAction Id="CA3" Directory="TARGETDIR" Value="C:\Dir" Execute="commit" Return="asyncNoWait" />
         <CustomAction Id="CA4" Directory="TARGETDIR" ExeCommand="echo 1" Execute="firstSequence" />
         <CustomAction Id="CA5" Script="vbscript" Execute="oncePerProcess">x = 1</CustomAction>
         <CustomAction Id="CA6" Script="jscript">var y = 2;</CustomAction>
         <CustomAction Id="CA7" Error="Fatal err" />
-        <CustomAction Id="CA8" />
+        <CustomAction Id="CA8" Property="CMD_EXE" ExeCommand="/c echo hi" />
     </Product>
 </Wix>
 "#;
@@ -195,6 +195,9 @@ fn test_compiler_custom_actions_all_branches() -> Result<()> {
             .len(),
         8
     );
+
+    let bad_ca_xml = r#"<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi"><Product Id="{11111111-1111-1111-1111-111111111111}" Name="App" Version="1.0.0" Manufacturer="Acme"><CustomAction Id="CA_BAD" /></Product></Wix>"#;
+    crate::check!(compiler.compile(&parser.parse(bad_ca_xml)?).is_err());
     Ok(())
 }
 
@@ -338,9 +341,6 @@ fn test_compiler_groups_sequences_and_helpers() -> Result<()> {
         <ProgressText Action="CustomAction1" Template="[1]" />
         <Error Id="2001" />
         <Error Id="2002">Custom error message</Error>
-        <mockext:TopLevel Target="Everywhere" />
-        <mockext:ValueElem Value="Val1" />
-        <mockext:Empty />
         <Upgrade Id="{11111111-2222-3333-4444-555555555555}">
             <UnknownInUpgrade />
         </Upgrade>

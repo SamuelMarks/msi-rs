@@ -442,33 +442,42 @@ impl MsiDecompiler {
         std::fs::create_dir_all(out_dir)?;
         let mut extracted_paths = Vec::new();
 
-        // 1. Extract embedded cabinets
-        for cab_bytes in package.embedded_cabinets().values() {
+        // 1. Extract embedded cabinets safely beneath out_dir
+        for (cab_name, cab_bytes) in package.embedded_cabinets() {
+            if cab_name.starts_with("Binary.") || cab_name.starts_with("Icon.") {
+                continue;
+            }
             let reader = crate::cab::reader::CabinetReader::new(cab_bytes)?;
-            for cf_file in reader.files() {
-                let file_payload = reader.extract_file(&cf_file.filename)?;
-                let file_path = out_dir.join(&cf_file.filename);
-                let parent = file_path.parent().unwrap_or(out_dir);
-                drop(std::fs::create_dir_all(parent));
-                drop(std::fs::write(&file_path, file_payload));
+            for (safe_path, file_payload) in reader.extract_all()? {
+                let file_path = safe_path.write_under(out_dir, &file_payload)?;
                 extracted_paths.push(file_path);
             }
         }
 
-        // 2. Export Binary table streams
+        // 2. Export Binary table streams safely beneath out_dir
         for rec in package.database().get_records("Binary") {
             if let Some(FieldValue::String(name)) = rec.get(0) {
-                let out_path = out_dir.join(format!("{name}.bin"));
-                drop(std::fs::write(&out_path, b""));
+                let safe_bin = crate::cab::SafeRelativePath::parse(&format!("{name}.bin"))?;
+                let payload = package
+                    .embedded_cabinets()
+                    .get(&format!("Binary.{name}"))
+                    .or_else(|| package.embedded_cabinets().get(name))
+                    .map_or(&[][..], Vec::as_slice);
+                let out_path = safe_bin.write_under(out_dir, payload)?;
                 extracted_paths.push(out_path);
             }
         }
 
-        // 3. Export Icon table streams
+        // 3. Export Icon table streams safely beneath out_dir
         for rec in package.database().get_records("Icon") {
             if let Some(FieldValue::String(name)) = rec.get(0) {
-                let out_path = out_dir.join(format!("{name}.ico"));
-                drop(std::fs::write(&out_path, b""));
+                let safe_ico = crate::cab::SafeRelativePath::parse(&format!("{name}.ico"))?;
+                let payload = package
+                    .embedded_cabinets()
+                    .get(&format!("Icon.{name}"))
+                    .or_else(|| package.embedded_cabinets().get(name))
+                    .map_or(&[][..], Vec::as_slice);
+                let out_path = safe_ico.write_under(out_dir, payload)?;
                 extracted_paths.push(out_path);
             }
         }
@@ -887,7 +896,9 @@ mod tests {
                 FieldValue::Null,
                 FieldValue::Null,
                 FieldValue::Null,
+                FieldValue::Null,
                 FieldValue::String("MainComponent".to_string()),
+                FieldValue::Null,
             ]),
         );
         db.add_record(
@@ -1012,6 +1023,15 @@ mod tests {
         );
         let temp_dir = std::env::temp_dir().join(format!("parity_neg_{}", std::process::id()));
         assert!(decompiler.extract_assets(&bad_pkg, &temp_dir).is_err());
+        let mut icon_pkg =
+            crate::package::Package::from_database(sample_database(), HashMap::new());
+        icon_pkg
+            .embedded_cabinets_mut()
+            .insert("Binary.TestBin".to_string(), vec![1, 2]);
+        icon_pkg
+            .embedded_cabinets_mut()
+            .insert("Icon.AppIcon.ico".to_string(), vec![3, 4]);
+        assert!(decompiler.extract_assets(&icon_pkg, &temp_dir).is_ok());
         drop(std::fs::remove_dir_all(&temp_dir));
 
         // Test decompile_package and 64-bit Component + RegLocator Win64="yes" roundtrip

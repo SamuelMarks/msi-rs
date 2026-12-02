@@ -20,8 +20,11 @@ pub const TCOMP_MASK_TYPE: u16 = 0x000F;
 /// Bit shift for extracting LZX window bits.
 pub const TCOMP_SHIFT_WINDOW: u16 = 8;
 
-/// Mask for extracting LZX window bits (15..=21).
+/// Mask for extracting LZX/Quantum window bits.
 pub const TCOMP_MASK_WINDOW: u16 = 0x1F00;
+
+/// Default spec-compliant `typeCompress` word for Quantum (`type = 2`, `level = 7`, `window_bits = 15`).
+pub const TCOMP_QUANTUM_DEFAULT: u16 = TCOMP_TYPE_QUANTUM | (7 << 4) | (15 << TCOMP_SHIFT_WINDOW);
 
 /// Compression algorithm and parameters for a Cabinet folder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, derive_more::Display)]
@@ -63,7 +66,15 @@ impl CompressionType {
         match type_mask {
             TCOMP_TYPE_NONE => Ok(Self::None),
             TCOMP_TYPE_MSZIP => Ok(Self::Mszip),
-            TCOMP_TYPE_QUANTUM => Ok(Self::Quantum),
+            TCOMP_TYPE_QUANTUM => {
+                let window = ((raw & TCOMP_MASK_WINDOW) >> TCOMP_SHIFT_WINDOW) as u8;
+                if window != 0 && !(10..=21).contains(&window) {
+                    return Err(MsiError::InvalidCabData {
+                        reason: format!("invalid Quantum window bits: {window} (must be 10..=21)"),
+                    });
+                }
+                Ok(Self::Quantum)
+            }
             TCOMP_TYPE_LZX => {
                 let window = ((raw & TCOMP_MASK_WINDOW) >> TCOMP_SHIFT_WINDOW) as u8;
                 if !(15..=21).contains(&window) {
@@ -91,7 +102,7 @@ impl CompressionType {
         match self {
             Self::None => TCOMP_TYPE_NONE,
             Self::Mszip => TCOMP_TYPE_MSZIP,
-            Self::Quantum => TCOMP_TYPE_QUANTUM,
+            Self::Quantum => TCOMP_QUANTUM_DEFAULT,
             Self::Lzx { window_bits } => {
                 TCOMP_TYPE_LZX | ((window_bits as u16) << TCOMP_SHIFT_WINDOW)
             }
@@ -230,8 +241,16 @@ mod tests {
             CompressionType::from_u16(TCOMP_TYPE_QUANTUM),
             Ok(CompressionType::Quantum)
         );
-        assert_eq!(CompressionType::Quantum.to_u16(), TCOMP_TYPE_QUANTUM);
+        assert_eq!(
+            CompressionType::from_u16(TCOMP_QUANTUM_DEFAULT),
+            Ok(CompressionType::Quantum)
+        );
+        assert_eq!(CompressionType::Quantum.to_u16(), TCOMP_QUANTUM_DEFAULT);
         assert_eq!(CompressionType::Quantum.to_string(), "Quantum");
+        assert!(CompressionType::from_u16(TCOMP_TYPE_QUANTUM | (9 << TCOMP_SHIFT_WINDOW)).is_err());
+        assert!(
+            CompressionType::from_u16(TCOMP_TYPE_QUANTUM | (22 << TCOMP_SHIFT_WINDOW)).is_err()
+        );
 
         // LZX with 15..=21 bits
         for window in 15..=21 {

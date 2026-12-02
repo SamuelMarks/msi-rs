@@ -7,7 +7,7 @@
 mod binary_inspect;
 mod cabinet_packer;
 mod media_layout;
-mod section_merger;
+pub(crate) mod section_merger;
 mod summary_binder;
 mod symbol_resolver;
 
@@ -60,6 +60,8 @@ pub struct Linker {
     pub(super) base_directories: Vec<PathBuf>,
     /// Named bind path mappings (`-bd Id=Path`).
     pub(super) bind_paths: HashMap<String, PathBuf>,
+    /// Binder `WixVariable` overrides supplied via `-d Name=Value`.
+    pub(super) wix_variables: HashMap<String, String>,
     /// Diagnostic and ICE suppression switches.
     diagnostics: LinkerDiagnosticFlags,
     /// Specific ICE validation rules to exclusively run (`-ice:<ICE>`).
@@ -106,7 +108,10 @@ impl Linker {
     /// Default [`Linker`] instance with no input objects or extensions.
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            extension_registry: ExtensionRegistry::with_builtin_extensions(),
+            ..Self::default()
+        }
     }
 
     /// Creates a new [`Linker`] configured with `registry`.
@@ -163,6 +168,16 @@ impl Linker {
     /// * `dir` - Filesystem directory bound to `id`.
     pub fn add_bind_path(&mut self, id: impl Into<String>, dir: impl Into<PathBuf>) {
         self.bind_paths.insert(id.into(), dir.into());
+    }
+
+    /// Sets or overrides a `WiX` binder variable (`-d Name=Value`, such as `WixUILicenseRtf`).
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - Binder variable identifier (`!(wix.Name)` or `WixUI*` asset variable).
+    /// * `value` - Replacement value or file path.
+    pub fn set_wix_variable(&mut self, name: impl Into<String>, value: impl Into<String>) {
+        self.wix_variables.insert(name.into(), value.into());
     }
 
     /// Sets whether to suppress all ICE validation rules (`-sval`).
@@ -309,19 +324,25 @@ impl Linker {
         let mut db = section_merger::merge_active_sections(self, &active_sections)?;
         symbol_resolver::resolve_component_groups(&mut db)?;
         section_merger::resolve_standard_directories(&mut db);
+        section_merger::ingest_referenced_ui(&active_sections, &mut db);
+        section_merger::wire_dialog_tab_orders(&mut db);
+        section_merger::finalize_property_lists(&mut db);
         section_merger::sequence_standard_actions(&mut db);
         symbol_resolver::solve_relative_sequences(&mut db)?;
         section_merger::expand_localization_tokens(self, &mut db)?;
-        section_merger::ingest_referenced_ui(&active_sections, &mut db);
-        summary_binder::resolve_wix_variables(self, &mut db);
+        summary_binder::resolve_wix_variables(self, &mut db)?;
         summary_binder::bind_text_sources(self, &mut db)?;
         section_merger::ensure_default_text_styles(&mut db);
         summary_binder::bind_binaries(self, &mut db)?;
         summary_binder::validate_embedded_chainers(&db)?;
         cabinet_packer::bind_files_and_pack_cabinets(self, &mut db)?;
         media_layout::layout_media_and_files(&mut db);
+        drop(db.tables.remove("WixMediaCompression"));
+        drop(db.tables.remove("WixExternalMedia"));
+        drop(db.tables.remove("_WixMediaTemplateSplit"));
 
         let bound_pe_arch = db.tables.remove("_BoundFilePeArch");
+        section_merger::normalize_custom_action_schema(&mut db);
         section_merger::generate_validation_table(&mut db);
         if let Some(recs) = bound_pe_arch {
             db.tables.insert("_BoundFilePeArch".to_string(), recs);
@@ -512,8 +533,8 @@ impl Linker {
     ///
     /// * `db` - Mutable [`LinkedDatabase`] to update.
     #[cfg(test)]
-    pub(super) fn resolve_wix_variables(&mut self, db: &mut LinkedDatabase) {
-        summary_binder::resolve_wix_variables(self, db);
+    pub(super) fn resolve_wix_variables(&mut self, db: &mut LinkedDatabase) -> Result<()> {
+        summary_binder::resolve_wix_variables(self, db)
     }
 
     /// Resolves `ScrollableText` `.rtf`/`.txt` source file references (unit-test helper).

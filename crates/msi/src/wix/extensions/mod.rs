@@ -230,6 +230,224 @@ impl ExtensionRegistry {
     }
 }
 
+/// Exported MSI custom action entry points populated in synthesized extension PE DLLs.
+const STUB_DLL_EXPORTS: &[&str] = &[
+    "CAQuietExec",
+    "CAQuietExec64",
+    "WixExecFirewallExceptionsInstall",
+    "WixExecFirewallExceptionsRollback",
+    "WixExecFirewallExceptionsUninstall",
+    "WixQuietExec",
+    "WixQuietExec64",
+    "WixSchedFirewallExceptionsInstall",
+    "WixSchedFirewallExceptionsUninstall",
+    "WixUtilExecUsers",
+];
+
+/// Writes the `.text` code stubs and `IMAGE_EXPORT_DIRECTORY` into `pe[0x200..0x400]`, returning export directory byte size.
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "Bounded 1024-byte PE buffer offsets and export counts fit within u16 and u32"
+)]
+fn write_stub_pe_text_and_exports(pe: &mut [u8], machine: u16) -> u32 {
+    let (dll_main, ca_entry): ([u8; 8], [u8; 8]) = if machine == 0x014C {
+        (
+            [0xB8, 0x01, 0x00, 0x00, 0x00, 0xC2, 0x0C, 0x00],
+            [0x31, 0xC0, 0xC2, 0x04, 0x00, 0x90, 0x90, 0x90],
+        )
+    } else if machine == 0xAA64 {
+        (
+            [0x20, 0x00, 0x80, 0x52, 0xC0, 0x03, 0x5F, 0xD6],
+            [0x00, 0x00, 0x80, 0x52, 0xC0, 0x03, 0x5F, 0xD6],
+        )
+    } else {
+        (
+            [0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3, 0x90, 0x90],
+            [0x31, 0xC0, 0xC3, 0x90, 0x90, 0x90, 0x90, 0x90],
+        )
+    };
+    crate::error::slice_copy(pe, 0x200..0x208, &dll_main);
+    crate::error::slice_copy(pe, 0x210..0x218, &ca_entry);
+
+    let count = STUB_DLL_EXPORTS.len();
+    let funcs_off = 0x248_usize;
+    let names_off = funcs_off.saturating_add(count.saturating_mul(4));
+    let ords_off = names_off.saturating_add(count.saturating_mul(4));
+    let mut str_off = ords_off.saturating_add(count.saturating_mul(2));
+
+    let dll_name = b"wixca.dll\0";
+    let dll_name_rva = (str_off.saturating_sub(0x200).saturating_add(0x1000)) as u32;
+    crate::error::slice_copy(
+        pe,
+        str_off..str_off.saturating_add(dll_name.len()),
+        dll_name,
+    );
+    str_off = str_off.saturating_add(dll_name.len());
+
+    crate::error::slice_copy(pe, 0x22C..0x230, &dll_name_rva.to_le_bytes());
+    crate::error::slice_copy(pe, 0x230..0x234, &1_u32.to_le_bytes());
+    crate::error::slice_copy(pe, 0x234..0x238, &(count as u32).to_le_bytes());
+    crate::error::slice_copy(pe, 0x238..0x23C, &(count as u32).to_le_bytes());
+    crate::error::slice_copy(
+        pe,
+        0x23C..0x240,
+        &((funcs_off.saturating_sub(0x200).saturating_add(0x1000)) as u32).to_le_bytes(),
+    );
+    crate::error::slice_copy(
+        pe,
+        0x240..0x244,
+        &((names_off.saturating_sub(0x200).saturating_add(0x1000)) as u32).to_le_bytes(),
+    );
+    crate::error::slice_copy(
+        pe,
+        0x244..0x248,
+        &((ords_off.saturating_sub(0x200).saturating_add(0x1000)) as u32).to_le_bytes(),
+    );
+
+    for (idx, &sym) in STUB_DLL_EXPORTS.iter().enumerate() {
+        let f_pos = funcs_off.saturating_add(idx.saturating_mul(4));
+        let n_pos = names_off.saturating_add(idx.saturating_mul(4));
+        let o_pos = ords_off.saturating_add(idx.saturating_mul(2));
+        let name_rva = (str_off.saturating_sub(0x200).saturating_add(0x1000)) as u32;
+        crate::error::slice_copy(
+            pe,
+            f_pos..f_pos.saturating_add(4),
+            &0x1010_u32.to_le_bytes(),
+        );
+        crate::error::slice_copy(pe, n_pos..n_pos.saturating_add(4), &name_rva.to_le_bytes());
+        crate::error::slice_copy(
+            pe,
+            o_pos..o_pos.saturating_add(2),
+            &(idx as u16).to_le_bytes(),
+        );
+        crate::error::slice_copy(
+            pe,
+            str_off..str_off.saturating_add(sym.len()),
+            sym.as_bytes(),
+        );
+        str_off = str_off.saturating_add(sym.len()).saturating_add(1);
+    }
+
+    str_off.saturating_sub(0x220) as u32
+}
+
+/// Synthesizes a minimal valid 1024-byte loadable Win32 PE DLL (`MZ` + `PE\0\0` with `DllMain` and export directory)
+/// for a specific COFF `Machine` code (`0x014C` x86, `0x8664` x64, `0xAA64` ARM64).
+///
+/// # Arguments
+///
+/// * `machine` - COFF `IMAGE_FILE_HEADER.Machine` identifier.
+///
+/// # Returns
+///
+/// A 1024-byte vector containing a valid loadable PE DLL image for `machine`.
+#[must_use]
+pub fn minimal_stub_pe_dll_for_machine(machine: u16) -> Vec<u8> {
+    let is_pe32_plus = machine != 0x014C;
+    let opt_hdr_size: u16 = if is_pe32_plus { 0x00F0 } else { 0x00E0 };
+    let file_chars: u16 = if is_pe32_plus { 0x2022 } else { 0x2102 };
+    let opt_magic: u16 = if is_pe32_plus { 0x020B } else { 0x010B };
+    let mut pe = vec![0_u8; 1024];
+
+    let export_size = write_stub_pe_text_and_exports(&mut pe, machine);
+
+    crate::error::slice_set(&mut pe, 0, b'M');
+    crate::error::slice_set(&mut pe, 1, b'Z');
+    crate::error::slice_copy(&mut pe, 0x3C..0x40, &0x80_u32.to_le_bytes());
+    crate::error::slice_copy(&mut pe, 0x80..0x84, b"PE\0\0");
+    crate::error::slice_copy(&mut pe, 0x84..0x86, &machine.to_le_bytes());
+    crate::error::slice_copy(&mut pe, 0x86..0x88, &1_u16.to_le_bytes());
+    crate::error::slice_copy(&mut pe, 0x94..0x96, &opt_hdr_size.to_le_bytes());
+    crate::error::slice_copy(&mut pe, 0x96..0x98, &file_chars.to_le_bytes());
+    crate::error::slice_copy(&mut pe, 0x98..0x9A, &opt_magic.to_le_bytes());
+    crate::error::slice_set(&mut pe, 0x9A, 14);
+    crate::error::slice_copy(&mut pe, 0x9C..0xA0, &0x0200_u32.to_le_bytes());
+    crate::error::slice_copy(&mut pe, 0xA8..0xAC, &0x1000_u32.to_le_bytes());
+    crate::error::slice_copy(&mut pe, 0xAC..0xB0, &0x1000_u32.to_le_bytes());
+    if is_pe32_plus {
+        crate::error::slice_copy(
+            &mut pe,
+            0xB0..0xB8,
+            &0x0000_0001_8000_0000_u64.to_le_bytes(),
+        );
+    } else {
+        crate::error::slice_copy(&mut pe, 0xB0..0xB4, &0x1000_u32.to_le_bytes());
+        crate::error::slice_copy(&mut pe, 0xB4..0xB8, &0x1000_0000_u32.to_le_bytes());
+    }
+    crate::error::slice_copy(&mut pe, 0xB8..0xBC, &0x1000_u32.to_le_bytes());
+    crate::error::slice_copy(&mut pe, 0xBC..0xC0, &0x0200_u32.to_le_bytes());
+    crate::error::slice_copy(&mut pe, 0xC0..0xC2, &6_u16.to_le_bytes());
+    crate::error::slice_copy(&mut pe, 0xC8..0xCA, &6_u16.to_le_bytes());
+    crate::error::slice_copy(&mut pe, 0xD0..0xD4, &0x2000_u32.to_le_bytes());
+    crate::error::slice_copy(&mut pe, 0xD4..0xD8, &0x0200_u32.to_le_bytes());
+    crate::error::slice_copy(&mut pe, 0xDC..0xDE, &2_u16.to_le_bytes());
+
+    let (num_rva_off, sec_hdr_off) = if is_pe32_plus {
+        (0x104_usize, 0x188_usize)
+    } else {
+        (0xF4_usize, 0x178_usize)
+    };
+    crate::error::slice_copy(
+        &mut pe,
+        num_rva_off..num_rva_off.saturating_add(4),
+        &16_u32.to_le_bytes(),
+    );
+    crate::error::slice_copy(
+        &mut pe,
+        num_rva_off.saturating_add(4)..num_rva_off.saturating_add(8),
+        &0x1020_u32.to_le_bytes(),
+    );
+    crate::error::slice_copy(
+        &mut pe,
+        num_rva_off.saturating_add(8)..num_rva_off.saturating_add(12),
+        &export_size.to_le_bytes(),
+    );
+
+    crate::error::slice_copy(
+        &mut pe,
+        sec_hdr_off..sec_hdr_off.saturating_add(8),
+        b".text\0\0\0",
+    );
+    crate::error::slice_copy(
+        &mut pe,
+        sec_hdr_off.saturating_add(8)..sec_hdr_off.saturating_add(12),
+        &0x0200_u32.to_le_bytes(),
+    );
+    crate::error::slice_copy(
+        &mut pe,
+        sec_hdr_off.saturating_add(12)..sec_hdr_off.saturating_add(16),
+        &0x1000_u32.to_le_bytes(),
+    );
+    crate::error::slice_copy(
+        &mut pe,
+        sec_hdr_off.saturating_add(16)..sec_hdr_off.saturating_add(20),
+        &0x0200_u32.to_le_bytes(),
+    );
+    crate::error::slice_copy(
+        &mut pe,
+        sec_hdr_off.saturating_add(20)..sec_hdr_off.saturating_add(24),
+        &0x0200_u32.to_le_bytes(),
+    );
+    crate::error::slice_copy(
+        &mut pe,
+        sec_hdr_off.saturating_add(36)..sec_hdr_off.saturating_add(40),
+        &0x6000_0020_u32.to_le_bytes(),
+    );
+    pe
+}
+
+/// Synthesizes a minimal valid 1024-byte loadable x64 Win32 PE DLL (`MZ` + `PE\0\0` with `DllMain` and export directory).
+///
+/// Used when embedding synthetic extension custom action binaries (`WixFirewallCA`, `WixUtilCA`, `Wix4UtilCA_*`).
+///
+/// # Returns
+///
+/// A 1024-byte vector containing a valid loadable x64 PE DLL image.
+#[must_use]
+pub fn minimal_stub_pe_dll() -> Vec<u8> {
+    minimal_stub_pe_dll_for_machine(0x8664)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -76,6 +76,7 @@ pub(crate) fn maybe_inject_default_ui(extensions: &[String], db: &mut LinkedData
             None,
             None,
         ));
+        crate::wix::linker::section_merger::generate_validation_table(db);
     }
 }
 

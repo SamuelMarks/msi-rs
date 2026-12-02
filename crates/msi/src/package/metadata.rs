@@ -270,12 +270,39 @@ pub(crate) fn resolve_loaded_metadata(
     PackageMetadata::new(product_name, manufacturer, version, product_code)
 }
 
+/// Computes `(unix_nanos, windows_filetime_100ns)` from [`std::time::SystemTime::now`].
+///
+/// # Returns
+///
+/// Tuple `(nanos_since_unix_epoch, ticks_100ns_since_1601)`.
+fn current_windows_filetime_and_nanos() -> (u128, u64) {
+    let now_dur = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let filetime_100ns = now_dur
+        .as_secs()
+        .saturating_add(11_644_473_600)
+        .saturating_mul(10_000_000)
+        .saturating_add(u64::from(now_dur.subsec_nanos() / 100));
+    (now_dur.as_nanos(), filetime_100ns)
+}
+
 /// Synthesizes [`PackageMetadata`] and [`SummaryInfo`] from a linked [`Database`] and cabinet map.
+///
+/// # Arguments
+///
+/// * `database` - Source [`Database`] whose `Property` and `Media` tables are inspected.
+/// * `embedded_cabinets` - Map of embedded cabinet/stream names to byte buffers.
+///
+/// # Returns
+///
+/// Synthesized `(PackageMetadata, SummaryInfo)` pair.
 pub(crate) fn synthesize_from_database(
     database: &Database,
     embedded_cabinets: &HashMap<String, Vec<u8>>,
 ) -> (PackageMetadata, SummaryInfo) {
     let find_prop = |name: &str| database.get_property_value(name).map(str::to_owned);
+    let (timestamp, filetime_100ns) = current_windows_filetime_and_nanos();
 
     let product_name = find_prop("ProductName").unwrap_or_else(|| "WiX Application".to_string());
     let manufacturer = find_prop("Manufacturer").unwrap_or_else(|| "WiX Author".to_string());
@@ -286,7 +313,10 @@ pub(crate) fn synthesize_from_database(
         .unwrap_or_else(|| ProductVersion::new(1, 0, 0));
 
     let product_code = if raw_product_code == "*" || raw_product_code == "?" {
-        let seed = format!("{product_name}_{manufacturer}_{version}");
+        let seed = format!(
+            "{product_name}_{manufacturer}_{version}_{timestamp}_{}",
+            std::process::id()
+        );
         ComponentGuid::generate_deterministic("ProductCode", &seed).to_string()
     } else {
         raw_product_code
@@ -329,10 +359,6 @@ pub(crate) fn synthesize_from_database(
             |iv| iv.max(arch.min_installer_version()),
         );
 
-    let timestamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
     let package_code_seed = format!("{timestamp}-{}-{product_code}", std::process::id());
     let package_code = ComponentGuid::generate_deterministic("packagecode", &package_code_seed)
         .to_string()
@@ -358,17 +384,27 @@ pub(crate) fn synthesize_from_database(
         .and_then(|cp| cp.parse::<u16>().ok())
         .unwrap_or(CODEPAGE_ANSI_1252);
 
+    let subject = find_prop("ProductDescription").unwrap_or_else(|| product_name.clone());
+    let comments = Some(find_prop("ProductComments").unwrap_or_else(|| {
+        format!("This installer database contains the logic and data required to install {product_name}.")
+    }));
+    let keywords = Some(find_prop("ProductKeywords").unwrap_or_else(|| "Installer".to_string()));
+
     let summary_info = SummaryInfo {
         codepage: Some(codepage),
         title: Some("Installation Database".to_string()),
-        subject: Some(product_name),
+        subject: Some(subject),
         author: Some(manufacturer),
         rev_number: Some(package_code),
         template: Some(template_str),
-        comments: find_prop("ProductComments"),
-        keywords: find_prop("ProductKeywords"),
+        comments,
+        keywords,
+        create_time: Some(filetime_100ns),
+        last_save_time: Some(filetime_100ns),
         page_count: Some(page_count),
         word_count: Some(word_count),
+        app_name: Some(format!("msi-rs {}", env!("CARGO_PKG_VERSION"))),
+        security: Some(2),
         ..SummaryInfo::default()
     };
 

@@ -727,6 +727,22 @@ pub fn error_schema() -> TableSchema {
         )
 }
 
+/// Creates official schema for `UIText` table.
+///
+/// # Returns
+///
+/// [`TableSchema`] for `UIText`.
+#[must_use]
+pub fn ui_text_schema() -> TableSchema {
+    TableSchema::new("UIText")
+        .with_column(ColumnDef::new("Key", DataType::String { max_len: 72 }).primary_key())
+        .with_column(
+            ColumnDef::new("Text", DataType::String { max_len: 255 })
+                .nullable()
+                .localizable(),
+        )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -832,6 +848,7 @@ mod tests {
         assert_eq!(bb_control_schema().name, "BBControl");
         assert_eq!(action_text_schema().name, "ActionText");
         assert_eq!(error_schema().name, "Error");
+        assert_eq!(ui_text_schema().name, "UIText");
     }
 
     /// Verifies `ControlRow` construction, builders, record round-trip, fallbacks, and error paths.

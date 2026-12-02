@@ -46,6 +46,55 @@ pub(super) fn compile_registry_key(
     compiler.compile_element_tree(child, parent_id, section, tables, section_arch)
 }
 
+/// Formats a `<RegistryValue>` value according to Microsoft's MSI `Registry.Value` type prefix rules.
+fn format_registry_value(child: &XmlNode) -> Option<String> {
+    let reg_type = child.attribute("Type").unwrap_or("string");
+    let raw_val = child
+        .attribute("Value")
+        .or_else(|| (!child.text.is_empty()).then_some(child.text.as_str()));
+
+    if reg_type.eq_ignore_ascii_case("multiString") {
+        let mut parts: Vec<&str> = child
+            .children
+            .iter()
+            .filter(|c| c.tag == "MultiStringValue")
+            .map(|c| c.text.as_str())
+            .collect();
+        if parts.is_empty() {
+            if let Some(v) = raw_val {
+                parts.push(v);
+            }
+        }
+        let joined = parts.join("[~]");
+        return Some(match child.attribute("Action") {
+            Some(a) if a.eq_ignore_ascii_case("append") => format!("[~]{joined}"),
+            Some(a) if a.eq_ignore_ascii_case("prepend") => format!("{joined}[~]"),
+            _ => {
+                if joined.is_empty() {
+                    "[~]".to_string()
+                } else if joined.contains("[~]") {
+                    joined
+                } else {
+                    format!("[~]{joined}[~]")
+                }
+            }
+        });
+    }
+
+    let val = raw_val?;
+    if reg_type.eq_ignore_ascii_case("expandable") {
+        Some(format!("#%{val}"))
+    } else if reg_type.eq_ignore_ascii_case("integer") {
+        Some(format!("#{val}"))
+    } else if reg_type.eq_ignore_ascii_case("binary") {
+        Some(format!("#x{val}"))
+    } else if val.starts_with('#') {
+        Some(format!("#{val}"))
+    } else {
+        Some(val.to_string())
+    }
+}
+
 /// Compiles a `<RegistryValue>` element into `Registry` table.
 ///
 /// # Arguments
@@ -76,7 +125,7 @@ pub(super) fn compile_registry_value(
         .or(inherited_key)
         .unwrap_or(r"Software\Product");
     let name = child.attribute("Name").map(ToString::to_string);
-    let value = child.attribute("Value").map(ToString::to_string);
+    let value = format_registry_value(child);
 
     let reg_id = child.attribute("Id").map_or_else(
         || {
@@ -92,6 +141,19 @@ pub(super) fn compile_registry_value(
         },
         ToString::to_string,
     );
+
+    if child
+        .attribute("KeyPath")
+        .is_some_and(|v| v.eq_ignore_ascii_case("yes"))
+    {
+        tables
+            .entry("_WixComponentRegistryKeyPath".to_string())
+            .or_insert_with(|| IntermediateTable::new("_WixComponentRegistryKeyPath"))
+            .push_record(Record::with_fields(vec![
+                FieldValue::String(comp_name.to_string()),
+                FieldValue::String(reg_id.clone()),
+            ]));
+    }
 
     section.add_symbol(Symbol::new("Registry", &reg_id));
     section.add_reference(Reference::new("Component", comp_name));
@@ -523,16 +585,22 @@ pub(super) fn compile_environment(
     );
 
     let mut prefix = String::new();
+    match child.attribute("Action") {
+        Some("create") => prefix.push('+'),
+        Some("remove") => prefix.push('!'),
+        _ => prefix.push('='),
+    }
+    if !child
+        .attribute("Permanent")
+        .is_some_and(|s| s.eq_ignore_ascii_case("yes"))
+    {
+        prefix.push('-');
+    }
     if child
         .attribute("System")
         .is_some_and(|s| s.eq_ignore_ascii_case("yes"))
     {
         prefix.push('*');
-    }
-    match child.attribute("Action") {
-        Some("create") => prefix.push('+'),
-        Some("remove") => prefix.push('-'),
-        _ => prefix.push('='),
     }
     let formatted_name = format!("{prefix}{raw_name}");
 

@@ -5,7 +5,7 @@
 use crate::error::{MsiError, Result};
 use std::fmt;
 
-/// Normalizes a GUID string by wrapping raw 36-character UUIDs with curly braces.
+/// Normalizes a GUID string by wrapping raw 36-character UUIDs with curly braces and uppercasing hex digits.
 ///
 /// # Arguments
 ///
@@ -13,12 +13,12 @@ use std::fmt;
 ///
 /// # Returns
 ///
-/// Brace-enclosed GUID string when `s` is a bare 36-character UUID, or `s` unchanged.
+/// Uppercase brace-enclosed GUID string when `s` is a bare 36-character UUID, or `s` uppercased.
 fn normalize_guid(s: &str) -> String {
     if s.len() == 36 && !s.starts_with('{') && !s.ends_with('}') {
-        format!("{{{s}}}")
+        format!("{{{}}}", s.to_ascii_uppercase())
     } else {
-        s.to_string()
+        s.to_ascii_uppercase()
     }
 }
 
@@ -300,6 +300,62 @@ impl ComponentGuid {
     #[must_use]
     pub fn generate_deterministic(namespace_seed: &str, name: &str) -> Self {
         Self::generate(namespace_seed, name)
+    }
+
+    /// Generates a unique random RFC-4122 v4 UUID (`{XXXXXXXX-XXXX-4XXX-YXXX-XXXXXXXXXXXX}`).
+    ///
+    /// Combines OS-seeded [`std::collections::hash_map::RandomState`] entropy, wall-clock
+    /// nanoseconds, process ID, and a monotonic atomic counter whitened with SHA-1 so
+    /// back-to-back invocations in the same nanosecond are guaranteed unique.
+    ///
+    /// # Returns
+    ///
+    /// Freshly generated v4 [`ComponentGuid`].
+    #[must_use]
+    pub fn generate_v4() -> Self {
+        use std::collections::hash_map::RandomState;
+        use std::hash::{BuildHasher, Hasher};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        /// Monotonic per-process counter preventing collisions across simultaneous calls.
+        static V4_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+        let seq = V4_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let mut hasher_a = RandomState::new().build_hasher();
+        hasher_a.write_u64(seq);
+        hasher_a.write_u128(nanos);
+        let rand_a = hasher_a.finish();
+
+        let mut hasher_b = RandomState::new().build_hasher();
+        hasher_b.write_u32(std::process::id());
+        hasher_b.write_u64(rand_a);
+        let rand_b = hasher_b.finish();
+
+        let mut entropy = Vec::with_capacity(40);
+        entropy.extend_from_slice(&rand_a.to_le_bytes());
+        entropy.extend_from_slice(&rand_b.to_le_bytes());
+        entropy.extend_from_slice(&nanos.to_le_bytes());
+        entropy.extend_from_slice(&seq.to_le_bytes());
+
+        let mut digest = compute_sha1(&entropy);
+        // RFC 4122 version 4 (random): set top 4 bits of octet 6 to 0100 (4)
+        digest[6] = (digest[6] & 0x0F) | 0x40;
+        // RFC 4122 variant: set top 2 bits of octet 8 to 10
+        digest[8] = (digest[8] & 0x3F) | 0x80;
+
+        let formatted = format!(
+            "{{{:02X}{:02X}{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}}}",
+            digest[0], digest[1], digest[2], digest[3],
+            digest[4], digest[5],
+            digest[6], digest[7],
+            digest[8], digest[9],
+            digest[10], digest[11], digest[12], digest[13], digest[14], digest[15]
+        );
+        Self(formatted)
     }
 
     /// Returns the string slice of this GUID.

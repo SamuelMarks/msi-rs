@@ -821,14 +821,14 @@ impl FileHashRow {
     }
 }
 
-/// Creates the official MSI SDK schema for the `FileHash` table.
+/// Creates the official MSI SDK schema for the `MsiFileHash` table.
 ///
 /// # Returns
 ///
-/// [`TableSchema`] for `FileHash`.
+/// [`TableSchema`] for `MsiFileHash`.
 #[must_use]
 pub fn file_hash_schema() -> TableSchema {
-    TableSchema::new("FileHash")
+    TableSchema::new("MsiFileHash")
         .with_column(ColumnDef::new("File_", DataType::String { max_len: 72 }).primary_key())
         .with_column(ColumnDef::new("Options", DataType::Short))
         .with_column(ColumnDef::new("HashPart1", DataType::Long))
@@ -2295,7 +2295,7 @@ mod tests {
     #[test]
     fn test_file_hash_row_roundtrip() {
         let schema = file_hash_schema();
-        assert_eq!(schema.name, "FileHash");
+        assert_eq!(schema.name, "MsiFileHash");
 
         let rec = Record::with_fields(vec![
             FieldValue::String("file_1".to_string()),

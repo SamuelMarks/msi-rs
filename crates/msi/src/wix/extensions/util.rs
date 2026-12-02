@@ -13,6 +13,12 @@ use std::collections::HashMap;
 /// Namespace URI for `WiX` v3 Util Extension.
 pub const WIX_UTIL_EXTENSION_NAMESPACE_V3: &str = "http://schemas.microsoft.com/wix/UtilExtension";
 
+/// Namespace URI for `WiX` v4 Util Extension.
+pub const WIX_UTIL_EXTENSION_NAMESPACE_V4: &str = "http://wixtoolset.org/schemas/v4/wxs/util";
+
+/// Namespace URI for `WiX` v5 Util Extension.
+pub const WIX_UTIL_EXTENSION_NAMESPACE_V5: &str = "http://wixtoolset.org/schemas/v5/wxs/util";
+
 /// Backend implementation for `WixUtilExtension`.
 #[derive(Debug, Default)]
 pub struct UtilExtension;
@@ -271,6 +277,115 @@ impl UtilExtension {
 
         Ok(())
     }
+
+    /// Compiles a `<util:EventSource>` element into standard Windows `EventLog` `Registry` rows.
+    ///
+    /// # Arguments
+    ///
+    /// * `node` - `<util:EventSource>` [`XmlNode`].
+    /// * `parent_id` - Enclosing component identifier, if any.
+    /// * `section` - Active [`IntermediateSection`].
+    /// * `tables` - Mutable intermediate table map.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` when `EventLog` `Registry` rows are emitted.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MsiError::WixCompiler`] if `Name`, `EventMessageFile`, or enclosing component is missing.
+    fn compile_event_source(
+        node: &XmlNode,
+        parent_id: Option<&str>,
+        section: &mut IntermediateSection,
+        tables: &mut HashMap<String, IntermediateTable>,
+    ) -> Result<()> {
+        use crate::database::tables::types::generate_deterministic_id;
+        use crate::wix::wixobj::{Reference, Symbol};
+
+        let name = node
+            .attribute("Name")
+            .ok_or_else(|| MsiError::WixCompiler {
+                element: "util:EventSource".to_string(),
+                message: "missing required 'Name' attribute".to_string(),
+            })?;
+        let msg_file = node
+            .attribute("EventMessageFile")
+            .ok_or_else(|| MsiError::WixCompiler {
+                element: "util:EventSource".to_string(),
+                message: "missing required 'EventMessageFile' attribute".to_string(),
+            })?;
+        let comp = parent_id.ok_or_else(|| MsiError::WixCompiler {
+            element: "util:EventSource".to_string(),
+            message: "EventSource must be nested inside a Component".to_string(),
+        })?;
+        let log = node.attribute("Log").unwrap_or("Application");
+        let reg_key = format!(r"SYSTEM\CurrentControlSet\Services\EventLog\{log}\{name}");
+
+        let msg_reg_id = generate_deterministic_id("evtsrc", &format!("{comp}_{reg_key}_MsgFile"));
+        let types_reg_id = generate_deterministic_id("evtsrc", &format!("{comp}_{reg_key}_Types"));
+        section.add_symbol(Symbol::new("Registry", &msg_reg_id));
+        section.add_symbol(Symbol::new("Registry", &types_reg_id));
+        section.add_reference(Reference::new("Component", comp));
+
+        if node
+            .attribute("KeyPath")
+            .is_some_and(|v| v.eq_ignore_ascii_case("yes"))
+        {
+            tables
+                .entry("_WixComponentRegistryKeyPath".to_string())
+                .or_insert_with(|| IntermediateTable::new("_WixComponentRegistryKeyPath"))
+                .push_record(Record::with_fields(vec![
+                    FieldValue::String(comp.to_string()),
+                    FieldValue::String(msg_reg_id.clone()),
+                ]));
+        }
+
+        let mut extra_rows: Vec<(String, String, String)> = Vec::new();
+        for (attr, val_name, prefix) in [
+            ("CategoryMessageFile", "CategoryMessageFile", "#%"),
+            ("CategoryCount", "CategoryCount", "#"),
+            ("ParameterMessageFile", "ParameterMessageFile", "#%"),
+        ] {
+            if let Some(v) = node.attribute(attr) {
+                let rid =
+                    generate_deterministic_id("evtsrc", &format!("{comp}_{reg_key}_{val_name}"));
+                section.add_symbol(Symbol::new("Registry", &rid));
+                extra_rows.push((rid, val_name.to_string(), format!("{prefix}{v}")));
+            }
+        }
+
+        let reg_tbl = tables
+            .entry("Registry".to_string())
+            .or_insert_with(|| IntermediateTable::new("Registry"));
+        reg_tbl.push_record(Record::with_fields(vec![
+            FieldValue::String(msg_reg_id),
+            FieldValue::Short(2),
+            FieldValue::String(reg_key.clone()),
+            FieldValue::String("EventMessageFile".to_string()),
+            FieldValue::String(format!("#%{msg_file}")),
+            FieldValue::String(comp.to_string()),
+        ]));
+        reg_tbl.push_record(Record::with_fields(vec![
+            FieldValue::String(types_reg_id),
+            FieldValue::Short(2),
+            FieldValue::String(reg_key.clone()),
+            FieldValue::String("TypesSupported".to_string()),
+            FieldValue::String("#7".to_string()),
+            FieldValue::String(comp.to_string()),
+        ]));
+        for (rid, val_name, formatted_val) in extra_rows {
+            reg_tbl.push_record(Record::with_fields(vec![
+                FieldValue::String(rid),
+                FieldValue::Short(2),
+                FieldValue::String(reg_key.clone()),
+                FieldValue::String(val_name),
+                FieldValue::String(formatted_val),
+                FieldValue::String(comp.to_string()),
+            ]));
+        }
+        Ok(())
+    }
 }
 
 impl WixExtension for UtilExtension {
@@ -279,14 +394,18 @@ impl WixExtension for UtilExtension {
     }
 
     fn supported_namespaces(&self) -> &[&'static str] {
-        &[WIX_UTIL_EXTENSION_NAMESPACE_V3]
+        &[
+            WIX_UTIL_EXTENSION_NAMESPACE_V3,
+            WIX_UTIL_EXTENSION_NAMESPACE_V4,
+            WIX_UTIL_EXTENSION_NAMESPACE_V5,
+        ]
     }
 
     fn compile_node(
         &self,
         node: &XmlNode,
         parent_id: Option<&str>,
-        _section: &mut IntermediateSection,
+        section: &mut IntermediateSection,
         tables: &mut HashMap<String, IntermediateTable>,
     ) -> Result<()> {
         let tag_name = node.tag.split(':').next_back().unwrap_or(&node.tag);
@@ -296,6 +415,21 @@ impl WixExtension for UtilExtension {
             "Group" => Self::compile_group(node, parent_id, tables),
             "FileShare" => Self::compile_file_share(node, parent_id, tables),
             "XmlFile" => Self::compile_xml_file(node, parent_id, tables),
+            "EventSource" => Self::compile_event_source(node, parent_id, section, tables),
+            "ServiceConfig" => {
+                let comp = parent_id.unwrap_or("DefaultComp");
+                crate::wix::compiler::custom_action_seq::compile_service_config_element(
+                    node, None, comp, tables,
+                );
+                Ok(())
+            }
+            "ServiceConfigFailureActions" => {
+                let comp = parent_id.unwrap_or("DefaultComp");
+                crate::wix::compiler::custom_action_seq::compile_service_config_failure_actions(
+                    node, None, comp, tables,
+                );
+                Ok(())
+            }
             _ => Err(MsiError::WixExtension {
                 extension: self.id().to_string(),
                 message: format!("unsupported element: '{tag_name}'"),
@@ -304,28 +438,89 @@ impl WixExtension for UtilExtension {
     }
 
     fn link_database(&self, db: &mut LinkedDatabase) -> Result<()> {
-        let Some(user_tbl) = db
-            .tables
-            .get("_util:User")
-            .filter(|t| !t.is_empty())
-            .cloned()
-        else {
-            return Ok(()); // No users to process
-        };
+        use crate::database::catalogs::TableSchema;
+        use crate::database::column::{ColumnDef, DataType};
+        use crate::database::tables::types::StringPoolId;
 
-        // We have users to process. For msi-rs drop-in compatibility, we emit
-        // a custom action into the CustomAction table and schedule it.
-        // In a true Wix environment this would link the util CA DLL, but we synthesize it.
+        let needed_util_bins: Vec<String> = db
+            .get_records("CustomAction")
+            .iter()
+            .filter_map(|r| match r.get(2) {
+                Some(FieldValue::String(src))
+                    if matches!(
+                        src.as_str(),
+                        "Wix4UtilCA_X86"
+                            | "Wix4UtilCA_X64"
+                            | "Wix4UtilCA_A64"
+                            | "WixCA"
+                            | "WixUtilCA"
+                    ) =>
+                {
+                    Some(src.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        for bin_id in needed_util_bins {
+            let machine: u16 = if bin_id.ends_with("_X86") {
+                0x014C
+            } else if bin_id.ends_with("_A64") {
+                0xAA64
+            } else {
+                0x8664
+            };
+            db.add_or_merge_record(
+                "Binary",
+                Record::with_fields(vec![
+                    FieldValue::String(bin_id.clone()),
+                    FieldValue::Stream(StringPoolId::new(1)),
+                ]),
+            )?;
+            db.embedded_cabinets
+                .entry(format!("Binary.{bin_id}"))
+                .or_insert_with(|| super::minimal_stub_pe_dll_for_machine(machine));
+        }
+
+        let user_tbl = db.tables.remove("_util:User").unwrap_or_default();
+        if user_tbl.is_empty() {
+            return Ok(());
+        }
+
+        db.catalog.upsert_table(
+            TableSchema::new("WixUtilUser")
+                .with_column(ColumnDef::new("User", DataType::String { max_len: 72 }).primary_key())
+                .with_column(ColumnDef::new(
+                    "Component_",
+                    DataType::String { max_len: 72 },
+                ))
+                .with_column(ColumnDef::new("Name", DataType::String { max_len: 255 }))
+                .with_column(ColumnDef::new("Domain", DataType::String { max_len: 255 }).nullable())
+                .with_column(
+                    ColumnDef::new("Password", DataType::String { max_len: 255 }).nullable(),
+                )
+                .with_column(ColumnDef::new("Attributes", DataType::Long)),
+        );
 
         let ca_name = "WixUtilExecUsers".to_string();
+        db.add_or_merge_record(
+            "Binary",
+            Record::with_fields(vec![
+                FieldValue::String("WixUtilCA".to_string()),
+                FieldValue::Stream(StringPoolId::new(1)),
+            ]),
+        )?;
+        db.embedded_cabinets
+            .entry("Binary.WixUtilCA".to_string())
+            .or_insert_with(super::minimal_stub_pe_dll);
 
         db.add_or_merge_record(
             "CustomAction",
             Record::with_fields(vec![
                 FieldValue::String(ca_name.clone()),
-                FieldValue::Long(1), // Type 1 = Native DLL entry point
+                FieldValue::Short(1),
                 FieldValue::String("WixUtilCA".to_string()),
                 FieldValue::String(ca_name.clone()),
+                FieldValue::Null,
             ]),
         )?;
 
@@ -333,12 +528,11 @@ impl WixExtension for UtilExtension {
             "InstallExecuteSequence",
             Record::with_fields(vec![
                 FieldValue::String(ca_name),
-                FieldValue::String(String::new()),
-                FieldValue::Long(6600), // Typically scheduled after InstallFiles
+                FieldValue::Null,
+                FieldValue::Short(4550),
             ]),
         )?;
 
-        // Also we emit a functional User table (WixUtilUser) mimicking WiX
         for rec in user_tbl {
             drop(db.add_or_merge_record("WixUtilUser", rec));
         }
@@ -358,7 +552,11 @@ mod tests {
         assert_eq!(ext.id(), "WixUtilExtension");
         assert_eq!(
             ext.supported_namespaces(),
-            &[WIX_UTIL_EXTENSION_NAMESPACE_V3]
+            &[
+                WIX_UTIL_EXTENSION_NAMESPACE_V3,
+                WIX_UTIL_EXTENSION_NAMESPACE_V4,
+                WIX_UTIL_EXTENSION_NAMESPACE_V5,
+            ]
         );
     }
 
@@ -771,12 +969,83 @@ mod tests {
             "InstallExecuteSequence",
             Record::with_fields(vec![
                 FieldValue::String("WixUtilExecUsers".to_string()),
-                FieldValue::String(String::new()),
-                FieldValue::Long(9999), // Different sequence
+                FieldValue::Null,
+                FieldValue::Short(9999), // Different sequence
             ]),
         )
         .unwrap_or_default();
 
         assert!(ext.link_database(&mut db).is_err());
+
+        // Exercise util:EventSource missing Name, missing EventMessageFile, missing parent Component, KeyPath, extra attributes, ServiceConfigFailureActions, and X86/A64 stub DLLs
+        let parser = crate::wix::xml::XmlParser::new();
+        let mut sec = IntermediateSection::new(SectionType::Fragment, Some("frag".to_string()));
+        let mut tbls = HashMap::new();
+        let n_no_name = parser.parse("<util:EventSource />").unwrap_or_default();
+        assert!(ext
+            .compile_node(&n_no_name, Some("C1"), &mut sec, &mut tbls)
+            .is_err());
+
+        let n_no_msg = parser
+            .parse(r#"<util:EventSource Name="Evt" />"#)
+            .unwrap_or_default();
+        assert!(ext
+            .compile_node(&n_no_msg, Some("C1"), &mut sec, &mut tbls)
+            .is_err());
+
+        let n_valid = parser
+            .parse(r#"<util:EventSource Name="Evt" EventMessageFile="msg.dll" KeyPath="yes" />"#)
+            .unwrap_or_default();
+        assert!(ext
+            .compile_node(&n_valid, None, &mut sec, &mut tbls)
+            .is_err());
+        assert!(ext
+            .compile_node(&n_valid, Some("C1"), &mut sec, &mut tbls)
+            .is_ok());
+        assert!(tbls.contains_key("_WixComponentRegistryKeyPath"));
+
+        let n_extra = parser
+            .parse(r#"<util:EventSource Name="Evt2" EventMessageFile="msg.dll" KeyPath="no" CategoryMessageFile="cat.dll" CategoryCount="3" ParameterMessageFile="prm.dll" />"#)
+            .unwrap_or_default();
+        assert!(ext
+            .compile_node(&n_extra, Some("C1"), &mut sec, &mut tbls)
+            .is_ok());
+
+        let n_svc_fa = parser
+            .parse(r#"<util:ServiceConfigFailureActions ServiceName="Svc1" ResetPeriod="60" />"#)
+            .unwrap_or_default();
+        assert!(ext
+            .compile_node(&n_svc_fa, Some("C1"), &mut sec, &mut tbls)
+            .is_ok());
+
+        let n_svc_cfg = parser
+            .parse(r#"<util:ServiceConfig ServiceName="Svc1" DelayedAutoStart="yes" />"#)
+            .unwrap_or_default();
+        assert!(ext
+            .compile_node(&n_svc_cfg, Some("C1"), &mut sec, &mut tbls)
+            .is_ok());
+
+        let mut db_arch = LinkedDatabase::default();
+        for ca_src in ["Wix4UtilCA_X86", "Wix4UtilCA_A64", "Wix4UtilCA_X64"] {
+            db_arch.add_record(
+                "CustomAction",
+                Record::with_fields(vec![
+                    FieldValue::String(format!("CA_{ca_src}")),
+                    FieldValue::Short(1),
+                    FieldValue::String(ca_src.to_string()),
+                    FieldValue::String("WixQuietExec".to_string()),
+                ]),
+            );
+        }
+        assert!(ext.link_database(&mut db_arch).is_ok());
+        assert!(db_arch
+            .embedded_cabinets
+            .contains_key("Binary.Wix4UtilCA_X86"));
+        assert!(db_arch
+            .embedded_cabinets
+            .contains_key("Binary.Wix4UtilCA_A64"));
+        assert!(db_arch
+            .embedded_cabinets
+            .contains_key("Binary.Wix4UtilCA_X64"));
     }
 }

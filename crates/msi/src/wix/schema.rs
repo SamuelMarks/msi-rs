@@ -22,9 +22,10 @@ pub const WIX_V5_NAMESPACE: &str = "http://wixtoolset.org/schemas/v5/wxs";
 pub const WIX_POSIX_V1_NAMESPACE: &str = "http://schemas.msi-rs.org/wix/posix/v1";
 
 /// Supported `WiX` schema versions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum WixSchemaVersion {
     /// `WiX` Toolset v3 XML schema.
+    #[default]
     V3,
     /// `WiX` Toolset v4 XML schema.
     V4,

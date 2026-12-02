@@ -26,9 +26,17 @@ use std::path::Path;
 )]
 fn build_synthesized_tables(database: &Database) -> HashMap<String, Vec<Record>> {
     let mut synthesized: HashMap<String, Vec<Record>> = database.tables.clone();
-    synthesized.remove("_Streams");
-    synthesized.remove("_Storages");
-    synthesized.retain(|_, v| !v.is_empty());
+    synthesized.retain(|k, v| {
+        if k.starts_with('_') {
+            !v.is_empty()
+                && matches!(
+                    k.as_str(),
+                    "_Validation" | TABLE_CATALOG_NAME | COLUMN_CATALOG_NAME
+                )
+        } else {
+            !v.is_empty() || database.catalog.get_table(k).is_some()
+        }
+    });
 
     let mut all_table_names: Vec<String> = synthesized.keys().cloned().collect();
     if !all_table_names.iter().any(|t| t == TABLE_CATALOG_NAME) {
@@ -117,6 +125,9 @@ fn serialize_table_streams(
 ) -> Result<Vec<(String, Vec<u8>)>> {
     let mut serialized_tables = Vec::new();
     for (tbl_name, records) in synthesized {
+        if records.is_empty() {
+            continue;
+        }
         let Some(schema) = database.catalog.get_table(tbl_name) else {
             continue;
         };
@@ -125,7 +136,18 @@ fn serialize_table_streams(
 
         let mut row_byte_arrays = Vec::with_capacity(records.len());
         for rec in records {
-            row_byte_arrays.push(rec.serialize(&layout, pool, 2)?);
+            let mut normalized = rec.clone();
+            for (col_idx, col) in schema.columns.iter().enumerate() {
+                if col.data_type == crate::database::column::DataType::Stream
+                    && matches!(normalized.get(col_idx), Some(FieldValue::Stream(_)))
+                {
+                    normalized.set(
+                        col_idx,
+                        FieldValue::Stream(crate::database::tables::types::StringPoolId::new(1)),
+                    );
+                }
+            }
+            row_byte_arrays.push(normalized.serialize(&layout, pool, 2)?);
         }
         row_byte_arrays.sort_unstable_by(|a, b| compare_physical_pk_rows(a, b, pk_count));
 

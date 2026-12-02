@@ -83,12 +83,36 @@ pub(super) fn compile_dialog(
         .unwrap_or(270);
 
     let mut first_ctrl = None;
+    let mut fallback_first_ctrl = None;
     let mut default_ctrl = None;
     let mut cancel_ctrl = None;
     for c in &child.children {
         if c.tag == "Control" {
             if let Some(cid) = c.attribute("Id") {
-                if first_ctrl.is_none() {
+                if fallback_first_ctrl.is_none() {
+                    fallback_first_ctrl = Some(cid.to_string());
+                }
+                let ctype = c.attribute("Type").unwrap_or("PushButton");
+                let tab_skip = c
+                    .attribute("TabSkip")
+                    .is_some_and(|v| v.eq_ignore_ascii_case("yes"));
+                let hidden = c
+                    .attribute("Hidden")
+                    .is_some_and(|v| v.eq_ignore_ascii_case("yes"));
+                let is_focusable = !tab_skip
+                    && !hidden
+                    && !matches!(
+                        ctype,
+                        "Text"
+                            | "Line"
+                            | "Bitmap"
+                            | "Icon"
+                            | "GroupBox"
+                            | "ProgressBar"
+                            | "Billboard"
+                            | "VolumeCostList"
+                    );
+                if first_ctrl.is_none() && is_focusable {
                     first_ctrl = Some(cid.to_string());
                 }
                 if c.attribute("Default")
@@ -119,7 +143,11 @@ pub(super) fn compile_dialog(
             child
                 .attribute("Title")
                 .map_or(FieldValue::Null, |s| FieldValue::String(s.to_string())),
-            FieldValue::String(first_ctrl.unwrap_or_else(|| "FirstControl".to_string())),
+            FieldValue::String(
+                first_ctrl
+                    .or(fallback_first_ctrl)
+                    .unwrap_or_else(|| "FirstControl".to_string()),
+            ),
             default_ctrl.map_or(FieldValue::Null, FieldValue::String),
             cancel_ctrl.map_or(FieldValue::Null, FieldValue::String),
         ]));
@@ -216,13 +244,14 @@ fn resolve_control_text(compiler: &Compiler, child: &XmlNode, ctrl_type: &str) -
     if resolved_text.is_none() {
         if let Some(text_sub) = child.children.iter().find(|c| c.tag == "Text") {
             if let Some(src) = text_sub.attribute("SourceFile") {
+                let src_norm = src.replace('\\', "/");
                 let candidate_content = compiler
                     .source_dir
                     .as_ref()
-                    .and_then(|dir| std::fs::read_to_string(dir.join(src)).ok())
-                    .or_else(|| std::fs::read_to_string(src).ok());
+                    .and_then(|dir| std::fs::read_to_string(dir.join(&src_norm)).ok())
+                    .or_else(|| std::fs::read_to_string(&src_norm).ok());
                 if let Some(content) = candidate_content {
-                    if std::path::Path::new(src)
+                    if std::path::Path::new(&src_norm)
                         .extension()
                         .is_some_and(|ext| ext.eq_ignore_ascii_case("rtf"))
                     {
@@ -231,7 +260,7 @@ fn resolve_control_text(compiler: &Compiler, child: &XmlNode, ctrl_type: &str) -
                         resolved_text = Some(convert_text_to_rtf(&content));
                     }
                 } else if ctrl_type.eq_ignore_ascii_case("ScrollableText") {
-                    resolved_text = Some(format!("!(bindpath.rtf:{src})"));
+                    resolved_text = Some(format!("!(bindpath.rtf:{src_norm})"));
                 } else {
                     resolved_text = Some(src.to_string());
                 }
@@ -287,12 +316,15 @@ fn parse_control_attributes(child: &XmlNode) -> i32 {
         ("Sunken", 0x0000_0004),
         ("Transparent", 0x0001_0000),
         ("RightAligned", 0x0000_0040),
-        ("FormatSize", 0x0000_0400),
+        ("FormatSize", 0x0008_0000),
         ("HasBorder", 0x0100_0000),
-        ("Multiline", 0x0004_0000),
+        ("Multiline", 0x0001_0000),
         ("Password", 0x0020_0000),
         ("NoPrefix", 0x0002_0000),
-        ("NoWrap", 0x0004_0000),
+        ("NoWrap", 0x0000_1000),
+        ("FixedSize", 0x0010_0000),
+        ("IconSize16", 0x0020_0000),
+        ("IconSize32", 0x0040_0000),
     ] {
         if child
             .attribute(attr)
@@ -335,8 +367,13 @@ fn compile_control_children(
                     .unwrap_or("");
                 let cond = sub
                     .attribute("Condition")
+                    .filter(|s| !s.is_empty())
                     .map(ToString::to_string)
-                    .or_else(|| (!sub.text.is_empty()).then(|| sub.text.clone()));
+                    .or_else(|| {
+                        let trimmed = sub.text.trim();
+                        (!trimmed.is_empty()).then(|| trimmed.to_string())
+                    })
+                    .unwrap_or_else(|| "1".to_string());
                 let order: Option<i16> = sub.attribute("Order").and_then(|o| o.parse().ok());
                 tables
                     .entry("ControlEvent".to_string())
@@ -346,12 +383,14 @@ fn compile_control_children(
                         FieldValue::String(ctrl_id.to_string()),
                         FieldValue::String(event),
                         FieldValue::String(arg.to_string()),
-                        cond.map_or(FieldValue::Null, FieldValue::String),
-                        order.map_or(FieldValue::Null, FieldValue::Short),
+                        FieldValue::String(cond),
+                        order.map_or(FieldValue::Short(1), FieldValue::Short),
                     ]));
             }
             "Condition" | "ControlCondition" => {
-                let action = sub.attribute("Action").unwrap_or("enable");
+                let action = canonicalize_control_condition_action(
+                    sub.attribute("Action").unwrap_or("Enable"),
+                );
                 let cond = sub
                     .attribute("Condition")
                     .unwrap_or(if sub.text.is_empty() { "1" } else { &sub.text });
@@ -500,6 +539,34 @@ pub(super) fn compile_ui_ref(child: &XmlNode, section: &mut IntermediateSection)
     section.add_reference(Reference::new("UI", id));
 }
 
+/// Compiles a `WiX` v4 `<WixUI>` / `<ui:WixUI>` element, recording a `UI` reference and optional `InstallDirectory`.
+///
+/// # Arguments
+///
+/// * `child` - `<WixUI>` or `<ui:WixUI>` [`XmlNode`].
+/// * `section` - Active [`IntermediateSection`].
+/// * `tables` - Mutable intermediate table map receiving optional `WIXUI_INSTALLDIR` `Property` row.
+pub(super) fn compile_wix_ui_element(
+    child: &XmlNode,
+    section: &mut IntermediateSection,
+    tables: &mut HashMap<String, IntermediateTable>,
+) {
+    let id = child.attribute("Id").unwrap_or("WixUI_InstallDir");
+    section.add_reference(Reference::new("UI", id));
+    if let Some(inst_dir) = child
+        .attribute("InstallDirectory")
+        .filter(|s| !s.is_empty())
+    {
+        tables
+            .entry("Property".to_string())
+            .or_insert_with(|| IntermediateTable::new("Property"))
+            .push_record(Record::with_fields(vec![
+                FieldValue::String("WIXUI_INSTALLDIR".to_string()),
+                FieldValue::String(inst_dir.to_string()),
+            ]));
+    }
+}
+
 /// Compiles a standalone `<ControlEvent>` or `<Publish>` element into `ControlEvent` table.
 ///
 /// # Arguments
@@ -526,8 +593,13 @@ pub(super) fn compile_control_event(
         .unwrap_or("");
     let cond = child
         .attribute("Condition")
+        .filter(|s| !s.is_empty())
         .map(ToString::to_string)
-        .or_else(|| (!child.text.is_empty()).then(|| child.text.clone()));
+        .or_else(|| {
+            let trimmed = child.text.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        })
+        .unwrap_or_else(|| "1".to_string());
     let order: Option<i16> = child.attribute("Order").and_then(|o| o.parse().ok());
 
     tables
@@ -538,9 +610,32 @@ pub(super) fn compile_control_event(
             FieldValue::String(control.to_string()),
             FieldValue::String(event),
             FieldValue::String(arg.to_string()),
-            cond.map_or(FieldValue::Null, FieldValue::String),
-            order.map_or(FieldValue::Null, FieldValue::Short),
+            FieldValue::String(cond),
+            order.map_or(FieldValue::Short(1), FieldValue::Short),
         ]));
+}
+
+/// Normalizes a `ControlCondition.Action` string to MSI `PascalCase` (`Disable`, `Enable`, `Hide`, `Show`, `Default`).
+///
+/// # Arguments
+///
+/// * `raw` - Authored `Action` attribute value.
+///
+/// # Returns
+///
+/// Canonical `PascalCase` action literal.
+pub(super) fn canonicalize_control_condition_action(raw: &str) -> &'static str {
+    if raw.eq_ignore_ascii_case("disable") {
+        "Disable"
+    } else if raw.eq_ignore_ascii_case("hide") {
+        "Hide"
+    } else if raw.eq_ignore_ascii_case("show") {
+        "Show"
+    } else if raw.eq_ignore_ascii_case("default") {
+        "Default"
+    } else {
+        "Enable"
+    }
 }
 
 /// Compiles a standalone `<ControlCondition>` element into `ControlCondition` table.
@@ -559,7 +654,8 @@ pub(super) fn compile_control_condition(
     let control = parent_id
         .or_else(|| child.attribute("Control"))
         .unwrap_or("Control1");
-    let action = child.attribute("Action").unwrap_or("enable");
+    let action =
+        canonicalize_control_condition_action(child.attribute("Action").unwrap_or("Enable"));
     let cond = child
         .attribute("Condition")
         .unwrap_or(if child.text.is_empty() {
